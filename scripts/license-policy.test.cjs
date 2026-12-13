@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { isAllowedLicense, evaluateLicenses } = require('./license-policy.cjs');
+const { isAllowedLicense, evaluateLicenses, loadExceptions } = require('./license-policy.cjs');
 
 const project = '/workspace/frontend';
 const packageReport = (licenses, path = '/workspace/frontend/node_modules/example') => ({
@@ -8,7 +8,8 @@ const packageReport = (licenses, path = '/workspace/frontend/node_modules/exampl
 });
 
 test('accepts exact permitted licenses and valid compound SPDX alternatives', () => {
-  for (const license of ['MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC']) {
+  for (const license of ['MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC',
+    '0BSD', 'BlueOak-1.0.0', 'Unlicense', 'CC0-1.0']) {
     assert.equal(isAllowedLicense(license), true, license);
   }
   assert.equal(isAllowedLicense('(MIT OR Apache-2.0) AND BSD-3-Clause'), true);
@@ -103,4 +104,33 @@ test('CLI enforces compliant, rejected and invalid reports with distinct exit co
     { encoding: 'utf8' });
   assert.equal(usage.status, 2);
   assert.match(usage.stderr, /Usage:/);
+});
+
+test('named exceptions move a package out of rejected, by exact package name only', () => {
+  const report = {
+    'wallet-sdk@1.2.3': { licenses: 'GPL-3.0', path: '/modules/wallet-sdk' },
+    '@scope/sdk@2.0.0': { licenses: 'UNKNOWN', path: '/modules/scope-sdk' },
+    'wallet-sdk-extra@1.0.0': { licenses: 'GPL-3.0', path: '/modules/wallet-sdk-extra' },
+  };
+  const exceptions = new Map([['wallet-sdk', 'reviewed'], ['@scope/sdk', 'reviewed']]);
+  const result = evaluateLicenses(report, project, [], exceptions);
+  assert.deepEqual(result.rejected.map((r) => r.name), ['wallet-sdk-extra@1.0.0']);
+  assert.deepEqual(result.excepted.map((r) => r.name).sort(), ['@scope/sdk@2.0.0', 'wallet-sdk@1.2.3']);
+  assert.equal(result.excepted[0].reason, 'reviewed');
+});
+
+test('exceptions file requires a reason for every package', (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'license-exceptions-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'exceptions.json');
+  fs.writeFileSync(file, JSON.stringify({ packages: { a: 'why' } }));
+  assert.equal(loadExceptions(file).get('a'), 'why');
+  fs.writeFileSync(file, JSON.stringify({ packages: { a: '' } }));
+  assert.throws(() => loadExceptions(file), /reason/);
+  fs.writeFileSync(file, JSON.stringify({ packages: [] }));
+  assert.throws(() => loadExceptions(file), /packages/);
+  assert.equal(loadExceptions(path.join(dir, 'missing.json')).size, 0);
 });

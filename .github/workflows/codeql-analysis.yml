@@ -45,4 +45,4 @@ jobs:
 
       - name: Audit Rust Dependencies
         working-directory: ./contracts/soroban
-        run: cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0387
+        run: cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620

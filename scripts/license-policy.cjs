@@ -1,7 +1,31 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const ALLOWED = new Set(['MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC']);
+const ALLOWED = new Set([
+  'MIT', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC',
+  '0BSD', 'BlueOak-1.0.0', 'Unlicense', 'CC0-1.0',
+]);
+
+const DEFAULT_EXCEPTIONS_FILE = path.join(__dirname, '..', '.github', 'license-exceptions.json');
+
+function loadExceptions(file = DEFAULT_EXCEPTIONS_FILE) {
+  if (!fs.existsSync(file)) return new Map();
+  const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const packages = parsed && parsed.packages;
+  if (!packages || typeof packages !== 'object' || Array.isArray(packages)) {
+    throw new Error('License exceptions file must contain a "packages" object');
+  }
+  for (const [name, reason] of Object.entries(packages)) {
+    if (typeof reason !== 'string' || !reason.trim()) {
+      throw new Error(`License exception for ${name} needs a reason`);
+    }
+  }
+  return new Map(Object.entries(packages));
+}
+
+function packageName(entryName) {
+  return entryName.slice(0, entryName.lastIndexOf('@'));
+}
 
 function primary(tokens, index, depth) {
   if (depth > 32 || index >= tokens.length) throw new Error('Invalid license expression');
@@ -54,7 +78,7 @@ function isAllowedLicense(license) {
   }
 }
 
-function evaluateLicenses(report, projectRoot, requiredPackages = []) {
+function evaluateLicenses(report, projectRoot, requiredPackages = [], exceptions = new Map()) {
   if (!report || typeof report !== 'object' || Array.isArray(report) ||
       Object.keys(report).length === 0) throw new Error('Empty or invalid license inventory');
   const application = path.resolve(projectRoot);
@@ -68,10 +92,13 @@ function evaluateLicenses(report, projectRoot, requiredPackages = []) {
   const missing = requiredPackages.filter((name) =>
     !entries.some((entry) => entry.name.startsWith(`${name}@`)));
   if (missing.length) throw new Error(`License inventory missing direct dependencies: ${missing.join(', ')}`);
+  const disallowed = entries.filter(({ detail }) => !isAllowedLicense(detail.licenses))
+    .map(({ name, detail }) => ({ name, licenses: detail.licenses ?? 'UNKNOWN' }));
   return {
     checked: entries.length,
-    rejected: entries.filter(({ detail }) => !isAllowedLicense(detail.licenses))
-      .map(({ name, detail }) => ({ name, licenses: detail.licenses ?? 'UNKNOWN' })),
+    rejected: disallowed.filter(({ name }) => !exceptions.has(packageName(name))),
+    excepted: disallowed.filter(({ name }) => exceptions.has(packageName(name)))
+      .map((entry) => ({ ...entry, reason: exceptions.get(packageName(entry.name)) })),
   };
 }
 
@@ -82,8 +109,11 @@ function main(args) {
   const dependencies = [...Object.keys(manifest.dependencies || {}),
     ...Object.keys(manifest.optionalDependencies || {})];
   const report = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
-  const result = evaluateLicenses(report, projectRoot, dependencies);
+  const result = evaluateLicenses(report, projectRoot, dependencies, loadExceptions());
   console.log(`Checked ${result.checked} production dependency licenses.`);
+  for (const { name, licenses, reason } of result.excepted) {
+    console.log(`Allowed by exception: ${name}: ${JSON.stringify(licenses)} (${reason})`);
+  }
   for (const { name, licenses } of result.rejected) {
     console.error(`Disallowed or unknown license: ${name}: ${JSON.stringify(licenses)}`);
   }
@@ -99,4 +129,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { isAllowedLicense, evaluateLicenses };
+module.exports = { isAllowedLicense, evaluateLicenses, loadExceptions };

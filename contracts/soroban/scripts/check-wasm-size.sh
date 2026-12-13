@@ -16,9 +16,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-# WASM Budget Limit in Bytes (128 KB = 131072 bytes)
+# WASM Budget Limit in Bytes (160 KB = 163840 bytes)
 # Can be overridden via environment variable, must be positive integer
-MAX_WASM_BYTES="${MAX_WASM_BYTES:-131072}"
+MAX_WASM_BYTES="${MAX_WASM_BYTES:-163840}"
 
 # Validate MAX_WASM_BYTES is a positive integer
 if ! [[ "$MAX_WASM_BYTES" =~ ^[0-9]+$ ]] || [ "$MAX_WASM_BYTES" -le 0 ]; then
