@@ -6103,7 +6103,7 @@ impl ChessterEscrow {
         arbiter.require_auth();
         let _guard = ReentrancyGuard::new(&env);
 
-        let _ = Self::require_arbiter(&env, &arbiter);
+        Self::require_arbiter(&env, &arbiter);
 
         let proposal = DisputeProposal {
             match_id: match_id.clone(),
@@ -6131,7 +6131,7 @@ impl ChessterEscrow {
         arbiter.require_auth();
         let _guard = ReentrancyGuard::new(&env);
 
-        let _ = Self::require_arbiter(&env, &arbiter);
+        Self::require_arbiter(&env, &arbiter);
 
         let mut proposal: DisputeProposal = env
             .storage()
