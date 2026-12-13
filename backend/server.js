@@ -79,8 +79,11 @@ const swaggerDocument = YAML.load(path.join(__dirname, "docs/openapi.yaml"));
 const app = express();
 const server = http.createServer(app);
 
+// CORS_ORIGIN is "*" or a comma-separated list of origins (the same list the
+// wallet auth service accepts), e.g. "https://chesster.izuaba.xyz,https://chesster-lovat.vercel.app".
 const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
-const corsOrigin = CORS_ORIGIN === "*" ? true : CORS_ORIGIN;
+const corsOrigins = CORS_ORIGIN.split(",").map((origin) => origin.trim()).filter(Boolean);
+const corsOrigin = corsOrigins.includes("*") ? true : corsOrigins;
 
 const io = new Server(server, {
   cors: {

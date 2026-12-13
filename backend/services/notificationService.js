@@ -51,7 +51,7 @@ class NotificationService {
 	}
 
 	getTournamentUrl(tournamentId) {
-		return `${(process.env.APP_URL || "https://chesster.io").replace(/\/$/, "")}/tournaments/${tournamentId}`;
+		return `${(process.env.APP_URL || "https://chesster.izuaba.xyz").replace(/\/$/, "")}/tournaments/${tournamentId}`;
 	}
 
 	buildReminderEmbed(tournament, reminderMinutes) {
@@ -110,7 +110,7 @@ class NotificationService {
 		const webhookUrl = process.env.COMMUNITY_WEBHOOK_URL;
 		if (!webhookUrl || Number(game.wager_amount) < 100) return { sent: false };
 
-		const appUrl = (process.env.APP_URL || "https://chesster.app").replace(/\/$/, "");
+		const appUrl = (process.env.APP_URL || "https://chesster.izuaba.xyz").replace(/\/$/, "");
 		const spectatorUrl = `${appUrl}/game/${game.game_code}`;
 
 		const embed = {

@@ -218,7 +218,7 @@ describe("Seven Tag Roster", () => {
 
   test("supplies valid defaults for missing and invalid metadata", () => {
     jest.useFakeTimers().setSystemTime(new Date("2026-11-19T00:00:00Z"));
-    const defaults = { Event: "Chesster Match", Site: "https://chesster.app", Date: "2026.11.19", Round: "-", White: "White", Black: "Black", Result: "*" };
+    const defaults = { Event: "Chesster Match", Site: "https://chesster.izuaba.xyz", Date: "2026.11.19", Round: "-", White: "White", Black: "Black", Result: "*" };
     expect(getSevenTagRoster()).toEqual(defaults);
     expect(getSevenTagRoster({ created_at: "invalid", event: " ", site: null, white: "", black: "\n", round: "", result: "invalid" })).toEqual(defaults);
     expect(validateSevenTagRoster(formatSevenTagRoster())).toEqual({ isValid: true, missingTags: [] });
