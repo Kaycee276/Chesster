@@ -1,3 +1,4 @@
+const fs = require("fs");
 const path = require("path");
 const { StockfishPool } = require("../services/stockfishPool");
 
@@ -12,9 +13,16 @@ const MAX_HEAP_GROWTH_BYTES = 15 * 1024 * 1024;
 function isAlive(pid) {
 	try {
 		process.kill(pid, 0);
-		return true;
 	} catch (_) {
 		return false;
+	}
+	// A killed engine whose worker thread was terminated is never reaped, so it
+	// lingers as a zombie that still answers signal 0. A zombie has already exited.
+	try {
+		const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+		return stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) !== "Z";
+	} catch (_) {
+		return true; // no procfs (e.g. macOS): fall back to the signal check
 	}
 }
 

@@ -267,7 +267,7 @@ async function importPgn(input, { batchSize = DEFAULT_BATCH_SIZE, persistBatch }
 
 function sanitizeFilenameSegment(str) {
 	if (!str || typeof str !== 'string') return 'player';
-	return str.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 24);
+	return str.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 24);
 }
 
 function generatePgnFilename(game = {}) {

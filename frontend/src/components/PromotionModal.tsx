@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef } from "react";
 import { PIECE_NAMES } from "../utils/boardA11y";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 
 interface PromotionModalProps {
   onSelect: (piece: string) => void;
@@ -32,6 +33,8 @@ export default function PromotionModal({ onSelect, onCancel, color }: PromotionM
     dialogRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
     return () => { if (previousFocus?.isConnected) previousFocus.focus(); };
   }, []);
+  // Declared after the effect above so it records the opener before focus moves in.
+  useFocusTrap(dialogRef, true);
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
