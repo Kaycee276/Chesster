@@ -1,11 +1,12 @@
 {
   "ci": {
     "collect": {
-      "staticDistDir": "./dist",
+      "startServerCommand": "pnpm exec vite preview --port 4173 --strictPort",
+      "startServerReadyPattern": "Local",
       "url": [
-        "http://localhost/",
-        "http://localhost/game/demo",
-        "http://localhost/leaderboard"
+        "http://localhost:4173/",
+        "http://localhost:4173/demo",
+        "http://localhost:4173/leaderboard"
       ],
       "numberOfRuns": 3
     },

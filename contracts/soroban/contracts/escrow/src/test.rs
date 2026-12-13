@@ -3829,7 +3829,10 @@ fn test_cooldown_unpause_confirms_only_after_cooldown() {
 
     env.ledger().set_timestamp(1_000);
     client.request_cooldown_unpause(&coordinator);
-    assert_eq!(client.get_cooldown_unpause_unlock_time(), Some(1_000 + UNPAUSE_COOLDOWN_SECONDS));
+    assert_eq!(
+        client.get_cooldown_unpause_unlock_time(),
+        Some(1_000 + UNPAUSE_COOLDOWN_SECONDS)
+    );
 
     // One second before the cooldown ends, confirmation is rejected and the contract stays paused.
     env.ledger()
@@ -10104,7 +10107,8 @@ fn test_creator_cancel_expired_match_refunds_creator_after_window() {
     let balance_after_deposit = s.token.balance(&s.p1);
     let created_at = s.client.get_match(&gc).created_at;
 
-    env.ledger().set_timestamp(created_at + CREATOR_CANCEL_WINDOW_SECS);
+    env.ledger()
+        .set_timestamp(created_at + CREATOR_CANCEL_WINDOW_SECS);
     s.client.creator_cancel_expired_match(&s.p1, &gc);
     // Events only cover the latest invocation, so read them before any other client call.
     let events = collect_cancelled_events(&env, &s.contract_id);
@@ -10142,7 +10146,8 @@ fn test_creator_cancel_expired_match_rejects_joined_match() {
     s.client.join_match(&gc, &s.p2);
     let created_at = s.client.get_match(&gc).created_at;
 
-    env.ledger().set_timestamp(created_at + CREATOR_CANCEL_WINDOW_SECS);
+    env.ledger()
+        .set_timestamp(created_at + CREATOR_CANCEL_WINDOW_SECS);
     let res = s.client.try_creator_cancel_expired_match(&s.p1, &gc);
     assert_eq!(
         res.unwrap_err(),
@@ -10158,7 +10163,8 @@ fn test_creator_cancel_expired_match_rejects_non_creator() {
     s.client.create_match(&gc, &s.p1, &s.token.address, &100);
     let created_at = s.client.get_match(&gc).created_at;
 
-    env.ledger().set_timestamp(created_at + CREATOR_CANCEL_WINDOW_SECS);
+    env.ledger()
+        .set_timestamp(created_at + CREATOR_CANCEL_WINDOW_SECS);
     let res = s.client.try_creator_cancel_expired_match(&s.p2, &gc);
     assert_eq!(
         res.unwrap_err(),
@@ -11014,7 +11020,10 @@ fn test_set_arbiters_rejects_non_coordinator() {
     let mut arbiters = Vec::new(&env);
     arbiters.push_back(attacker.clone());
     let res = client.try_set_arbiters(&attacker, &arbiters, &1);
-    assert_eq!(res, Err(Ok(contract_error(EscrowError::Unauthorized as u32))));
+    assert_eq!(
+        res,
+        Err(Ok(contract_error(EscrowError::Unauthorized as u32)))
+    );
 }
 
 #[test]
