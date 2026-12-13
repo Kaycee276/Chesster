@@ -239,7 +239,7 @@ export default function StatusPage() {
 
   const copySummary = () => {
     const summary = {
-      frontend: "https://chesster-lovat.vercel.app",
+      frontend: "https://chesster.izuaba.xyz",
       backend: BACKEND_URL,
       checkedAt: new Date().toISOString(),
       status: globalStatus,
@@ -548,12 +548,12 @@ export default function StatusPage() {
           </div>
           <div className="flex items-center gap-4">
             <a
-              href="https://chesster-lovat.vercel.app"
+              href="https://chesster.izuaba.xyz"
               target="_blank"
               rel="noopener noreferrer"
               className="hover:text-(--text) transition-colors"
             >
-              Live App (Vercel)
+              Live App
             </a>
             <span>•</span>
             <a

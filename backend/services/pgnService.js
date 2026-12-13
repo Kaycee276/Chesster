@@ -37,7 +37,7 @@ function getSevenTagRoster(game = {}) {
 				: winner === "black" || (winner && winner === game.player_black_address) ? "0-1" : "*";
 	return {
 		Event: text(game.event, "Chesster Match"),
-		Site: text(game.site, "https://chesster.app"),
+		Site: text(game.site, "https://chesster.izuaba.xyz"),
 		Date: dateValue.toISOString().slice(0, 10).replaceAll("-", "."),
 		Round: text(game.round, "-"),
 		White: text(game.white ?? game.player_white_address, "White"),

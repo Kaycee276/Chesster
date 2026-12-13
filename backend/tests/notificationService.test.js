@@ -27,7 +27,7 @@ describe("NotificationService", () => {
 			"https://discord.test/hook",
 			{ embeds: [expect.objectContaining({
 				title: "Tournament Starting Soon: Friday Open",
-				url: "https://chesster.io/tournaments/tournament-1",
+				url: "https://chesster.izuaba.xyz/tournaments/tournament-1",
 				fields: [
 					{ name: "Prize Pool", value: "250 XLM", inline: true },
 					{ name: "Participants", value: "32", inline: true },
