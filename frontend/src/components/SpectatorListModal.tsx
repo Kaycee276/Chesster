@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Search, X } from "lucide-react";
 import type { SpectatorPresence } from "../api/socket";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import {
 	filterAndSortSpectators,
 	spectatorDisplayName,
@@ -36,6 +37,8 @@ export interface SpectatorListModalProps {
 export default function SpectatorListModal({ spectators, onClose }: SpectatorListModalProps) {
 	const [query, setQuery] = useState("");
 	const [sortBy, setSortBy] = useState<SpectatorSortKey>("alphabetical");
+	const dialogRef = useRef<HTMLDivElement>(null);
+	useFocusTrap(dialogRef, true);
 
 	const visible = useMemo(
 		() => filterAndSortSpectators(spectators, query, sortBy),
@@ -45,6 +48,7 @@ export default function SpectatorListModal({ spectators, onClose }: SpectatorLis
 	return (
 		<div
 			className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+			ref={dialogRef}
 			role="dialog"
 			aria-modal="true"
 			aria-labelledby="spectator-list-title"

@@ -1,0 +1,28 @@
+{
+  "_comment": "Production dependencies allowed despite a license outside scripts/license-policy.cjs ALLOWED. Matched by exact package name (any version). Each entry needs a reason; remove entries once the dependency is gone or relicensed.",
+  "packages": {
+    "@creit.tech/xbull-wallet-connect": "No license metadata published. Transitive dependency of @creit.tech/stellar-wallets-kit (xBull wallet).",
+    "@hot-wallet/sdk": "Custom license. Transitive dependency of @creit.tech/stellar-wallets-kit (HOT wallet).",
+    "@lobstrco/signer-extension-api": "GPL-3.0. Transitive dependency of @creit.tech/stellar-wallets-kit (LOBSTR wallet). Copyleft: review before distributing the frontend under a non-GPL license.",
+    "@near-wallet-selector/core": "Declares (MIT OR Apache-2.0) on npm, but the installed package.json has no license field.",
+    "@reown/appkit": "Reown Community License (SEE LICENSE IN LICENSE.md). Transitive dependency of @creit.tech/stellar-wallets-kit (WalletConnect).",
+    "@reown/appkit-common": "Reown Community License. Part of @reown/appkit.",
+    "@reown/appkit-controllers": "Reown Community License. Part of @reown/appkit.",
+    "@reown/appkit-pay": "Reown Community License. Part of @reown/appkit.",
+    "@reown/appkit-polyfills": "Reown Community License. Part of @reown/appkit.",
+    "@reown/appkit-scaffold-ui": "Reown Community License. Part of @reown/appkit.",
+    "@reown/appkit-ui": "Reown Community License. Part of @reown/appkit.",
+    "@reown/appkit-utils": "Reown Community License. Part of @reown/appkit.",
+    "@reown/appkit-wallet": "Reown Community License. Part of @reown/appkit.",
+    "@trezor/crypto-utils": "SEE LICENSE IN LICENSE.md (Trezor). Transitive dependency of @creit.tech/stellar-wallets-kit (Trezor wallet).",
+    "@walletconnect/core": "WalletConnect license (SEE LICENSE IN LICENSE.md). Transitive dependency of @creit.tech/stellar-wallets-kit.",
+    "@walletconnect/sign-client": "WalletConnect license. Part of @walletconnect/core.",
+    "@walletconnect/types": "WalletConnect license. Part of @walletconnect/core.",
+    "@walletconnect/universal-provider": "WalletConnect license. Part of @walletconnect/core.",
+    "@walletconnect/utils": "WalletConnect license. Part of @walletconnect/core.",
+    "lightningcss": "MPL-2.0 (file-level copyleft). Build-time CSS compiler used unmodified via @tailwindcss/vite.",
+    "lightningcss-linux-x64-gnu": "MPL-2.0. Platform binary of lightningcss.",
+    "rpc-websockets": "LGPL-3.0-only. Unmodified transitive dependency of @solana/web3.js via the wallets kit.",
+    "text-encoding-utf-8": "Public Domain (not an SPDX identifier)."
+  }
+}

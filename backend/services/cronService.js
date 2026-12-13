@@ -374,6 +374,7 @@ class CronService {
 		if (now.getTime() - this.lastSoftDeletePurgeAt >= this.softDeletePurgeIntervalMs) {
 			this.lastSoftDeletePurgeAt = now.getTime();
 			tasks.push(this.purgeSoftDeletedGames());
+		}
 		if (now.getTime() - this.lastAutoClaimBatchAt >= this.autoClaimBatchIntervalMs) {
 			this.lastAutoClaimBatchAt = now.getTime();
 			tasks.push(this.processAutoClaimBatch());

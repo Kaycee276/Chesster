@@ -6,12 +6,12 @@ import { useWalletStore } from "../store/walletStore";
 import { api } from "../api/gameApi";
 import ChessBoard from "../components/ChessBoard";
 import DisconnectBanner from "../components/DisconnectBanner";
+import KeyboardShortcutsModal from "../components/KeyboardShortcutsModal";
 import { useGraceCountdown } from "../hooks/useGraceCountdown";
 import { socketService, type OpponentStatusEvent } from "../api/socket";
 import { depositXLM } from "../services/stellarService";
 import WalletDropdown from "../components/WalletDropdown";
 import MobileDrawer from "../components/MobileDrawer";
-import KeyboardShortcutsModal from "../components/KeyboardShortcutsModal";
 
 interface GameInfo {
   wager_amount?: number | null;

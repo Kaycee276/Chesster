@@ -9,6 +9,10 @@ import {
   importOfflineGames,
   loadOfflinePgn,
   saveOfflineGame,
+  closeChessterDB,
+  getOfflineGame,
+  saveGameToOfflineCache,
+  OFFLINE_DB_NAME,
   type OfflineGame,
 } from "./offlineStorage";
 
@@ -119,5 +123,31 @@ describe("offline replay archives", () => {
     const chess = new Chess();
     chess.loadPgn(exported);
     expect(chess.history()).toEqual(["Kf3"]);
+  });
+});
+
+describe("offline database schema upgrade", () => {
+  it("adds the games store to a version 1 database created by the replay/puzzle cache", async () => {
+    await new Promise<void>((resolve, reject) => {
+      const request = indexedDB.open(OFFLINE_DB_NAME, 1);
+      request.onupgradeneeded = () => {
+        request.result.createObjectStore("replays", { keyPath: "gameCode" });
+        request.result.createObjectStore("puzzles", { keyPath: "id" });
+      };
+      request.onsuccess = () => {
+        request.result.close();
+        resolve();
+      };
+      request.onerror = () => reject(request.error);
+    });
+
+    await saveOfflineGame(game);
+    expect(await getAllOfflineGames()).toHaveLength(1);
+
+    closeChessterDB();
+    const cached = await saveGameToOfflineCache({ gameCode: "LEGACY", pgn: "1. e4", savedAt: 1 });
+    expect(cached.success).toBe(true);
+    expect((await getOfflineGame("LEGACY")).data?.gameCode).toBe("LEGACY");
+    closeChessterDB();
   });
 });

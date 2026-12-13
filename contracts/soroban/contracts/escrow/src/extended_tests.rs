@@ -1,12 +1,10 @@
 // Extended property-based tests for tournament escrow balance conservation
 use super::*;
 use proptest::prelude::*;
-use soroban_sdk::{
-    testutils::{Address as _, Events, Ledger},
-    Address, Env, String, TryIntoVal,
-};
+use soroban_sdk::{testutils::Address as _, Address, Env, String};
 
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod extended_tests {
     use super::*;
 
@@ -51,7 +49,7 @@ mod extended_tests {
 
             // The remainder should be negligible (< 3 stroops due to rounding)
             prop_assert!(
-                truncation_remainder >= 0 && truncation_remainder < 3,
+                (0..3).contains(&truncation_remainder),
                 "Truncation remainder {} exceeds safe threshold for player_count={}, entry_fee={}, fee_bps={}",
                 truncation_remainder, player_count, entry_fee, fee_bps
             );
@@ -235,7 +233,7 @@ mod extended_tests {
         #[test]
         fn test_fuzz_draw_settlement_min_wager_all_fees(
             wager_amount in 1i128..=100i128,
-            fee_bps in 0u32..=1000u32
+            _fee_bps in 0u32..=1000u32
         ) {
             let total_wager = wager_amount * 2;
             let player1_refund = wager_amount;
@@ -265,7 +263,7 @@ mod extended_tests {
         #[test]
         fn test_draw_settlement_minimum_wager_zero_fee() {
             let wager_amount = 1i128;
-            let fee_bps = 0u32;
+            let _fee_bps = 0u32;
 
             let total_wager = wager_amount * 2;
             let player1_refund = wager_amount;
@@ -284,7 +282,7 @@ mod extended_tests {
         #[test]
         fn test_draw_settlement_max_wager_max_fee() {
             let wager_amount = 10_000_000i128;
-            let fee_bps = 1000u32; // 10% fee - but NOT applied on draws
+            let _fee_bps = 1000u32; // 10% fee - but NOT applied on draws
 
             let total_wager = wager_amount * 2;
 
@@ -309,7 +307,7 @@ mod extended_tests {
         #[test]
         fn test_draw_settlement_typical_scenario() {
             let wager_amount = 500_000i128; // 500k stroops
-            let fee_bps = 500u32; // 5% fee rate (typical)
+            let _fee_bps = 500u32; // 5% fee rate (typical)
 
             let total_wager = wager_amount * 2; // 1_000_000
 
@@ -863,7 +861,7 @@ mod extended_tests {
             client.add_whitelisted_token(&token);
 
             // Create match should work before pause
-            let game_code = String::from_slice(&env, "game1");
+            let game_code = String::from_str(&env, "game1");
             client.create_match(&game_code, &player1, &token, &100);
 
             // Pause the contract
@@ -872,7 +870,7 @@ mod extended_tests {
             assert!(client.is_paused());
 
             // Create match should fail now
-            let game_code2 = String::from_slice(&env, "game2");
+            let game_code2 = String::from_str(&env, "game2");
             let result = client.try_create_match(&game_code2, &player1, &token, &100);
             assert!(result.is_err());
         }
@@ -887,7 +885,7 @@ mod extended_tests {
             let admin1 = Address::generate(&env);
             let admin2 = Address::generate(&env);
             let admin3 = Address::generate(&env);
-            let organizer = Address::generate(&env);
+            let _organizer = Address::generate(&env);
             let token = Address::generate(&env);
 
             let contract_id = env.register(ChessterEscrow, ());
@@ -899,7 +897,7 @@ mod extended_tests {
             client.add_whitelisted_token(&token);
 
             // Create tournament should work before pause
-            let tournament_id = String::from_slice(&env, "tourn1");
+            let tournament_id = String::from_str(&env, "tourn1");
             client.create_tournament(&tournament_id, &100, &10, &4, &3600, &token);
 
             // Pause the contract
@@ -908,7 +906,7 @@ mod extended_tests {
             assert!(client.is_paused());
 
             // Create tournament should fail now
-            let tournament_id2 = String::from_slice(&env, "tourn2");
+            let tournament_id2 = String::from_str(&env, "tourn2");
             let result =
                 client.try_create_tournament(&tournament_id2, &100, &10, &4, &3600, &token);
             assert!(result.is_err());
@@ -956,7 +954,7 @@ mod extended_tests {
             assert!(!client.is_paused());
 
             // Create match should work again
-            let game_code = String::from_slice(&env, "game1");
+            let game_code = String::from_str(&env, "game1");
             let result = client.try_create_match(&game_code, &player1, &token, &100);
             assert!(result.is_ok());
         }
@@ -967,7 +965,6 @@ mod extended_tests {
 #[cfg(test)]
 mod cancellation_stake_conservation_tests {
     use super::*;
-    use proptest::prelude::*;
     use soroban_sdk::testutils::{EnvTestConfig, Ledger};
     use soroban_sdk::token::{Client as TokenClient, StellarAssetClient as TokenAdminClient};
 

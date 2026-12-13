@@ -8,7 +8,7 @@ const GLICKO2_TAU = 0.5;
 const GLICKO2_EPSILON = 0.000001;
 
 /**
- * EloService — Standard FIDE Elo rating calculation.
+ * EloService — Elo rating calculation with provisional K-factor scaling.
  *
  * Formula:
  *   Expected score: EA = 1 / (1 + 10^((RB - RA) / 400))
@@ -17,7 +17,8 @@ const GLICKO2_EPSILON = 0.000001;
  * Where:
  *   RA, RB = current ratings of players A and B
  *   SA     = actual score (1 = win, 0.5 = draw, 0 = loss)
- *   K      = K-factor (40 provisional, 10 master, otherwise 20)
+ *   K      = K-factor scaled by experience (issue #668): 64 for fewer than 10 games,
+ *            40 for 10-29 games, then 24, or 16 for ratings of 2100 and above
  */
 class EloService {
 	getKFactor(gamesPlayed, currentRating) {

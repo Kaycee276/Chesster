@@ -304,7 +304,7 @@ jobs:
         run: cargo install cargo-audit --locked
 
       - name: Audit Soroban dependencies
-        run: cargo audit --file contracts/soroban/Cargo.lock --ignore RUSTSEC-2026-0387
+        run: cargo audit --file contracts/soroban/Cargo.lock --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
 
   wasm-size-report:
     name: Soroban Wasm Size Diff

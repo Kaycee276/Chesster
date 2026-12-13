@@ -39,6 +39,7 @@ import {
   Keyboard,
 } from "lucide-react";
 import { BOARD_THEMES, PIECE_SETS, useThemeStore, type PieceSetKey } from "../store/themeStore";
+import { PIECE_SET_SYMBOLS } from "../utils/themeStyles";
 
 const NATIVE_XLM = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
 const EXPLORER_BASE = "https://stellar.expert/explorer/testnet/tx/";
@@ -75,79 +76,6 @@ import { getMoveHighlightStyles } from "../utils/moveHighlights";
 
 
 // Piece set configurations for different visual styles
-const PIECE_SET_SYMBOLS: Record<PieceSetKey | "classic", Record<string, string>> = {
-  classic: {
-    K: "♔",
-    Q: "♕",
-    R: "♖",
-    B: "♗",
-    N: "♘",
-    P: "♙",
-    k: "♚",
-    q: "♛",
-    r: "♜",
-    b: "♝",
-    n: "♞",
-    p: "♟",
-  },
-  standard: {
-    K: "♔",
-    Q: "♕",
-    R: "♖",
-    B: "♗",
-    N: "♘",
-    P: "♙",
-    k: "♚",
-    q: "♛",
-    r: "♜",
-    b: "♝",
-    n: "♞",
-    p: "♟",
-  },
-  neo: {
-    K: "♔",
-    Q: "♕",
-    R: "♖",
-    B: "♗",
-    N: "♘",
-    P: "♙",
-    k: "♚",
-    q: "♛",
-    r: "♜",
-    b: "♝",
-    n: "♞",
-    p: "♟",
-  },
-  wood: {
-    K: "♔",
-    Q: "♕",
-    R: "♖",
-    B: "♗",
-    N: "♘",
-    P: "♙",
-    k: "♚",
-    q: "♛",
-    r: "♜",
-    b: "♝",
-    n: "♞",
-    p: "♟",
-  },
-  pixel: {
-    K: "♔",
-    Q: "♕",
-    R: "♖",
-    B: "♗",
-    N: "♘",
-    P: "♙",
-    k: "♚",
-    q: "♛",
-    r: "♜",
-    b: "♝",
-    n: "♞",
-    p: "♟",
-  },
-};
-
 const WHITE_PIECE_STYLE: React.CSSProperties = {
   color: "#ffffff",
   textShadow: "-1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000",
@@ -1956,12 +1884,15 @@ function ChessBoardInner({ onOpenShortcuts }: ChessBoardProps) {
       </header>
 
       {/* ── Spectator List Modal ── */}
-      <SpectatorListModal
-        isOpen={showSpectatorList}
-        onClose={() => setShowSpectatorList(false)}
-        spectatorCount={spectatorCount}
-        spectatorList={spectatorList}
-      />
+      {showSpectatorList && (
+        <SpectatorListModal
+          spectators={spectatorList.map(({ address, username }) => ({
+            address,
+            name: username ?? undefined,
+          }))}
+          onClose={() => setShowSpectatorList(false)}
+        />
+      )}
 
       {/* ── Main Workspace Area ── */}
       <div className="flex-1 min-h-0 min-w-0 flex flex-col lg:flex-row gap-2 lg:gap-3 overflow-hidden">

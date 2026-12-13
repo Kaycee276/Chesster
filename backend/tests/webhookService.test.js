@@ -375,6 +375,8 @@ describe("WebhookService", () => {
         last_error: "HTTP 500",
         last_status_code: 500,
         status: DLQ_STATUS.PENDING,
+        // Scheduled by the automated dead-letter retry worker (#748).
+        next_retry_at: expect.any(String),
       });
     });
 

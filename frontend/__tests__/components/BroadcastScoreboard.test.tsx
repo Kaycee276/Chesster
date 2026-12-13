@@ -35,8 +35,8 @@ describe("BroadcastScoreboard", () => {
 			/>,
 		);
 
-		expect(screen.getByRole("timer", { name: "Time remaining: 2:05" })).toBeInTheDocument();
-		expect(screen.getByRole("timer", { name: "Time remaining: 1:00" })).toBeInTheDocument();
+		expect(screen.getByRole("timer", { name: "Time remaining: 2 minutes 5 seconds" })).toBeInTheDocument();
+		expect(screen.getByRole("timer", { name: "Time remaining: 1 minute" })).toBeInTheDocument();
 		expect(screen.getByRole("group", { name: "White player, active turn" })).not.toHaveAttribute("data-low-time");
 
 		rerender(
@@ -49,7 +49,7 @@ describe("BroadcastScoreboard", () => {
 			/>,
 		);
 
-		const timer = screen.getByRole("timer", { name: "Low time warning: 9 seconds remaining" });
+		const timer = screen.getByRole("timer", { name: "Time remaining: 9 seconds" });
 		expect(timer).toHaveClass("border-red-500");
 		expect(screen.getByRole("group", { name: "White player, active turn" })).toHaveAttribute("data-low-time", "true");
 	});

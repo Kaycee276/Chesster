@@ -1189,6 +1189,8 @@ async function refundTournamentBatch(tournamentId, entries, { batchSize = 5 } = 
 		});
 	}
 	return results;
+}
+
 /**
  * Enqueue a failed escrow transaction intent for dead-letter retry processing.
  *

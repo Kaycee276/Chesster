@@ -76,7 +76,7 @@ class AudioContextMock {
     return node;
   }
 
-  createBuffer(_channels: number, length: number, _sampleRate: number) {
+  createBuffer(_channels: number, length: number) {
     return { getChannelData: () => new Float32Array(length) } as unknown as AudioBuffer;
   }
 }
