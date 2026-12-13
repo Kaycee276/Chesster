@@ -20,6 +20,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          # Master requires status checks; the release commit (CHANGELOG.md) and
+          # tag are pushed over SSH with this write deploy key, which is the only
+          # non-admin bypass on the master ruleset. semantic-release uses the
+          # SSH origin remote that this sets up.
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
