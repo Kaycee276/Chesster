@@ -4,11 +4,14 @@ const eloService = require("../services/eloService");
 
 describe("EloService dynamic ratings", () => {
 	test.each([
-		[0, 1500, 40],
-		[19, 1500, 40],
-		[20, 1500, 20],
-		[1999, 2200, 10],
-		[20, 2000, 10],
+		[0, 1500, 64],
+		[9, 1500, 64],
+		[10, 1500, 40],
+		[29, 2200, 40],
+		[30, 1500, 24],
+		[30, 2099, 24],
+		[30, 2100, 16],
+		[1999, 2200, 16],
 	])("uses the expected K-factor for %i games and rating %i", (gamesPlayed, rating, expectedK) => {
 		expect(eloService.getKFactor(gamesPlayed, rating)).toBe(expectedK);
 	});
@@ -17,11 +20,11 @@ describe("EloService dynamic ratings", () => {
 		const expected = eloService.calculateExpectedScore(1500, 1500);
 		const provisional = eloService.calculateNewRating(1500, expected, 1, eloService.getKFactor(5, 1500));
 		const established = eloService.calculateNewRating(1500, expected, 1, eloService.getKFactor(100, 1500));
-		const master = eloService.calculateNewRating(2000, expected, 1, eloService.getKFactor(200, 2000));
+		const master = eloService.calculateNewRating(2100, expected, 1, eloService.getKFactor(200, 2100));
 
-		expect(provisional).toBe(1520);
-		expect(established).toBe(1510);
-		expect(master).toBe(2005);
+		expect(provisional).toBe(1532);
+		expect(established).toBe(1512);
+		expect(master).toBe(2108);
 	});
 
 	test("applies each player's K-factor in the rating update", async () => {
@@ -61,8 +64,8 @@ describe("EloService dynamic ratings", () => {
 		await eloService.updateEloRatings("white", "black", "white", db);
 
 		expect(updates).toEqual([
-			{ id: "white", patch: { elo_rating: 1520, version: 2 } },
-			{ id: "black", patch: { elo_rating: 1490, version: 2 } },
+			{ id: "white", patch: { elo_rating: 1532, version: 2 } },
+			{ id: "black", patch: { elo_rating: 1488, version: 2 } },
 		]);
 	});
 

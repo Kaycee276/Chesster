@@ -10105,11 +10105,12 @@ fn test_creator_cancel_expired_match_refunds_creator_after_window() {
     let created_at = s.client.get_match(&gc).created_at;
 
     env.ledger().set_timestamp(created_at + CREATOR_CANCEL_WINDOW_SECS);
-    s.client.creator_cancel_expired_match(&gc, &s.p1);
+    s.client.creator_cancel_expired_match(&s.p1, &gc);
+    // Events only cover the latest invocation, so read them before any other client call.
+    let events = collect_cancelled_events(&env, &s.contract_id);
 
     assert_eq!(s.token.balance(&s.p1), balance_after_deposit + 100);
     assert_eq!(s.client.get_match(&gc).status, MatchStatus::Refunded);
-    let events = collect_cancelled_events(&env, &s.contract_id);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].reason, Symbol::new(&env, "expired"));
 }
@@ -10124,7 +10125,7 @@ fn test_creator_cancel_expired_match_rejects_before_window() {
 
     env.ledger()
         .set_timestamp(created_at + CREATOR_CANCEL_WINDOW_SECS - 1);
-    let res = s.client.try_creator_cancel_expired_match(&gc, &s.p1);
+    let res = s.client.try_creator_cancel_expired_match(&s.p1, &gc);
     assert_eq!(
         res.unwrap_err(),
         Ok(contract_error(EscrowErrorExt::MatchNotExpired as u32))
@@ -10142,7 +10143,7 @@ fn test_creator_cancel_expired_match_rejects_joined_match() {
     let created_at = s.client.get_match(&gc).created_at;
 
     env.ledger().set_timestamp(created_at + CREATOR_CANCEL_WINDOW_SECS);
-    let res = s.client.try_creator_cancel_expired_match(&gc, &s.p1);
+    let res = s.client.try_creator_cancel_expired_match(&s.p1, &gc);
     assert_eq!(
         res.unwrap_err(),
         Ok(contract_error(EscrowError::MatchNotPending as u32))
@@ -10158,7 +10159,7 @@ fn test_creator_cancel_expired_match_rejects_non_creator() {
     let created_at = s.client.get_match(&gc).created_at;
 
     env.ledger().set_timestamp(created_at + CREATOR_CANCEL_WINDOW_SECS);
-    let res = s.client.try_creator_cancel_expired_match(&gc, &s.p2);
+    let res = s.client.try_creator_cancel_expired_match(&s.p2, &gc);
     assert_eq!(
         res.unwrap_err(),
         Ok(contract_error(EscrowError::Unauthorized as u32))
@@ -10826,6 +10827,7 @@ fn test_get_player_matches_clamps_limit_to_max_page_size() {
     assert_eq!(tail.len(), 15);
     assert_eq!(tail.get(0), Some(51u64));
     assert_eq!(tail.get(14), Some(65u64));
+}
 
 #[test]
 fn test_player_tier_calculate_discounted_fee_bps() {
@@ -10996,4 +10998,37 @@ fn test_set_player_tier_rejects_unauthorized_operator() {
     client.init(&coordinator, &500);
 
     client.set_player_tier(&outsider, &player, &TierLevel::Gold, &10_000);
+}
+
+#[test]
+fn test_set_arbiters_rejects_non_coordinator() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let attacker = Address::generate(&env);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500);
+
+    let mut arbiters = Vec::new(&env);
+    arbiters.push_back(attacker.clone());
+    let res = client.try_set_arbiters(&attacker, &arbiters, &1);
+    assert_eq!(res, Err(Ok(contract_error(EscrowError::Unauthorized as u32))));
+}
+
+#[test]
+fn test_set_arbiters_allows_coordinator() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500);
+
+    let mut arbiters = Vec::new(&env);
+    arbiters.push_back(Address::generate(&env));
+    arbiters.push_back(Address::generate(&env));
+    client.set_arbiters(&coordinator, &arbiters, &2);
 }

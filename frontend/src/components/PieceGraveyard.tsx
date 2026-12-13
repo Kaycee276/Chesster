@@ -1,4 +1,3 @@
-import React from "react";
 import { PIECE_SET_SYMBOLS, type PieceSetKey } from "../utils/themeStyles";
 
 export interface PieceGraveyardProps {

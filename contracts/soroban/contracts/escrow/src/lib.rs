@@ -6072,6 +6072,9 @@ impl ChessterEscrow {
     /// * `threshold` - Required number of distinct approvals (M in M-of-N).
     pub fn set_arbiters(env: Env, admin: Address, arbiters: Vec<Address>, threshold: u32) {
         admin.require_auth();
+        if admin != Self::get_coordinator(env.clone()) {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
         let _guard = ReentrancyGuard::new(&env);
 
         if threshold == 0 || threshold > arbiters.len() {
@@ -7077,6 +7080,7 @@ impl ChessterEscrow {
 mod error_tests;
 #[cfg(test)]
 mod extended_tests;
+#[cfg(test)]
 mod test;
 #[cfg(test)]
 mod tournament_payout_tests;

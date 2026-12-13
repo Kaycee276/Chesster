@@ -28,6 +28,12 @@ export const TournamentQueueModal: React.FC<TournamentQueueModalProps> = ({
 }) => {
 	const { t } = useTranslation();
 	const [secondsLeft, setSecondsLeft] = useState(COUNTDOWN_SECONDS);
+	// Each new match restarts the countdown; reset during render instead of in the effect.
+	const [countdownMatch, setCountdownMatch] = useState(matchData);
+	if (countdownMatch !== matchData) {
+		setCountdownMatch(matchData);
+		setSecondsLeft(COUNTDOWN_SECONDS);
+	}
 	const onEnterMatchRef = useRef(onEnterMatch);
 	const hasEnterHandler = Boolean(onEnterMatch);
 
@@ -48,7 +54,6 @@ export const TournamentQueueModal: React.FC<TournamentQueueModalProps> = ({
 
 		const gameCode = matchData.gameCode;
 		let remaining = COUNTDOWN_SECONDS;
-		setSecondsLeft(remaining);
 
 		const stop = startCountdownTicker(() => {
 			remaining -= 1;
