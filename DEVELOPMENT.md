@@ -98,6 +98,12 @@ Before opening a Pull Request targeting `dev`, run the checks relevant to your c
   WASM_SIZE_JSON_OUT=sizes.json ./scripts/check-wasm-size.sh target/wasm32-unknown-unknown/release/escrow.wasm
   ```
   Run the same on the target branch and pass both JSON files to `scripts/wasm-size-report.sh HEAD_JSON BASE_JSON` to preview the comment. Comments are only posted for branches of this repository; pull requests from forks still get the report in the job summary.
+- **GitHub Actions workflow & YAML linting** (`.github/workflows/pr-lint.yml`):
+  ```bash
+  actionlint -color .github/workflows/*.yml
+  yamllint -c .yamllint.yml .github/workflows/
+  ```
+  Run `actionlint` (with `shellcheck` installed for inline `run:` script validation) and `yamllint` locally before modifying any workflow under `.github/workflows/`.
 
 ---
 

@@ -99,7 +99,10 @@ function getEligibleRatingDelta(waitSeconds) {
  */
 function getPlayerTolerance(entry, now = Date.now()) {
   const waitSeconds = Math.max(0, (now - entry.queuedAt) / 1000);
-  return Math.min(MAX_RATING_GAP, getEligibleRatingDelta(waitSeconds));
+  const baseTolerance = getEligibleRatingDelta(waitSeconds);
+  const rd = Number(entry.ratingDeviation ?? entry.rating_deviation ?? entry.rd);
+  const provisionalTolerance = Number.isFinite(rd) && rd > 110 ? Math.round(2.0 * rd) : 0;
+  return Math.min(MAX_RATING_GAP, Math.max(baseTolerance, provisionalTolerance));
 }
 
 class MatchmakingService {
@@ -150,6 +153,7 @@ class MatchmakingService {
     wagerAsset = null,
     ticketId = null,
     timeoutMs = null,
+    ratingDeviation = null,
   }) {
     if (!userId) {
       throw new Error("userId is required for matchmaking");
@@ -182,6 +186,9 @@ class MatchmakingService {
     if (asset !== null) entry.wagerAsset = asset;
     if (tc !== null) entry.timeControl = tc;
     if (typeof timeoutMs === "number") entry.timeoutMs = timeoutMs;
+    if (Number.isFinite(Number(ratingDeviation)) && ratingDeviation !== null) {
+      entry.ratingDeviation = Number(ratingDeviation);
+    }
 
     this.queue.set(entry.userId, entry);
     return entry;

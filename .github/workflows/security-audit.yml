@@ -7,9 +7,9 @@ on:
   # No path filters: these jobs are required status checks on master, so they
   # must report on every commit or merges into master would be blocked.
   push:
-    branches: [ "master", "main", "dev" ]
+    branches: ["master", "main", "dev"]
   pull_request:
-    branches: [ "master", "main", "dev" ]
+    branches: ["master", "main", "dev"]
 
 jobs:
   pnpm-audit:

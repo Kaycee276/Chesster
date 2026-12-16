@@ -219,6 +219,10 @@ pub enum EscrowErrorExt {
     NoPendingUnpause = 69,
     /// The creator-cancel window for an unjoined match has not elapsed yet (Issue #666).
     MatchNotExpired = 70,
+    /// Match is not in PendingSettlement status for dispute/finalization (Issue #797).
+    InvalidMatchStatus = 71,
+    /// Challenge/dispute ledger window is still active (Issue #797).
+    DisputeWindowActive = 72,
 }
 
 /// Payload for player deposit authorization with nonce-based replay protection (Issue #284).
@@ -247,7 +251,14 @@ pub enum MatchStatus {
     Refunded = 3,
     /// Active match emergency-refunded by a player after coordinator inactivity timelock (Issue #433).
     EmergencyRefunded = 4,
+    /// Tentative resolution proposed; awaiting challenge/dispute ledger window (Issue #797).
+    PendingSettlement = 5,
+    /// Match disputed by an authorized arbiter during the challenge window (Issue #797).
+    Disputed = 6,
 }
+
+/// Default dispute/challenge window duration in Soroban ledgers (~8-10 minutes).
+pub const DISPUTE_WINDOW_LEDGERS: u32 = 100;
 
 /// A single prize recipient in an atomic tournament payout.
 #[contracttype]
@@ -557,6 +568,10 @@ pub struct Match {
     pub status: MatchStatus,
     /// Address of player who proposed mutual cancellation (Issue #290).
     pub cancellation_proposed_by: Option<Address>,
+    /// Tentative winner proposed during the challenge/dispute window (Issue #797).
+    pub proposed_winner: Option<Address>,
+    /// Ledger sequence after which a pending settlement can be finalized (Issue #797).
+    pub challenge_until_ledger: u32,
     /// Unique match game code identifier.
     pub game_code: String,
 }
@@ -3785,6 +3800,8 @@ impl ChessterEscrow {
             max_duration_seconds,
             cancellation_proposed_by: None,
             cancellation_proposed_at: None,
+            proposed_winner: None,
+            challenge_until_ledger: 0,
         };
 
         env.storage().persistent().set(&game_code, &m);
@@ -5456,6 +5473,8 @@ impl ChessterEscrow {
                 max_duration_seconds: MATCH_EXPIRATION_SECS,
                 cancellation_proposed_by: None,
                 cancellation_proposed_at: None,
+                proposed_winner: None,
+                challenge_until_ledger: 0,
             };
 
             env.storage().persistent().set(&game_code, &m);
@@ -6178,6 +6197,74 @@ impl ChessterEscrow {
         if !arbiters.iter().any(|a| a == *arbiter) {
             panic_with_error!(env, EscrowError::Unauthorized);
         }
+    }
+
+    /// Coordinator proposes a tentative match resolution, entering `PendingSettlement`
+    /// for `DISPUTE_WINDOW_LEDGERS` ledgers so an arbiter can dispute fraudulent results (Issue #797).
+    pub fn propose_match_resolution(env: Env, game_code: String, winner: Option<Address>) {
+        let coordinator = Self::get_coordinator(env.clone());
+        coordinator.require_auth();
+
+        let mut m = Self::load_match(&env, &game_code);
+        if m.status != MatchStatus::Active {
+            panic_with_error!(&env, EscrowError::MatchNotActive);
+        }
+        if let Some(ref w) = winner {
+            if *w != m.player1 && Some(w.clone()) != m.player2 {
+                panic_with_error!(&env, EscrowError::InvalidWinner);
+            }
+        }
+
+        let challenge_until = env
+            .ledger()
+            .sequence()
+            .saturating_add(DISPUTE_WINDOW_LEDGERS);
+        m.status = MatchStatus::PendingSettlement;
+        m.proposed_winner = winner.clone();
+        m.challenge_until_ledger = challenge_until;
+
+        env.storage().persistent().set(&game_code, &m);
+        Self::bump_entry_ttl(&env, &game_code);
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("prop_res")),
+            (game_code, winner, challenge_until),
+        );
+    }
+
+    /// Finalizes a `PendingSettlement` match once the challenge ledger window has elapsed (Issue #797).
+    pub fn finalize_match(env: Env, game_code: String) {
+        let _guard = ReentrancyGuard::new(&env);
+        let coordinator = Self::get_coordinator(env.clone());
+
+        let mut m = Self::load_match(&env, &game_code);
+        if m.status != MatchStatus::PendingSettlement {
+            panic_with_error!(&env, EscrowErrorExt::InvalidMatchStatus);
+        }
+        if env.ledger().sequence() < m.challenge_until_ledger {
+            panic_with_error!(&env, EscrowErrorExt::DisputeWindowActive);
+        }
+
+        let proposed_winner = m.proposed_winner.clone();
+        Self::settle_match(&env, &coordinator, &game_code, &mut m, proposed_winner);
+    }
+
+    /// Authorized arbiter disputes a `PendingSettlement` match, freezing escrow funds (Issue #797).
+    pub fn dispute_match(env: Env, arbiter: Address, game_code: String) {
+        arbiter.require_auth();
+        Self::require_arbiter(&env, &arbiter);
+
+        let mut m = Self::load_match(&env, &game_code);
+        if m.status != MatchStatus::PendingSettlement {
+            panic_with_error!(&env, EscrowErrorExt::InvalidMatchStatus);
+        }
+
+        m.status = MatchStatus::Disputed;
+        env.storage().persistent().set(&game_code, &m);
+        Self::bump_entry_ttl(&env, &game_code);
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("disputed")),
+            (game_code, arbiter),
+        );
     }
 
     /// Cleans up settled or refunded matches older than 30 days (`STALE_MATCH_THRESHOLD_SECS`) from storage (Issue #41, #380).

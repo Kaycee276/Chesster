@@ -830,6 +830,8 @@ export const useSoundEffects = () => {
   const capturedBlack = useGameStore((s) => s.capturedBlack);
   const status = useGameStore((s) => s.status);
   const inCheck = useGameStore((s) => s.inCheck);
+  const playerColor = useGameStore((s) => s.playerColor);
+  const orientation = playerColor === "black" ? "black" : "white";
 
   const prevCapturedRef = useRef(0);
   const prevStatusRef = useRef(status);
@@ -854,11 +856,12 @@ export const useSoundEffects = () => {
       lastMove.piece.toLowerCase() === "k" && Math.abs(lastMove.to[1] - lastMove.from[1]) === 2;
     const isPromotion =
       lastMove.piece.toLowerCase() === "p" && (lastMove.to[0] === 0 || lastMove.to[0] === 7);
+    const toSquare = `${String.fromCharCode(97 + lastMove.to[1])}${8 - lastMove.to[0]}`;
 
-    if (isPromotion) soundService.promote();
-    else if (isCastle) soundService.castle();
-    else if (wasCapture) soundService.capture();
-    else soundService.move();
+    if (isPromotion) soundService.promote(toSquare, orientation);
+    else if (isCastle) soundService.castle(toSquare, orientation);
+    else if (wasCapture) soundService.capture(toSquare, orientation);
+    else soundService.move(toSquare, orientation);
   }, [lastMove]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Check sound — only on transition to in-check

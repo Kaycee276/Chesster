@@ -32,6 +32,33 @@ type OscType = OscillatorType;
 
 type ProfilePack = Exclude<SoundPack, "default" | "metallic">;
 
+export type BoardOrientation = "white" | "black";
+export type MoveSoundType = "move" | "capture" | "check" | "castle" | "promote";
+
+const FILE_PAN_MAP: Record<string, number> = {
+  a: -0.75,
+  b: -0.5,
+  c: -0.25,
+  d: 0,
+  e: 0,
+  f: 0.25,
+  g: 0.5,
+  h: 0.75,
+};
+
+/**
+ * Map a board square's file (`a`–`h`) to a stereo pan value in `[-0.75, +0.75]`,
+ * inverting left/right channels when playing from Black's perspective.
+ */
+export function getFilePanValue(square?: string, orientation: BoardOrientation = "white"): number {
+  if (!square || square.length < 1) return 0;
+  const file = square[0].toLowerCase();
+  const basePan = FILE_PAN_MAP[file];
+  if (basePan === undefined) return 0;
+  const pan = orientation === "black" ? -basePan : basePan;
+  return pan === 0 ? 0 : Math.max(-1, Math.min(1, pan));
+}
+
 const LS_MUTED_KEY = "chesster:sound:muted";
 const LS_VOLUME_KEY = "chesster:sound:volume";
 interface SoundTone {
@@ -451,17 +478,27 @@ class SoundService {
     delay = 0,
     soundType: keyof SoundProfile = "move",
     endFreq?: number,
+    pan = 0,
   ) {
     if (this._volume === 0) return;
     const ctx = this.getCtx();
     if (!ctx) return;
     let osc: OscillatorNode | null = null;
     let gain: GainNode | null = null;
+    let panner: StereoPannerNode | null = null;
     try {
       osc = ctx.createOscillator();
       gain = ctx.createGain();
       osc.connect(gain);
-      gain.connect(ctx.destination);
+
+      if (this.isSpatialAudioEnabled() && typeof ctx.createStereoPanner === "function") {
+        panner = ctx.createStereoPanner();
+        panner.pan.setValueAtTime(pan, ctx.currentTime + delay);
+        gain.connect(panner);
+        panner.connect(ctx.destination);
+      } else {
+        gain.connect(ctx.destination);
+      }
 
       const scaledVolume = volume * this._volume;
       const jitteredFreq = this.addPitchJitter(freq, soundType);
@@ -471,7 +508,7 @@ class SoundService {
       if (endFreq !== undefined) {
         osc.frequency.exponentialRampToValueAtTime(endFreq, ctx.currentTime + delay + duration);
       }
-      const nodes = [osc, gain];
+      const nodes: AudioNode[] = panner ? [osc, gain, panner] : [osc, gain];
       osc.onended = () => nodes.forEach((node) => node.disconnect());
       gain.gain.setValueAtTime(0, ctx.currentTime + delay);
       gain.gain.linearRampToValueAtTime(scaledVolume, ctx.currentTime + delay + 0.01);
@@ -481,13 +518,20 @@ class SoundService {
     } catch (error) {
       osc?.disconnect();
       gain?.disconnect();
+      panner?.disconnect();
       console.warn("Could not synthesize the chess sound.", error);
     }
   }
 
-  private playSoundEffect(effectKey: keyof SoundProfile, pack: SoundPack = this.getSoundPack()) {
+  private playSoundEffect(
+    effectKey: keyof SoundProfile,
+    pack: SoundPack = this.getSoundPack(),
+    toSquare?: string,
+    orientation: BoardOrientation = "white",
+  ) {
     const profile = SOUND_PROFILES[pack === "metallic" ? "modern-digital" : pack === "default" ? "classic-wood" : pack];
     const tones = profile[effectKey];
+    const pan = toSquare ? getFilePanValue(toSquare, orientation) : 0;
     if (pack === "metallic") {
       if (this._volume === 0) return;
       const ctx = this.getCtx();
@@ -496,35 +540,40 @@ class SoundService {
       return;
     }
     tones.forEach((tone) => {
-      this.tone(tone.freq, tone.duration, tone.type, tone.volume, tone.delay, effectKey, tone.endFreq);
+      this.tone(tone.freq, tone.duration, tone.type, tone.volume, tone.delay, effectKey, tone.endFreq, pan);
     });
   }
 
   // ── Sound effects ─────────────────────────────────────────────────────────
 
+  /** Play a move-related sound with optional spatial stereo panning */
+  playMoveSound(type: MoveSoundType, toSquare?: string, orientation: BoardOrientation = "white") {
+    this.playSoundEffect(type, this.getSoundPack(), toSquare, orientation);
+  }
+
   /** Piece moved to an empty square */
-  move() {
-    this.playSoundEffect("move");
+  move(toSquare?: string, orientation: BoardOrientation = "white") {
+    this.playSoundEffect("move", this.getSoundPack(), toSquare, orientation);
   }
 
   /** Piece captured another */
-  capture() {
-    this.playSoundEffect("capture");
+  capture(toSquare?: string, orientation: BoardOrientation = "white") {
+    this.playSoundEffect("capture", this.getSoundPack(), toSquare, orientation);
   }
 
   /** King is in check */
-  check() {
-    this.playSoundEffect("check");
+  check(toSquare?: string, orientation: BoardOrientation = "white") {
+    this.playSoundEffect("check", this.getSoundPack(), toSquare, orientation);
   }
 
   /** Castling move */
-  castle() {
-    this.playSoundEffect("castle");
+  castle(toSquare?: string, orientation: BoardOrientation = "white") {
+    this.playSoundEffect("castle", this.getSoundPack(), toSquare, orientation);
   }
 
   /** Pawn promotion */
-  promote() {
-    this.playSoundEffect("promote");
+  promote(toSquare?: string, orientation: BoardOrientation = "white") {
+    this.playSoundEffect("promote", this.getSoundPack(), toSquare, orientation);
   }
 
   /** Both players joined — game is starting */
@@ -624,6 +673,14 @@ class SoundService {
   getSoundPack(): SoundPack {
     const pack = useThemeStore.getState().soundPack;
     return isSoundPack(pack) ? pack : "wood";
+  }
+
+  setSpatialAudioEnabled(enabled: boolean) {
+    useThemeStore.getState().setSpatialAudioEnabled(enabled);
+  }
+
+  isSpatialAudioEnabled(): boolean {
+    return useThemeStore.getState().spatialAudioEnabled;
   }
 
   /**

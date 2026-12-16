@@ -88,4 +88,41 @@ describe("EloService dynamic ratings", () => {
 		expect(afterInactivity.ratingDeviation).toBeGreaterThan(player.ratingDeviation);
 		expect(atCap.ratingDeviation).toBe(350);
 	});
+
+	test("identifies provisional players when RD > 110", () => {
+		expect(eloService.isProvisional(350)).toBe(true);
+		expect(eloService.isProvisional(111)).toBe(true);
+		expect(eloService.isProvisional(110)).toBe(false);
+		expect(eloService.isProvisional({ ratingDeviation: 50 })).toBe(false);
+		expect(eloService.isProvisional({ rating_deviation: 200 })).toBe(true);
+	});
+
+	test("gives provisional players substantial rating gains and established players low-variance adjustments", () => {
+		const provisional = { rating: 1500, ratingDeviation: 350, volatility: 0.06 };
+		const established = { rating: 1500, ratingDeviation: 50, volatility: 0.06 };
+
+		const result = eloService.calculateNewRatings(provisional, established, 1);
+
+		// Provisional player beating an equal-rated established player gains > 100 Elo
+		expect(result.playerA.rating - provisional.rating).toBeGreaterThan(100);
+		expect(result.playerA.ratingDeviation).toBeLessThan(provisional.ratingDeviation);
+
+		// Established player has a small, stable adjustment
+		expect(Math.abs(result.playerB.rating - established.rating)).toBeLessThan(20);
+		expect(result.playerB.isProvisional).toBe(false);
+	});
+
+	test("expands matchmaking tolerance for provisional players based on RD", () => {
+		const { getPlayerTolerance } = require("../services/matchmakingService");
+		const now = Date.now();
+
+		// Established player at 0s wait uses base tolerance (50)
+		expect(getPlayerTolerance({ queuedAt: now, ratingDeviation: 50 }, now)).toBe(50);
+
+		// Provisional player (RD = 150) at 0s wait expands to 2 * 150 = 300
+		expect(getPlayerTolerance({ queuedAt: now, ratingDeviation: 150 }, now)).toBe(300);
+
+		// Provisional player (RD = 350) at 0s wait caps at MAX_RATING_GAP (400)
+		expect(getPlayerTolerance({ queuedAt: now, ratingDeviation: 350 }, now)).toBe(400);
+	});
 });
