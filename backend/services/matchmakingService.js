@@ -36,39 +36,158 @@ const MAX_POOL_TICKETS = 200; // pending tickets considered per worker iteration
 const DEFAULT_READ_COUNT = 10;
 const metricsRoutes = require("../routes/metricsRoutes");
 
-// Issue #552: Skill-based matchmaking (SBMM) expansion windows over wait time
+// Issue #552: Legacy linear SBMM expansion constants (retained for backwards compatibility)
 const SBMM_BASE_TOLERANCE = 75;
 const SBMM_MAX_TOLERANCE = 400;
 const SBMM_STEP = 75;
+const SBMM_STEP_INTERVAL_SEC = 15;
 const EXPANSION_THRESHOLDS_SEC = [15, 30, 45];
 
+// Issue #886: Unified matchmaking rating-window expansion strategies.
+// Exponential brackets are the default for both in-memory and Redis Streams queues:
+//   - 0s  <= wait < 10s : ±50
+//   - 10s <= wait < 25s : ±100 (10s inclusive)
+//   - 25s <= wait < 45s : ±200 (25s inclusive)
+//   - 45s <= wait       : ±400 (45s inclusive, capped at MAX_RATING_GAP)
+const DEFAULT_EXPANSION_STRATEGY = "exponential";
+
+const EXPONENTIAL_BRACKETS = Object.freeze([
+  Object.freeze({ minSeconds: 45, tolerance: 400 }),
+  Object.freeze({ minSeconds: 25, tolerance: 200 }),
+  Object.freeze({ minSeconds: 10, tolerance: 100 }),
+  Object.freeze({ minSeconds: 0, tolerance: 50 }),
+]);
+
+const EXPANSION_STRATEGIES = Object.freeze({
+  exponential: Object.freeze({
+    name: "exponential",
+    brackets: EXPONENTIAL_BRACKETS,
+    maxTolerance: MAX_RATING_GAP,
+    thresholdsSec: Object.freeze([10, 25, 45]),
+    compute(elapsedSeconds, { maxTolerance = MAX_RATING_GAP } = {}) {
+      const wait = Math.max(0, Number(elapsedSeconds) || 0);
+      const bracket = EXPONENTIAL_BRACKETS.find((b) => wait >= b.minSeconds);
+      const tolerance = bracket ? bracket.tolerance : 50;
+      return Math.min(tolerance, maxTolerance);
+    },
+  }),
+  linear: Object.freeze({
+    name: "linear",
+    baseTolerance: SBMM_BASE_TOLERANCE,
+    step: SBMM_STEP,
+    stepIntervalSec: SBMM_STEP_INTERVAL_SEC,
+    maxTolerance: SBMM_MAX_TOLERANCE,
+    thresholdsSec: Object.freeze([...EXPANSION_THRESHOLDS_SEC]),
+    compute(
+      elapsedSeconds,
+      {
+        baseTolerance = SBMM_BASE_TOLERANCE,
+        maxTolerance = SBMM_MAX_TOLERANCE,
+        step = SBMM_STEP,
+        stepIntervalSec = SBMM_STEP_INTERVAL_SEC,
+      } = {}
+    ) {
+      const wait = Math.max(0, Number(elapsedSeconds) || 0);
+      const steps = Math.floor(wait / stepIntervalSec);
+      const expanded = baseTolerance + steps * step;
+      return Math.min(expanded, maxTolerance);
+    },
+  }),
+});
+
 /**
- * Calculate dynamic Elo tolerance window over wait time (Issue #552):
- * - 0-15s: 75 Elo
- * - 16-30s: 150 Elo
- * - 31-45s: 250 Elo (or 75 + steps * 75 capped at 400)
+ * Resolve the rating tolerance window for a queued player/ticket using a unified
+ * strategy table ("exponential" default or "linear" legacy SBMM) (Issue #886).
+ *
+ * Exact boundary behavior ("exponential"):
+ *   - [0s, 10s)  -> ±50
+ *   - [10s, 25s) -> ±100
+ *   - [25s, 45s) -> ±200
+ *   - [45s, ∞)   -> ±400 (capped at maxTolerance)
+ *
+ * Exact boundary behavior ("linear"):
+ *   - baseTolerance (75) + floor(elapsedSeconds / 15) * step (75), capped at maxTolerance (400)
+ *
+ * @param {number} queuedAt - Timestamp (ms) when the player/ticket entered the queue
+ * @param {object} [options]
+ * @param {"exponential"|"linear"} [options.strategy="exponential"]
+ * @param {number} [options.now=Date.now()]
+ * @param {number} [options.baseTolerance]
+ * @param {number} [options.maxTolerance]
+ * @param {number} [options.step]
+ * @returns {number}
+ */
+function resolveRatingWindow(
+  queuedAt,
+  {
+    strategy = DEFAULT_EXPANSION_STRATEGY,
+    now = Date.now(),
+    baseTolerance,
+    maxTolerance,
+    step,
+  } = {}
+) {
+  const strategyConfig = EXPANSION_STRATEGIES[strategy];
+  if (!strategyConfig) {
+    throw new Error(
+      `Unknown matchmaking expansion strategy "${strategy}". Expected one of: ${Object.keys(EXPANSION_STRATEGIES).join(", ")}`
+    );
+  }
+  const elapsedSeconds = Math.max(0, (now - queuedAt) / 1000);
+  return strategyConfig.compute(elapsedSeconds, {
+    ...(baseTolerance !== undefined ? { baseTolerance } : {}),
+    ...(maxTolerance !== undefined ? { maxTolerance } : {}),
+    ...(step !== undefined ? { step } : {}),
+  });
+}
+
+/**
+ * Calculate dynamic Elo tolerance window over wait time (Issues #552, #886).
+ * Preserves legacy positional-argument linear SBMM behavior by default while
+ * allowing opt-in to any unified strategy via an options object or 5th argument.
  *
  * @param {number} queuedAt - Timestamp when the player/ticket entered the queue
- * @param {number} [baseTolerance=75]
+ * @param {number|object} [baseTolerance=75] - Base tolerance or options object `{ strategy, now, baseTolerance, maxTolerance }`
  * @param {number} [maxTolerance=400]
  * @param {number} [now=Date.now()]
+ * @param {object} [options]
+ * @param {"linear"|"exponential"} [options.strategy="linear"]
  * @returns {number}
  */
 function calculateEloTolerance(
   queuedAt,
   baseTolerance = SBMM_BASE_TOLERANCE,
   maxTolerance = SBMM_MAX_TOLERANCE,
-  now = Date.now()
+  now = Date.now(),
+  options = {}
 ) {
-  const elapsedSeconds = Math.max(0, (now - queuedAt) / 1000);
-  const steps = Math.floor(elapsedSeconds / 15);
-  const expanded = baseTolerance + steps * SBMM_STEP;
-  return Math.min(expanded, maxTolerance);
+  if (baseTolerance && typeof baseTolerance === "object") {
+    const {
+      strategy = DEFAULT_EXPANSION_STRATEGY,
+      now: optNow = Date.now(),
+      baseTolerance: optBase = SBMM_BASE_TOLERANCE,
+      maxTolerance: optMax = SBMM_MAX_TOLERANCE,
+    } = baseTolerance;
+    return resolveRatingWindow(queuedAt, {
+      strategy,
+      now: optNow,
+      baseTolerance: optBase,
+      maxTolerance: optMax,
+    });
+  }
+
+  const strategy = options?.strategy || "linear";
+  return resolveRatingWindow(queuedAt, {
+    strategy,
+    now,
+    baseTolerance,
+    maxTolerance,
+  });
 }
 
 /**
  * Compute the eligible rating delta for a queue entry based on wait time.
- * This implements exponential bracket expansion at specific time boundaries:
+ * Delegates to the unified EXPANSION_STRATEGIES table (default: "exponential"):
  *   - 0s to <10s:   ±50
  *   - 10s to <25s:  ±100
  *   - 25s to <45s:  ±200
@@ -80,26 +199,31 @@ function calculateEloTolerance(
  *   - At exactly 45s, the bracket is ±400 (upper boundary is included)
  *
  * @param {number} waitSeconds - Seconds the player has been in the queue
+ * @param {"exponential"|"linear"} [strategy="exponential"]
  * @returns {number} Rating delta in ±points
  */
-function getEligibleRatingDelta(waitSeconds) {
-	if (waitSeconds < 10) return 50;
-	if (waitSeconds < 25) return 100;
-	if (waitSeconds < 45) return 200;
-	return 400;
+function getEligibleRatingDelta(waitSeconds, strategy = DEFAULT_EXPANSION_STRATEGY) {
+  const strategyConfig = EXPANSION_STRATEGIES[strategy];
+  if (!strategyConfig) {
+    throw new Error(
+      `Unknown matchmaking expansion strategy "${strategy}". Expected one of: ${Object.keys(EXPANSION_STRATEGIES).join(", ")}`
+    );
+  }
+  return strategyConfig.compute(waitSeconds);
 }
 
 /**
  * Current rating tolerance for a queue entry:
- * Uses getEligibleRatingDelta() to determine the bracket, then caps at MAX_RATING_GAP.
+ * Uses resolveRatingWindow() with the configured strategy (default: "exponential"),
+ * applies provisional Glicko-2 RD widening when applicable, then caps at MAX_RATING_GAP.
  *
- * @param {{ queuedAt: number }} entry
+ * @param {{ queuedAt: number, ratingDeviation?: number }} entry
  * @param {number} [now=Date.now()]
+ * @param {{ strategy?: "exponential"|"linear" }} [options]
  * @returns {number}
  */
-function getPlayerTolerance(entry, now = Date.now()) {
-  const waitSeconds = Math.max(0, (now - entry.queuedAt) / 1000);
-  const baseTolerance = getEligibleRatingDelta(waitSeconds);
+function getPlayerTolerance(entry, now = Date.now(), { strategy = DEFAULT_EXPANSION_STRATEGY } = {}) {
+  const baseTolerance = resolveRatingWindow(entry.queuedAt, { strategy, now });
   const rd = Number(entry.ratingDeviation ?? entry.rating_deviation ?? entry.rd);
   const provisionalTolerance = Number.isFinite(rd) && rd > 110 ? Math.round(2.0 * rd) : 0;
   return Math.min(MAX_RATING_GAP, Math.max(baseTolerance, provisionalTolerance));
@@ -125,11 +249,17 @@ class MatchmakingService {
     }
   }
 
-  constructor() {
+  constructor({ expansionStrategy = DEFAULT_EXPANSION_STRATEGY } = {}) {
+    if (!EXPANSION_STRATEGIES[expansionStrategy]) {
+      throw new Error(
+        `Unknown matchmaking expansion strategy "${expansionStrategy}". Expected one of: ${Object.keys(EXPANSION_STRATEGIES).join(", ")}`
+      );
+    }
     // Map<userId, { userId, socketId, elo, wagerTier, queuedAt }>
     this.queue = new Map();
     this.defaultElo = 1200;
     this.maxRatingGap = MAX_RATING_GAP;
+    this.expansionStrategy = expansionStrategy;
     this.pollTimer = null;
     this._pairedGames = [];
     this._pairedPlayerIds = new Set();
@@ -284,21 +414,24 @@ class MatchmakingService {
     if ((a.wagerAsset || null) !== (b.wagerAsset || null)) return false;
     if ((a.timeControl || null) !== (b.timeControl || null)) return false;
     const gap = Math.abs(a.elo - b.elo);
-    const tolA = getPlayerTolerance(a, now);
-    const tolB = getPlayerTolerance(b, now);
+    const tolA = getPlayerTolerance(a, now, { strategy: this.expansionStrategy });
+    const tolB = getPlayerTolerance(b, now, { strategy: this.expansionStrategy });
     const allowedTolerance = useMaxTolerance ? Math.max(tolA, tolB) : Math.min(tolA, tolB);
     return gap <= Math.min(allowedTolerance, this.maxRatingGap);
   }
 
   /**
-   * Check queue entries for wait-time expansion thresholds (15s, 30s, 45s)
-   * and invoke onExpand / notify client if crossed. (Issue #552)
+   * Check queue entries for wait-time expansion thresholds
+   * and invoke onExpand / notify client if crossed. (Issues #552, #886)
    *
    * @param {number} [now=Date.now()]
    * @param {Function} [onExpand]
+   * @param {{ strategy?: "linear"|"exponential" }} [options]
    * @returns {Array<object>} list of triggered expansion notifications
    */
-  checkQueueExpansions(now = Date.now(), onExpand = null) {
+  checkQueueExpansions(now = Date.now(), onExpand = null, { strategy = "linear" } = {}) {
+    const strategyConfig = EXPANSION_STRATEGIES[strategy] || EXPANSION_STRATEGIES.linear;
+    const thresholds = strategyConfig.thresholdsSec;
     const expansions = [];
     for (const entry of this.queue.values()) {
       const elapsedSec = Math.floor(Math.max(0, now - entry.queuedAt) / 1000);
@@ -306,15 +439,13 @@ class MatchmakingService {
         entry.expandedThresholds = new Set();
       }
 
-      for (const threshold of EXPANSION_THRESHOLDS_SEC) {
+      for (const threshold of thresholds) {
         if (elapsedSec >= threshold && !entry.expandedThresholds.has(threshold)) {
           entry.expandedThresholds.add(threshold);
-          const currentRadius = calculateEloTolerance(
-            entry.queuedAt,
-            SBMM_BASE_TOLERANCE,
-            SBMM_MAX_TOLERANCE,
-            now
-          );
+          const currentRadius = resolveRatingWindow(entry.queuedAt, {
+            strategy: strategyConfig.name,
+            now,
+          });
           const payload = {
             userId: entry.userId,
             socketId: entry.socketId,
@@ -500,7 +631,7 @@ class MatchmakingService {
     return {
       ...entry,
       waitTimeSeconds: Math.floor((now - entry.queuedAt) / 1000),
-      ratingTolerance: getPlayerTolerance(entry, now),
+      ratingTolerance: getPlayerTolerance(entry, now, { strategy: this.expansionStrategy }),
     };
   }
 
@@ -1022,6 +1153,10 @@ module.exports.MatchmakingService = MatchmakingService;
 module.exports.getPlayerTolerance = getPlayerTolerance;
 module.exports.getEligibleRatingDelta = getEligibleRatingDelta;
 module.exports.calculateEloTolerance = calculateEloTolerance;
+module.exports.resolveRatingWindow = resolveRatingWindow;
+module.exports.EXPANSION_STRATEGIES = EXPANSION_STRATEGIES;
+module.exports.EXPONENTIAL_BRACKETS = EXPONENTIAL_BRACKETS;
+module.exports.DEFAULT_EXPANSION_STRATEGY = DEFAULT_EXPANSION_STRATEGY;
 module.exports.EXPANSION_THRESHOLDS_SEC = EXPANSION_THRESHOLDS_SEC;
 module.exports.STREAM_CONFIG = Object.freeze({
   STREAM_KEY: MATCHMAKING_STREAM_KEY,

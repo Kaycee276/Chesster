@@ -14,6 +14,7 @@ const { parseUciMove, toUciMove, pickHeuristicMove, getLegalMoves } = require(".
  * Protocol with the pool:
  *   in:  { type: "task", id, payload: { fen, board, turn, lastMove, skillLevel, depth, moveTimeMs, deadline } }
  *        { type: "task", id, payload: { kind: "analyze", fen, depth, deadline } } -> result { bestMove, scoreCp }
+ *        { type: "task", id, payload: { kind: "analyze-multipv", fen, depth, multiPv, deadline } } -> result { bestMove, depth, multiPv, lines }
  *        (`deadline` is an absolute Date.now() timestamp set by the pool)
  *   out: { type: "result", id, result } | { type: "result", id, error: { message, code } }
  *   out: { type: "engine-pid", pid }   (pid of the engine process, null once it is gone)
@@ -33,6 +34,59 @@ function timeoutError(message) {
 	const err = new Error(message);
 	err.code = "ENGINE_TIMEOUT";
 	return err;
+}
+
+/**
+ * Parse a single UCI `info` line containing a score and principal variation
+ * into a structured MultiPV candidate entry (Issue #888).
+ *
+ * @param {string} line
+ * @returns {{ rank: number, depth: number|null, cp: number|null, mate: number|null, pv: string[] }|null}
+ */
+function parseMultiPvInfoLine(line) {
+	if (typeof line !== "string" || !line.startsWith("info ")) return null;
+	const depthMatch = line.match(/\bdepth\s+(\d+)/);
+	const scoreMatch = line.match(/\bscore\s+(cp|mate)\s+(-?\d+)/);
+	const pvMatch = line.match(/\bpv\s+(.+)$/);
+	if (!scoreMatch || !pvMatch) return null;
+
+	const multiPvMatch = line.match(/\bmultipv\s+(\d+)/);
+	const rank = multiPvMatch ? Number(multiPvMatch[1]) : 1;
+	const depth = depthMatch ? Number(depthMatch[1]) : null;
+	const cp = scoreMatch[1] === "cp" ? Number(scoreMatch[2]) : null;
+	const mate = scoreMatch[1] === "mate" ? Number(scoreMatch[2]) : null;
+	const pv = pvMatch[1].trim().split(/\s+/).filter(Boolean);
+	if (pv.length === 0) return null;
+
+	return { rank, depth, cp, mate, pv };
+}
+
+/**
+ * Deduplicate and sort parsed UCI MultiPV info lines, keeping the deepest
+ * reported line per rank (`1..maxLines`) sorted ascending by rank (Issue #888).
+ *
+ * @param {Array<string|object>} infoLines
+ * @param {number} [maxLines=5]
+ * @returns {{ depth: number, lines: Array<{ rank: number, depth: number|null, cp: number|null, mate: number|null, pv: string[] }> }}
+ */
+function parseMultiPvLines(infoLines = [], maxLines = 5) {
+	const byRank = new Map();
+	let maxDepth = 0;
+
+	for (const raw of infoLines) {
+		const parsed = typeof raw === "string" ? parseMultiPvInfoLine(raw) : raw;
+		if (!parsed || !Number.isInteger(parsed.rank) || parsed.rank < 1 || parsed.rank > maxLines) continue;
+		const prev = byRank.get(parsed.rank);
+		const curDepth = parsed.depth ?? 0;
+		const prevDepth = prev && prev.depth !== null ? prev.depth : -1;
+		if (!prev || curDepth >= prevDepth) {
+			byRank.set(parsed.rank, parsed);
+		}
+		if (curDepth > maxDepth) maxDepth = curDepth;
+	}
+
+	const lines = Array.from(byRank.values()).sort((a, b) => a.rank - b.rank);
+	return { depth: maxDepth, lines };
 }
 
 /** Standard castling needs FEN rights that the board-only move enumerator does not track. */
@@ -83,6 +137,7 @@ class UciEngine {
 		this.dead = false;
 		this.buffer = "";
 		this.waiters = new Set();
+		this.lastMultiPv = 1;
 	}
 
 	_start() {
@@ -176,10 +231,28 @@ class UciEngine {
 		return this._go({ fen, skillLevel: 20, goCommand: `go depth ${depth}`, deadline });
 	}
 
-	async _go({ fen, skillLevel, goCommand, deadline }) {
+	/**
+	 * Run a full-strength fixed-depth MultiPV search and return sorted candidate lines (Issue #888).
+	 */
+	analyzeMultiPv({ fen, depth, multiPv = 3, deadline }) {
+		return this._go({
+			fen,
+			skillLevel: 20,
+			multiPv,
+			goCommand: `go depth ${depth}`,
+			deadline,
+			collectMultiPv: true,
+		});
+	}
+
+	async _go({ fen, skillLevel, multiPv = 1, goCommand, deadline, collectMultiPv = false }) {
 		await this._handshake(deadline);
 
 		this.send(`setoption name Skill Level value ${skillLevel}`);
+		if (collectMultiPv || this.lastMultiPv !== multiPv) {
+			this.send(`setoption name MultiPV value ${multiPv}`);
+			this.lastMultiPv = multiPv;
+		}
 		// Every request is an independent position, so drop the previous
 		// game's hash/history before searching.
 		this.send("ucinewgame");
@@ -188,7 +261,11 @@ class UciEngine {
 		await ready;
 
 		let scoreCp = null;
+		const infoLines = collectMultiPv ? [] : null;
 		const bestMove = this.waitFor((line) => {
+			if (collectMultiPv && line.startsWith("info ")) {
+				infoLines.push(line);
+			}
 			const score = line.match(/\bscore\s+(cp|mate)\s+(-?\d+)/);
 			if (score) {
 				scoreCp = score[1] === "mate" ? Math.sign(Number(score[2])) * 100000 : Number(score[2]);
@@ -198,7 +275,17 @@ class UciEngine {
 		this.send(`position fen ${fen}`);
 		this.send(goCommand);
 		const line = await bestMove;
-		return { bestMove: line.split(/\s+/)[1], scoreCp };
+		const bestMoveToken = line.split(/\s+/)[1];
+		if (collectMultiPv) {
+			const parsed = parseMultiPvLines(infoLines, multiPv);
+			return {
+				bestMove: bestMoveToken === "(none)" ? null : bestMoveToken,
+				depth: parsed.depth || null,
+				multiPv,
+				lines: parsed.lines,
+			};
+		}
+		return { bestMove: bestMoveToken, scoreCp };
 	}
 
 	kill() {
@@ -315,12 +402,32 @@ function createMoveHandler({ enginePath, engineArgs = [], onEnginePid } = {}) {
 		}
 	}
 
+	/** Full-strength MultiPV candidate-line analysis (Issue #888). */
+	async function analyzeMultiPv(task) {
+		if (!enginePath || Date.now() < engineUnavailableUntil) {
+			const err = new Error("Stockfish engine is unavailable for analysis");
+			err.code = "ENGINE_UNAVAILABLE";
+			throw err;
+		}
+		try {
+			return await ensureEngine().analyzeMultiPv({
+				fen: task.fen,
+				depth: task.depth,
+				multiPv: task.multiPv,
+				deadline: task.deadline - FALLBACK_RESERVE_MS,
+			});
+		} catch (err) {
+			discardEngine(err);
+			throw err;
+		}
+	}
+
 	function dispose() {
 		if (engine) engine.kill();
 		engine = null;
 	}
 
-	return { computeMove, analyzePosition, dispose };
+	return { computeMove, analyzePosition, analyzeMultiPv, dispose };
 }
 
 if (!isMainThread && parentPort) {
@@ -333,9 +440,11 @@ if (!isMainThread && parentPort) {
 	parentPort.on("message", async (message) => {
 		if (!message || message.type !== "task") return;
 		try {
-			const result = message.payload.kind === "analyze"
-				? await handler.analyzePosition(message.payload)
-				: await handler.computeMove(message.payload);
+			const result = message.payload.kind === "analyze-multipv"
+				? await handler.analyzeMultiPv(message.payload)
+				: message.payload.kind === "analyze"
+					? await handler.analyzePosition(message.payload)
+					: await handler.computeMove(message.payload);
 			parentPort.postMessage({ type: "result", id: message.id, result });
 		} catch (err) {
 			parentPort.postMessage({ type: "result", id: message.id, error: { message: err.message, code: err.code } });
@@ -345,4 +454,11 @@ if (!isMainThread && parentPort) {
 	parentPort.on("close", () => handler.dispose());
 }
 
-module.exports = { UciEngine, createMoveHandler, isLegalCastlingMove, ENGINE_RETRY_COOLDOWN_MS };
+module.exports = {
+	UciEngine,
+	createMoveHandler,
+	isLegalCastlingMove,
+	parseMultiPvInfoLine,
+	parseMultiPvLines,
+	ENGINE_RETRY_COOLDOWN_MS,
+};

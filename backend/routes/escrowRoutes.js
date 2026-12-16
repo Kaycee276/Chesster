@@ -1,9 +1,25 @@
 const express = require("express");
+const { z } = require("zod");
 const router = express.Router();
 const escrowService = require("../services/escrowService");
+const prisma = require("../config/prisma");
 const { verifyRequestSignature, verifyCoordinatorSignature } = require("../middlewares/signatureAuth");
 
 escrowService.init();
+
+const gameCodeParamSchema = z
+  .string()
+  .trim()
+  .min(1, "gameCode is required")
+  .max(64, "gameCode is too long");
+
+const refundRequestSchema = z.object({
+  gameCode: z
+    .string({ required_error: "gameCode is required" })
+    .trim()
+    .min(1, "gameCode is required")
+    .max(64, "gameCode is too long"),
+});
 
 /**
  * Health check
@@ -13,6 +29,36 @@ router.get("/info", (req, res) => {
     ok: true,
     contract: process.env.ESCROW_CONTRACT_ADDRESS || null,
   });
+});
+
+/**
+ * GET /api/escrow/:gameCode/dispute
+ * Fetch on-chain dispute status for a match (Issue #885)
+ */
+router.get("/:gameCode/dispute", async (req, res) => {
+  try {
+    const parsedCode = gameCodeParamSchema.safeParse(req.params.gameCode);
+    if (!parsedCode.success) {
+      return res.status(400).json({
+        success: false,
+        error: parsedCode.error.issues[0]?.message || "Invalid gameCode",
+      });
+    }
+
+    const dispute = await escrowService.getDispute(parsedCode.data);
+    if (!dispute) {
+      return res.status(404).json({ success: false, error: "Dispute not found" });
+    }
+
+    return res.json({ success: true, data: dispute });
+  } catch (err) {
+    console.error("escrow/dispute", err);
+    const msg = String(err?.message || "");
+    if (/DisputeNotFound|MatchNotFound|not found/i.test(msg)) {
+      return res.status(404).json({ success: false, error: "Dispute not found" });
+    }
+    return res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 /**
@@ -152,6 +198,71 @@ router.post("/resolve", (req, res, next) => {
   } catch (err) {
     console.error("escrow/resolve", err);
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * POST /api/escrow/refund
+ * Claim an on-chain escrow refund for an eligible match and persist refund metadata (Issue #885).
+ * Protected by Stellar Ed25519 request signature authentication.
+ * Body: { gameCode }
+ */
+router.post("/refund", verifyRequestSignature(), async (req, res) => {
+  try {
+    const parsed = refundRequestSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        error: parsed.error.issues[0]?.message || "Invalid request body",
+        details: parsed.error.issues,
+      });
+    }
+
+    const { gameCode } = parsed.data;
+    const callerAddress = req.authenticatedPublicKey;
+
+    if (prisma && prisma.game && typeof prisma.game.findUnique === "function") {
+      const game = await prisma.game.findUnique({ where: { game_code: gameCode } });
+      if (!game) {
+        return res.status(404).json({ success: false, error: "Game not found" });
+      }
+    }
+
+    const receipt = await escrowService.claimRefund(gameCode, callerAddress);
+    const txHash = receipt?.hash || receipt?.txHash || null;
+
+    if (prisma && prisma.game && typeof prisma.game.update === "function") {
+      await prisma.game.update({
+        where: { game_code: gameCode },
+        data: {
+          escrow_refund_status: "refunded",
+          escrow_refund_tx: txHash,
+        },
+      });
+    }
+
+    return res.json({
+      success: true,
+      gameCode,
+      callerAddress,
+      escrow_refund_status: "refunded",
+      escrow_refund_tx: txHash,
+      txHash,
+      blockNumber: receipt?.blockNumber ?? receipt?.ledger ?? null,
+    });
+  } catch (err) {
+    console.error("escrow/refund", err);
+    const msg = String(err?.message || "");
+    if (err?.code === "P2025" || /MatchNotFound|not found/i.test(msg)) {
+      return res.status(404).json({ success: false, error: "Game or escrow match not found" });
+    }
+    if (/Unauthorized/i.test(msg)) {
+      return res.status(403).json({ success: false, error: err.message });
+    }
+    if (/TimeoutNotReached|TimeoutNotExpired|AlreadyResolvedOrRefunded|DisputeTimeLockActive|DisputeLocked/i.test(msg)) {
+      return res.status(409).json({ success: false, error: err.message });
+    }
+    return res.status(500).json({ success: false, error: err.message });
   }
 });
 

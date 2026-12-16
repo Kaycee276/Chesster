@@ -1,8 +1,36 @@
+const { z } = require("zod");
 const botService = require("../services/botService");
+const { parseBotFen } = require("../services/botInput");
 const gameModel = require("../models/gameModel");
 
-// Worker-pool failures are capacity problems, not bad input (Issue #241).
-const BOT_ERROR_STATUS = { BOT_TIMEOUT: 504, BOT_QUEUE_FULL: 503, BOT_POOL_CLOSED: 503, BOT_INVALID_INPUT: 400 };
+// Worker-pool failures are capacity problems, not bad input (Issue #241, #888).
+const BOT_ERROR_STATUS = {
+	BOT_TIMEOUT: 504,
+	BOT_QUEUE_FULL: 503,
+	BOT_POOL_CLOSED: 503,
+	ENGINE_UNAVAILABLE: 503,
+	BOT_INVALID_INPUT: 400,
+};
+
+const analyzePositionSchema = z.object({
+	fen: z
+		.string({ required_error: "fen is required" })
+		.trim()
+		.min(1, "fen is required")
+		.max(200, "fen is too long"),
+	depth: z
+		.number({ invalid_type_error: "depth must be an integer between 1 and 18" })
+		.int("depth must be an integer between 1 and 18")
+		.min(1, "depth must be between 1 and 18")
+		.max(18, "depth must be between 1 and 18")
+		.default(12),
+	multiPv: z
+		.number({ invalid_type_error: "multiPv must be an integer between 1 and 5" })
+		.int("multiPv must be an integer between 1 and 5")
+		.min(1, "multiPv must be between 1 and 5")
+		.max(5, "multiPv must be between 1 and 5")
+		.default(3),
+});
 
 function statusForError(error, fallbackStatus) {
 	return BOT_ERROR_STATUS[error && error.code] || fallbackStatus;
@@ -92,6 +120,32 @@ class BotController {
 			res.json({ success: true, data: updatedGame, move });
 		} catch (error) {
 			res.status(statusForError(error, 400)).json({ success: false, error: error.message });
+		}
+	}
+
+	/**
+	 * POST /api/bot/analyze-position
+	 * Run bounded UCI MultiPV analysis for a FEN position (Issue #888).
+	 * Body: { fen, depth = 12 (1..18), multiPv = 3 (1..5) }
+	 */
+	async analyzePosition(req, res) {
+		try {
+			const parsed = analyzePositionSchema.safeParse(req.body || {});
+			if (!parsed.success) {
+				return res.status(400).json({
+					success: false,
+					error: parsed.error.issues[0]?.message || "Invalid analyze-position payload",
+					details: parsed.error.issues,
+				});
+			}
+
+			const { fen, depth, multiPv } = parsed.data;
+			const position = parseBotFen(fen);
+			const analysis = await botService.analyzePosition(position.fen, { depth, multiPv });
+
+			return res.json({ success: true, data: analysis });
+		} catch (error) {
+			return res.status(statusForError(error, 500)).json({ success: false, error: error.message });
 		}
 	}
 }
