@@ -7858,6 +7858,8 @@ mod error_tests;
 #[cfg(test)]
 mod extended_tests;
 #[cfg(test)]
+mod stateful_fuzz_tests;
+#[cfg(test)]
 mod test;
 #[cfg(test)]
 mod tournament_payout_tests;
