@@ -22,6 +22,12 @@ function normalizeAmount(value) {
 	throw new Error("Rake amount must be a non-negative integer");
 }
 
+function maskWalletAddress(address) {
+	if (!address || typeof address !== "string") return "";
+	if (address.length <= 8) return address;
+	return `${address.slice(0, 4)}...${address.slice(-4)}`;
+}
+
 class ReferralService {
 	constructor({ db = supabase, payoutTransfer } = {}) {
 		this.db = db;
@@ -60,6 +66,54 @@ class ReferralService {
 
 		const creditedAmount = BigInt(data || 0);
 		return { credited: creditedAmount > 0n, amount: creditedAmount.toString() };
+	}
+
+	async getReferredUsers(walletAddress, { page = 1, limit = 20, status = "all" } = {}) {
+		if (!walletAddress) throw new Error("Referrer wallet is required");
+
+		const parsedPage = Number.parseInt(page, 10);
+		const safePage = Number.isNaN(parsedPage) ? 1 : Math.max(1, parsedPage);
+		const parsedLimit = Number.parseInt(limit, 10);
+		const safeLimit = Number.isNaN(parsedLimit) ? 20 : Math.min(50, Math.max(1, parsedLimit));
+		const from = (safePage - 1) * safeLimit;
+		const to = from + safeLimit - 1;
+
+		let query = this.db
+			.from("referral_program")
+			.select("referred_address, referred_at, status", { count: "exact" })
+			.eq("referrer_address", walletAddress);
+
+		if (status && status !== "all") {
+			query = query.eq("status", status);
+		}
+
+		const { data, count, error } = await query
+			.order("referred_at", { ascending: false })
+			.range(from, to);
+
+		if (error) throw error;
+
+		const rows = data || [];
+		const total = typeof count === "number" ? count : rows.length;
+		const totalPages = total === 0 ? 0 : Math.ceil(total / safeLimit);
+
+		const items = rows.map((row) => ({
+			address: maskWalletAddress(row.referred_address),
+			referredAt: row.referred_at,
+			status: row.status,
+			matchesPlayed: Number(row.matches_played || 0),
+			commissionEarned: String(row.commission_earned || "0"),
+		}));
+
+		return {
+			items,
+			pagination: {
+				page: safePage,
+				limit: safeLimit,
+				total,
+				totalPages,
+			},
+		};
 	}
 
 	async getStats(walletAddress) {

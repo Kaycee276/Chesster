@@ -1629,4 +1629,123 @@ mod kelvin_escrow_feature_tests {
         });
         assert_eq!(locked_after_cancel, 0);
     }
+
+    #[test]
+    fn test_multi_asset_treasury_fee_accrual_isolation_and_batch_sweep() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let coordinator = Address::generate(&env);
+        let collector = Address::generate(&env);
+        let treasury_recipient = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        let p1 = Address::generate(&env);
+        let p2 = Address::generate(&env);
+
+        let token_a_id = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        let token_b_id = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        let token_c_id = env.register_stellar_asset_contract_v2(Address::generate(&env)); // zero-balance token
+        let token_a = TokenClient::new(&env, &token_a_id.address());
+        let token_b = TokenClient::new(&env, &token_b_id.address());
+        let admin_a = TokenAdminClient::new(&env, &token_a_id.address());
+        let admin_b = TokenAdminClient::new(&env, &token_b_id.address());
+
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(&env, &contract_id);
+        client.init(&coordinator, &500); // 5% fee
+        client.add_whitelisted_token(&token_a.address);
+        client.add_whitelisted_token(&token_b.address);
+        client.add_whitelisted_token(&token_c_id.address());
+        client.set_treasury_collector(&coordinator, &collector);
+
+        let wager_a = 10_000i128;
+        let wager_b = 20_000i128;
+        admin_a.mint(&p1, &wager_a);
+        admin_a.mint(&p2, &wager_a);
+        admin_b.mint(&p1, &wager_b);
+        admin_b.mint(&p2, &wager_b);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token_a.approve(&p1, &contract_id, &wager_a, &expiry);
+        token_a.approve(&p2, &contract_id, &wager_a, &expiry);
+        token_b.approve(&p1, &contract_id, &wager_b, &expiry);
+        token_b.approve(&p2, &contract_id, &wager_b, &expiry);
+
+        // Settle match in token_a -> fee = 5% of 20_000 = 1_000
+        let g1 = String::from_str(&env, "SWEEP-A1");
+        client.create_match(&g1, &p1, &token_a.address, &wager_a);
+        client.join_match(&g1, &p2);
+        client.resolve_match(&g1, &Some(p1.clone()));
+
+        // Settle match in token_b -> fee = 5% of 40_000 = 2_000
+        let g2 = String::from_str(&env, "SWEEP-B1");
+        client.create_match(&g2, &p1, &token_b.address, &wager_b);
+        client.join_match(&g2, &p2);
+        client.resolve_match(&g2, &Some(p2.clone()));
+
+        assert_eq!(client.get_accrued_protocol_fees(&token_a.address), 1_000);
+        assert_eq!(client.get_accrued_protocol_fees(&token_b.address), 2_000);
+        assert_eq!(client.get_accrued_protocol_fees(&token_c_id.address()), 0);
+
+        // Accidental transfer of 500 token_a to contract: recover_stranded_tokens can only recover 500, NOT the 1_000 accrued fees!
+        admin_a.mint(&contract_id, &500);
+        let over_recover = client.try_recover_stranded_tokens(
+            &coordinator,
+            &token_a.address,
+            &treasury_recipient,
+            &501,
+        );
+        assert_eq!(
+            over_recover.unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowErrorExt::InsufficientRecoverableBalance as u32
+            ))
+        );
+        client.recover_stranded_tokens(&coordinator, &token_a.address, &treasury_recipient, &500);
+        assert_eq!(token_a.balance(&treasury_recipient), 500);
+        assert_eq!(token_a.balance(&contract_id), 1_000);
+
+        // Unauthorized caller rejected
+        let tokens = soroban_sdk::Vec::from_array(
+            &env,
+            [
+                token_a.address.clone(),
+                token_b.address.clone(),
+                token_c_id.address(),
+            ],
+        );
+        assert_eq!(
+            client
+                .try_sweep_protocol_fees(&attacker, &tokens, &treasury_recipient)
+                .unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::Unauthorized as u32
+            ))
+        );
+
+        // Batch size > MAX_SWEEP_TOKENS (10) rejected
+        let mut too_many = soroban_sdk::Vec::new(&env);
+        for _ in 0..11 {
+            too_many.push_back(token_a.address.clone());
+        }
+        assert_eq!(
+            client
+                .try_sweep_protocol_fees(&collector, &too_many, &treasury_recipient)
+                .unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::InvalidBatchSize as u32
+            ))
+        );
+
+        // Authorized collector sweeps token_a, token_b, and skips zero-balance token_c
+        let total_swept = client.sweep_protocol_fees(&collector, &tokens, &treasury_recipient);
+        assert_eq!(total_swept, 3_000);
+
+        assert_eq!(token_a.balance(&treasury_recipient), 1_500);
+        assert_eq!(token_b.balance(&treasury_recipient), 2_000);
+        assert_eq!(client.get_accrued_protocol_fees(&token_a.address), 0);
+        assert_eq!(client.get_accrued_protocol_fees(&token_b.address), 0);
+        assert_eq!(token_a.balance(&contract_id), 0);
+        assert_eq!(token_b.balance(&contract_id), 0);
+    }
 }

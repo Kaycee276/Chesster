@@ -101,4 +101,88 @@ describe("ReferralService", () => {
 			p_failure_reason: "provider unavailable",
 		});
 	});
+
+	test("returns paginated referred players with masked wallet addresses and limit clamping", async () => {
+		const rangeMock = jest.fn().mockResolvedValue({
+			data: [
+				{
+					referred_address: "GABC1234567890WXYZ",
+					referred_at: "2026-12-01T00:00:00Z",
+					status: "active",
+					matches_played: 7,
+					commission_earned: "42.5",
+				},
+			],
+			count: 25,
+			error: null,
+		});
+		const orderMock = jest.fn(() => ({ range: rangeMock }));
+		const eqStatusMock = jest.fn(() => ({ order: orderMock }));
+		const eqReferrerMock = jest.fn(() => ({ eq: eqStatusMock, order: orderMock }));
+		const selectMock = jest.fn(() => ({ eq: eqReferrerMock }));
+		const db = { from: jest.fn(() => ({ select: selectMock })) };
+
+		const service = new ReferralService({ db });
+		const res = await service.getReferredUsers("GREFERRER", {
+			page: 2,
+			limit: 200, // clamped to 50
+			status: "active",
+		});
+
+		expect(eqReferrerMock).toHaveBeenCalledWith("referrer_address", "GREFERRER");
+		expect(eqStatusMock).toHaveBeenCalledWith("status", "active");
+		expect(rangeMock).toHaveBeenCalledWith(50, 99);
+		expect(res).toEqual({
+			items: [
+				{
+					address: "GABC...WXYZ",
+					referredAt: "2026-12-01T00:00:00Z",
+					status: "active",
+					matchesPlayed: 7,
+					commissionEarned: "42.5",
+				},
+			],
+			pagination: {
+				page: 2,
+				limit: 50,
+				total: 25,
+				totalPages: 1,
+			},
+		});
+	});
+
+	test("returns empty items and totalPages=0 when referrer has no referrals", async () => {
+		const rangeMock = jest.fn().mockResolvedValue({ data: [], count: 0, error: null });
+		const orderMock = jest.fn(() => ({ range: rangeMock }));
+		const eqMock = jest.fn(() => ({ order: orderMock }));
+		const selectMock = jest.fn(() => ({ eq: eqMock }));
+		const db = { from: jest.fn(() => ({ select: selectMock })) };
+
+		const service = new ReferralService({ db });
+		const res = await service.getReferredUsers("GREFERRER", { page: 0, limit: 0 });
+		expect(res).toEqual({
+			items: [],
+			pagination: {
+				page: 1,
+				limit: 1,
+				total: 0,
+				totalPages: 0,
+			},
+		});
+	});
+});
+
+describe("GET /api/referrals/referred route auth", () => {
+	test("rejects unauthenticated requests with 401", async () => {
+		process.env.JWT_SECRET = process.env.JWT_SECRET || "referral-test-secret";
+		const express = require("express");
+		const request = require("supertest");
+		const referralRoutes = require("../routes/referralRoutes");
+
+		const app = express();
+		app.use("/api/referrals", referralRoutes);
+
+		const res = await request(app).get("/api/referrals/referred");
+		expect(res.status).toBe(401);
+	});
 });

@@ -7,6 +7,7 @@ const request = require("supertest");
 jest.mock("../models/puzzleModel", () => ({
 	getDailyPuzzle: jest.fn(),
   getAdaptivePuzzle: jest.fn(),
+	getThemes: jest.fn(),
 	getById: jest.fn(),
 }));
 jest.mock("../models/userModel", () => ({
@@ -164,5 +165,63 @@ describe("puzzle routes", () => {
 		expect(response.status).toBe(200);
 		expect(response.body).toEqual({ success: true, correct: false, reward: null });
 		expect(userModel.recordPuzzleSolve).not.toHaveBeenCalled();
+	});
+
+	test("GET /adaptive supports theme, minRating, maxRating, and excludeIds filters", async () => {
+		const excludeUuid = "22222222-2222-4222-8222-222222222222";
+		puzzleModel.getAdaptivePuzzle.mockResolvedValue({
+			id: "33333333-3333-4333-8333-333333333333",
+			fen: "test fen",
+			side_to_move: "white",
+			rating: 1650,
+			theme_tags: ["fork", "endgame"],
+			solution_moves: ["e2e4"],
+		});
+
+		const response = await request(buildApp()).get(
+			`/api/puzzles/adaptive?theme=fork,endgame&minRating=1400&maxRating=1800&excludeIds=${excludeUuid}`,
+		);
+
+		expect(response.status).toBe(200);
+		expect(puzzleModel.getAdaptivePuzzle).toHaveBeenCalledWith(1600, 100, undefined, {
+			themes: ["fork", "endgame"],
+			minRating: 1400,
+			maxRating: 1800,
+			excludeIds: [excludeUuid],
+		});
+		expect(response.body.data.themes).toEqual(["fork", "endgame"]);
+	});
+
+	test("GET /adaptive rejects invalid rating ranges and unknown themes with 400", async () => {
+		const badRange = await request(buildApp()).get(
+			"/api/puzzles/adaptive?minRating=1900&maxRating=1400",
+		);
+		expect(badRange.status).toBe(400);
+		expect(badRange.body.error).toMatch(/minRating must be <= maxRating/);
+
+		const nonInt = await request(buildApp()).get("/api/puzzles/adaptive?minRating=abc");
+		expect(nonInt.status).toBe(400);
+
+		const badTheme = await request(buildApp()).get(
+			"/api/puzzles/adaptive?targetRating=1500&theme=notARealTheme",
+		);
+		expect(badTheme.status).toBe(400);
+	});
+
+	test("GET /themes returns available puzzle themes with counts", async () => {
+		puzzleModel.getThemes.mockResolvedValue([
+			{ theme: "fork", count: 12 },
+			{ theme: "endgame", count: 8 },
+		]);
+
+		const response = await request(buildApp()).get("/api/puzzles/themes");
+		expect(response.status).toBe(200);
+		expect(response.body).toEqual({
+			success: true,
+			data: [
+				{ theme: "fork", count: 12 },
+				{ theme: "endgame", count: 8 },
+			],
+		});
 	});
 });
