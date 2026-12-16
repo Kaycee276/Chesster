@@ -11041,3 +11041,147 @@ fn test_set_arbiters_allows_coordinator() {
     arbiters.push_back(Address::generate(&env));
     client.set_arbiters(&coordinator, &arbiters, &2);
 }
+
+#[test]
+fn test_get_tournament_participants_pagination_and_bounds() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(token_admin);
+    let token = token_id.address();
+    let token_client = TokenClient::new(&env, &token);
+    let token_admin_client = TokenAdminClient::new(&env, &token);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+
+    client.init(&coordinator, &500);
+    client.add_whitelisted_token(&token);
+
+    // Missing tournament returns InvalidTournament
+    let missing = String::from_str(&env, "MISSING-TOURN");
+    assert_eq!(
+        client.try_get_tournament_participants(&missing, &0, &10),
+        Err(Ok(EscrowError::InvalidTournament))
+    );
+
+    // Empty tournament returns empty Vec
+    let tourn_id = String::from_str(&env, "TOURN-PAGE");
+    client.create_tournament(&tourn_id, &100, &100, &2, &1000, &token);
+    assert_eq!(
+        client.get_tournament_participants(&tourn_id, &0, &10).len(),
+        0
+    );
+
+    // Register 55 participants (> MAX_PAGE_SIZE = 50)
+    let mut expected = Vec::new(&env);
+    for _ in 0..55 {
+        let p = Address::generate(&env);
+        token_admin_client.mint(&p, &100);
+        token_client.approve(&p, &contract_id, &100, &(env.ledger().sequence() + 100));
+        client.join_tournament(&tourn_id, &p);
+        expected.push_back(p);
+    }
+
+    // limit == 0 returns empty
+    assert_eq!(
+        client.get_tournament_participants(&tourn_id, &0, &0).len(),
+        0
+    );
+
+    // offset past end returns empty
+    assert_eq!(
+        client
+            .get_tournament_participants(&tourn_id, &55, &10)
+            .len(),
+        0
+    );
+    assert_eq!(
+        client
+            .get_tournament_participants(&tourn_id, &100, &10)
+            .len(),
+        0
+    );
+
+    // limit > MAX_PAGE_SIZE (50) is clamped to 50
+    let page1 = client.get_tournament_participants(&tourn_id, &0, &100);
+    assert_eq!(page1.len(), 50);
+    assert_eq!(page1.get(0), expected.get(0));
+    assert_eq!(page1.get(49), expected.get(49));
+
+    // Remaining 5 items + u32::MAX overflow guard
+    let page2 = client.get_tournament_participants(&tourn_id, &50, &u32::MAX);
+    assert_eq!(page2.len(), 5);
+    assert_eq!(page2.get(0), expected.get(50));
+    assert_eq!(page2.get(4), expected.get(54));
+}
+
+#[test]
+fn test_tournament_cancelled_and_refund_claimed_typed_events() {
+    use soroban_sdk::{testutils::Events as _, TryFromVal};
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let p1 = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(token_admin);
+    let token = token_id.address();
+    let token_client = TokenClient::new(&env, &token);
+    let token_admin_client = TokenAdminClient::new(&env, &token);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+
+    client.init(&coordinator, &500);
+    client.add_whitelisted_token(&token);
+    token_admin_client.mint(&p1, &500);
+    token_client.approve(&p1, &contract_id, &500, &(env.ledger().sequence() + 100));
+
+    let tourn_id = String::from_str(&env, "TOURN-EVT");
+    client.create_tournament(&tourn_id, &250, &4, &2, &1000, &token);
+    client.join_tournament(&tourn_id, &p1);
+
+    client.cancel_tournament(&tourn_id);
+    let cancel_events = env.events().all();
+    let mut found_cancel = false;
+    for (_addr, topics, data) in cancel_events.iter() {
+        if topics.len() == 2 {
+            let t0 = soroban_sdk::Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok();
+            let t1 = soroban_sdk::Symbol::try_from_val(&env, &topics.get(1).unwrap()).ok();
+            if t0 == Some(soroban_sdk::symbol_short!("tourn"))
+                && t1 == Some(soroban_sdk::symbol_short!("cancel"))
+            {
+                let evt = TournamentCancelledEvent::try_from_val(&env, &data).unwrap();
+                assert_eq!(evt.tournament_id, tourn_id);
+                assert_eq!(evt.token, token);
+                assert_eq!(evt.participant_count, 1);
+                assert_eq!(evt.total_pool, 250);
+                found_cancel = true;
+            }
+        }
+    }
+    assert!(found_cancel, "TournamentCancelledEvent not emitted");
+
+    client.claim_tournament_refund(&tourn_id, &p1);
+    let refund_events = env.events().all();
+    let mut found_refund = false;
+    for (_addr, topics, data) in refund_events.iter() {
+        if topics.len() == 2 {
+            let t0 = soroban_sdk::Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok();
+            let t1 = soroban_sdk::Symbol::try_from_val(&env, &topics.get(1).unwrap()).ok();
+            if t0 == Some(soroban_sdk::symbol_short!("tourn"))
+                && t1 == Some(soroban_sdk::symbol_short!("refund"))
+            {
+                let evt = TournamentRefundClaimedEvent::try_from_val(&env, &data).unwrap();
+                assert_eq!(evt.tournament_id, tourn_id);
+                assert_eq!(evt.player, p1);
+                assert_eq!(evt.token, token);
+                assert_eq!(evt.amount, 250);
+                found_refund = true;
+            }
+        }
+    }
+    assert!(found_refund, "TournamentRefundClaimedEvent not emitted");
+}

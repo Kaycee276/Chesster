@@ -33,6 +33,11 @@ fn escrow_error_codes_are_stable_and_unique() {
     assert_eq!(EscrowErrorExt::UnpauseNotRequested as u32, 59);
     assert_eq!(EscrowErrorExt::SelfMatchNotAllowed as u32, 60);
     assert_eq!(EscrowErrorExt::InvalidAddress as u32, 61);
+    assert_eq!(EscrowErrorExt::InvalidGameCode as u32, 73);
+    assert_eq!(EscrowErrorExt::SelfReferralNotAllowed as u32, 74);
+    assert_eq!(EscrowErrorExt::ReferrerAlreadyRegistered as u32, 75);
+    assert_eq!(EscrowErrorExt::ReferralShareTooHigh as u32, 76);
+    assert_eq!(EscrowErrorExt::NoReferralFeesToClaim as u32, 77);
 }
 
 #[test]
@@ -65,4 +70,61 @@ fn test_create_match_rejects_self_challenge() {
             EscrowErrorExt::SelfMatchNotAllowed as u32
         ))
     );
+}
+
+#[test]
+fn test_create_match_and_tournament_validate_identifier_bounds_and_charset() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let player = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(token_admin);
+    let token = token_id.address();
+    let token_client = TokenClient::new(&env, &token);
+    let token_admin_client = TokenAdminClient::new(&env, &token);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+
+    token_admin_client.mint(&player, &1_000);
+    token_client.approve(
+        &player,
+        &contract_id,
+        &1_000,
+        &(env.ledger().sequence() + 100),
+    );
+    client.init(&coordinator, &500);
+    client.add_whitelisted_token(&token);
+
+    let expected_err = Ok(soroban_sdk::Error::from_contract_error(
+        EscrowErrorExt::InvalidGameCode as u32,
+    ));
+
+    let invalid_codes = [
+        "",
+        "ab",
+        "GAME 01",
+        "GAME$01",
+        "123456789012345678901234567890123", // 33 chars
+    ];
+
+    for raw in invalid_codes {
+        let code = String::from_str(&env, raw);
+        let res = client.try_create_match(&code, &player, &token, &10);
+        assert_eq!(res.unwrap_err(), expected_err, "failed for code: {}", raw);
+    }
+
+    // No tokens should have been transferred on rejected calls
+    assert_eq!(token_client.balance(&player), 1_000);
+
+    // Valid code with hyphen and digits succeeds
+    let valid = String::from_str(&env, "GAME-001");
+    client.create_match(&valid, &player, &token, &10);
+    assert_eq!(token_client.balance(&player), 990);
+
+    // Tournament ID also enforces identifier validation
+    let bad_tourn = String::from_str(&env, "ab");
+    let tourn_res = client.try_create_tournament(&bad_tourn, &100, &4, &2, &1000, &token);
+    assert_eq!(tourn_res.unwrap_err(), expected_err);
 }

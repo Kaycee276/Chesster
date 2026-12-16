@@ -1189,4 +1189,194 @@ mod dispute_window_tests {
         assert!(finalize_res.is_err());
         assert_eq!(token.balance(&contract_id), wager * 2);
     }
+
+    #[test]
+    fn test_referral_registration_and_share_bounds() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let coordinator = Address::generate(&env);
+        let player = Address::generate(&env);
+        let referrer1 = Address::generate(&env);
+        let referrer2 = Address::generate(&env);
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(&env, &contract_id);
+
+        client.init(&coordinator, &500);
+
+        // Self-referral rejected
+        let self_ref = client.try_register_referrer(&player, &player);
+        assert_eq!(
+            self_ref.unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowErrorExt::SelfReferralNotAllowed as u32
+            ))
+        );
+
+        // Valid registration
+        client.register_referrer(&player, &referrer1);
+        assert_eq!(client.get_referrer(&player), Some(referrer1.clone()));
+
+        // Double-registration rejected
+        let double_ref = client.try_register_referrer(&player, &referrer2);
+        assert_eq!(
+            double_ref.unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowErrorExt::ReferrerAlreadyRegistered as u32
+            ))
+        );
+
+        // Share > MAX_REFERRAL_SHARE_BPS (2000) rejected
+        let too_high =
+            client.try_set_referral_share_bps(&coordinator, &(MAX_REFERRAL_SHARE_BPS + 1));
+        assert_eq!(
+            too_high.unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowErrorExt::ReferralShareTooHigh as u32
+            ))
+        );
+
+        // Non-coordinator rejected
+        let non_admin = client.try_set_referral_share_bps(&player, &1_000);
+        assert_eq!(
+            non_admin.unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::Unauthorized as u32
+            ))
+        );
+
+        client.set_referral_share_bps(&coordinator, &2_000);
+        assert_eq!(client.get_referral_share_bps(), 2_000);
+    }
+
+    #[test]
+    fn test_referral_fee_split_conservation_and_pull_claim() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let wager = 10_000_000i128; // 1 XLM
+        let coordinator = Address::generate(&env);
+        let player1 = Address::generate(&env);
+        let player2 = Address::generate(&env);
+        let referrer = Address::generate(&env);
+
+        let token_admin = Address::generate(&env);
+        let asset = env.register_stellar_asset_contract_v2(token_admin);
+        let token = TokenClient::new(&env, &asset.address());
+        let token_admin_client = TokenAdminClient::new(&env, &asset.address());
+        token_admin_client.mint(&player1, &wager);
+        token_admin_client.mint(&player2, &wager);
+
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(&env, &contract_id);
+        client.init(&coordinator, &500);
+        client.add_whitelisted_token(&token.address);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &wager, &expiry);
+        token.approve(&player2, &contract_id, &wager, &expiry);
+
+        let game_code = String::from_str(&env, "REF-SPLIT-1");
+        client.create_match(&game_code, &player1, &token.address, &wager);
+        client.join_match(&game_code, &player2);
+
+        // Register referrer for losing player (player2) and set 20% referral share of protocol fee
+        client.register_referrer(&player2, &referrer);
+        client.set_referral_share_bps(&coordinator, &2_000);
+
+        let coord_before = token.balance(&coordinator);
+        let p1_before = token.balance(&player1);
+
+        // Resolve match with player1 as winner (player2 is loser)
+        client.resolve_match(&game_code, &Some(player1.clone()));
+
+        // Total staked = 20_000_000, protocol fee (5% = 500 bps) = 1_000_000
+        // Winner payout = 19_000_000 (100% unaffected by referral split)
+        // Referrer cut (20% of 1_000_000) = 200_000; Treasury fee = 800_000
+        let total_staked = wager * 2;
+        let protocol_fee = (total_staked * 500) / BPS_DENOMINATOR;
+        let expected_referrer_cut = (protocol_fee * 2_000) / BPS_DENOMINATOR;
+        let expected_treasury_fee = protocol_fee - expected_referrer_cut;
+        let expected_winner_payout = total_staked - protocol_fee;
+
+        assert_eq!(token.balance(&player1) - p1_before, expected_winner_payout);
+        assert_eq!(
+            token.balance(&coordinator) - coord_before,
+            expected_treasury_fee
+        );
+        assert_eq!(
+            client.get_referral_balance(&referrer, &token.address),
+            expected_referrer_cut
+        );
+        assert_eq!(token.balance(&contract_id), expected_referrer_cut);
+        assert_eq!(
+            expected_winner_payout + expected_treasury_fee + expected_referrer_cut,
+            total_staked
+        );
+
+        // Referrer claims accrued fees via pull-pattern
+        let claimed = client.claim_referral_fees(&referrer, &token.address);
+        assert_eq!(claimed, expected_referrer_cut);
+        assert_eq!(token.balance(&referrer), expected_referrer_cut);
+        assert_eq!(client.get_referral_balance(&referrer, &token.address), 0);
+        assert_eq!(token.balance(&contract_id), 0);
+
+        // Second claim fails with NoReferralFeesToClaim
+        let empty_claim = client.try_claim_referral_fees(&referrer, &token.address);
+        assert_eq!(
+            empty_claim.unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowErrorExt::NoReferralFeesToClaim as u32
+            ))
+        );
+    }
+
+    #[test]
+    fn test_referral_split_with_zero_protocol_fee() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let coordinator = Address::generate(&env);
+        let player1 = Address::generate(&env);
+        let player2 = Address::generate(&env);
+        let referrer = Address::generate(&env);
+
+        let token_admin = Address::generate(&env);
+        let token_id = env.register_stellar_asset_contract_v2(token_admin);
+        let token = TokenClient::new(&env, &token_id.address());
+        let token_admin_client = TokenAdminClient::new(&env, &token_id.address());
+
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(&env, &contract_id);
+
+        client.init(&coordinator, &0); // 0 bps protocol fee
+        client.add_whitelisted_token(&token.address);
+        client.register_referrer(&player2, &referrer);
+        client.set_referral_share_bps(&coordinator, &2_000);
+
+        let wager = 5_000_000i128;
+        token_admin_client.mint(&player1, &wager);
+        token_admin_client.mint(&player2, &wager);
+        token.approve(
+            &player1,
+            &contract_id,
+            &wager,
+            &(env.ledger().sequence() + 100),
+        );
+        token.approve(
+            &player2,
+            &contract_id,
+            &wager,
+            &(env.ledger().sequence() + 100),
+        );
+
+        let game_code = String::from_str(&env, "ZERO-FEE-REF");
+        client.create_match(&game_code, &player1, &token.address, &wager);
+        client.join_match(&game_code, &player2);
+        client.resolve_match(&game_code, &Some(player1.clone()));
+
+        assert_eq!(token.balance(&player1), wager * 2);
+        assert_eq!(client.get_referral_balance(&referrer, &token.address), 0);
+        assert_eq!(token.balance(&contract_id), 0);
+    }
 }

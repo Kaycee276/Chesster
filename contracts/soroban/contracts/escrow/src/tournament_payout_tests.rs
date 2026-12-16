@@ -30,7 +30,7 @@ fn setup<'a>(n: u32, buy_in: i128, fee_bps: u32) -> Fixture<'a> {
     client.set_tournament_fee_bps(&fee_bps);
     client.add_supported_token(&token.address);
 
-    let tournament_id = String::from_str(&env, "T1");
+    let tournament_id = String::from_str(&env, "T01");
     client.create_tournament(&tournament_id, &buy_in, &32, &2, &0, &token.address);
 
     let mut players = Vec::new(&env);
