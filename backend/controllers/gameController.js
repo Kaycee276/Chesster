@@ -11,6 +11,7 @@ const auditService = require("../services/auditService");
 const leaderboardService = require("../services/leaderboardService");
 const analyticsService = require("../services/analyticsService");
 const pgnService = require("../services/pgnService");
+const { getRedisClient } = require("../config/redis");
 
 const AUDIT_FORMATS = new Set(["json", "csv"]);
 
@@ -749,6 +750,173 @@ class GameController {
 			res.json(volume);
 		} catch (error) {
 			res.status(500).json({ success: false, error: "Failed to fetch 24-hour volume" });
+		}
+	}
+
+	/**
+	 * Aggregates head-to-head rivalry statistics for two players (Issue #834).
+	 */
+	_summarizeHeadToHead(matches, playerA, playerB) {
+		let playerAWins = 0;
+		let playerBWins = 0;
+		let draws = 0;
+		let playerAAsWhiteWins = 0;
+		let playerAAsBlackWins = 0;
+		let playerBAsWhiteWins = 0;
+		let playerBAsBlackWins = 0;
+		let netWagerDeltaPlayerA = 0;
+		let totalMoves = 0;
+
+		let streakPlayer = null;
+		let streakCount = 0;
+		let streakEnded = false;
+
+		for (const g of matches) {
+			const aIsWhite = g.player_white_address === playerA;
+			const wager = Number(g.wager_amount || 0);
+			totalMoves += Number(g.move_count || 0);
+
+			let matchWinner = null;
+			if (g.is_draw || g.winner === "draw") {
+				draws += 1;
+			} else if ((aIsWhite && g.winner === "white") || (!aIsWhite && g.winner === "black")) {
+				playerAWins += 1;
+				if (aIsWhite) playerAAsWhiteWins += 1;
+				else playerAAsBlackWins += 1;
+				netWagerDeltaPlayerA += wager;
+				matchWinner = playerA;
+			} else if (g.winner === "white" || g.winner === "black") {
+				playerBWins += 1;
+				if (aIsWhite) playerBAsBlackWins += 1;
+				else playerBAsWhiteWins += 1;
+				netWagerDeltaPlayerA -= wager;
+				matchWinner = playerB;
+			}
+
+			if (!streakEnded) {
+				if (!matchWinner) {
+					streakEnded = true;
+				} else if (streakPlayer === null) {
+					streakPlayer = matchWinner;
+					streakCount = 1;
+				} else if (streakPlayer === matchWinner) {
+					streakCount += 1;
+				} else {
+					streakEnded = true;
+				}
+			}
+		}
+
+		const totalGames = matches.length;
+		return {
+			playerA,
+			playerB,
+			totalGames,
+			playerAWins,
+			playerBWins,
+			draws,
+			playerAAsWhiteWins,
+			playerAAsBlackWins,
+			playerBAsWhiteWins,
+			playerBAsBlackWins,
+			netWagerDeltaPlayerA,
+			averageMoveCount: totalGames > 0 ? Math.round((totalMoves / totalGames) * 10) / 10 : 0,
+			currentStreak: { player: streakPlayer, count: streakCount },
+			recentMatches: matches,
+		};
+	}
+
+	_orientHeadToHead(payload, playerA, playerB, limit) {
+		const recentMatches = (payload.recentMatches || []).slice(0, limit);
+		if (payload.playerA === playerA) {
+			return {
+				playerA,
+				playerB,
+				totalGames: payload.totalGames,
+				playerAWins: payload.playerAWins,
+				playerBWins: payload.playerBWins,
+				draws: payload.draws,
+				playerAAsWhiteWins: payload.playerAAsWhiteWins,
+				playerAAsBlackWins: payload.playerAAsBlackWins,
+				netWagerDeltaPlayerA: payload.netWagerDeltaPlayerA,
+				averageMoveCount: payload.averageMoveCount,
+				currentStreak: payload.currentStreak,
+				recentMatches,
+			};
+		}
+
+		return {
+			playerA,
+			playerB,
+			totalGames: payload.totalGames,
+			playerAWins: payload.playerBWins,
+			playerBWins: payload.playerAWins,
+			draws: payload.draws,
+			playerAAsWhiteWins: payload.playerBAsWhiteWins ?? 0,
+			playerAAsBlackWins: payload.playerBAsBlackWins ?? 0,
+			netWagerDeltaPlayerA: payload.netWagerDeltaPlayerA === 0 ? 0 : -payload.netWagerDeltaPlayerA,
+			averageMoveCount: payload.averageMoveCount,
+			currentStreak: payload.currentStreak,
+			recentMatches,
+		};
+	}
+
+	async getHeadToHeadStats(req, res) {
+		try {
+			const playerA = typeof req.query.playerA === "string" ? req.query.playerA.trim() : "";
+			const playerB = typeof req.query.playerB === "string" ? req.query.playerB.trim() : "";
+			if (!playerA || !playerB) {
+				return res.status(400).json({ success: false, error: "playerA and playerB are required" });
+			}
+			if (playerA === playerB) {
+				return res.status(400).json({ success: false, error: "playerA and playerB must be different" });
+			}
+
+			const rawLimit = Number.parseInt(req.query.limit, 10);
+			const limit = Number.isFinite(rawLimit) ? Math.min(25, Math.max(1, rawLimit)) : 10;
+
+			const [canonicalA, canonicalB] = [playerA, playerB].sort();
+			const cacheKey = `h2h:${canonicalA}:${canonicalB}`;
+			let redis = null;
+			try {
+				redis = getRedisClient();
+			} catch {
+				redis = null;
+			}
+
+			if (redis && typeof redis.get === "function") {
+				try {
+					const cached = await redis.get(cacheKey);
+					if (cached) {
+						const parsed = JSON.parse(cached);
+						return res.json({
+							success: true,
+							data: this._orientHeadToHead(parsed, playerA, playerB, limit),
+						});
+					}
+				} catch {
+					// Cache read failure is non-fatal
+				}
+			}
+
+			const result = await gameModel.getHeadToHeadMatches(canonicalA, canonicalB, 25);
+			const matches = Array.isArray(result) ? result : result?.matches || result?.recentMatches || [];
+			const canonicalPayload = this._summarizeHeadToHead(matches, canonicalA, canonicalB);
+
+			if (redis && typeof redis.set === "function") {
+				try {
+					await redis.set(cacheKey, JSON.stringify(canonicalPayload), "EX", 60);
+				} catch {
+					// Cache write failure is non-fatal
+				}
+			}
+
+			return res.json({
+				success: true,
+				data: this._orientHeadToHead(canonicalPayload, playerA, playerB, limit),
+			});
+		} catch (error) {
+			return res.status(500).json({ success: false, error: error.message });
 		}
 	}
 }

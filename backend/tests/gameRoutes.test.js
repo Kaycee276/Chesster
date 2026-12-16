@@ -7,6 +7,7 @@ jest.mock("../models/gameModel", () => ({
   getGame: jest.fn(),
   getPendingGames: jest.fn(),
   getGameHistory: jest.fn(),
+  getHeadToHeadMatches: jest.fn(),
   makeMove: jest.fn(),
   getMoves: jest.fn(),
   resignGame: jest.fn(),
@@ -316,5 +317,88 @@ describe("GET /api/games/:gameCode/pgn (Issue #463)", () => {
     expect(response.headers["content-disposition"]).toBe(
       'attachment; filename="chesster-alice_______malicious-vs-bob_hack-2026-11-23.pgn"'
     );
+  });
+
+  test("GET /api/games/h2h returns symmetric rivalry stats and rejects invalid params", async () => {
+    const app = buildApp();
+
+    const missing = await request(app).get("/api/games/h2h?playerA=GALICE");
+    expect(missing.status).toBe(400);
+
+    const same = await request(app).get("/api/games/h2h?playerA=GALICE&playerB=GALICE");
+    expect(same.status).toBe(400);
+
+    const sampleMatches = [
+      {
+        id: "1",
+        game_code: "G1",
+        player_white_address: "GALICE",
+        player_black_address: "GBOB",
+        winner: "white",
+        is_draw: false,
+        wager_amount: 50,
+        move_count: 40,
+        ended_at: "2026-12-10T12:00:00Z",
+      },
+      {
+        id: "2",
+        game_code: "G2",
+        player_white_address: "GBOB",
+        player_black_address: "GALICE",
+        winner: "black",
+        is_draw: false,
+        wager_amount: 25,
+        move_count: 30,
+        ended_at: "2026-12-09T12:00:00Z",
+      },
+      {
+        id: "3",
+        game_code: "G3",
+        player_white_address: "GALICE",
+        player_black_address: "GBOB",
+        winner: "draw",
+        is_draw: true,
+        wager_amount: 100,
+        move_count: 60,
+        ended_at: "2026-12-08T12:00:00Z",
+      },
+      {
+        id: "4",
+        game_code: "G4",
+        player_white_address: "GBOB",
+        player_black_address: "GALICE",
+        winner: "white",
+        is_draw: false,
+        wager_amount: 10,
+        move_count: 20,
+        ended_at: "2026-12-07T12:00:00Z",
+      },
+    ];
+    gameModel.getHeadToHeadMatches.mockResolvedValue({
+      matches: sampleMatches,
+      recentMatches: sampleMatches,
+    });
+
+    const resAB = await request(app).get("/api/games/h2h?playerA=GALICE&playerB=GBOB&limit=2");
+    expect(resAB.status).toBe(200);
+    expect(resAB.body.data).toMatchObject({
+      playerA: "GALICE",
+      playerB: "GBOB",
+      totalGames: 4,
+      playerAWins: 2,
+      playerBWins: 1,
+      draws: 1,
+      playerAAsWhiteWins: 1,
+      playerAAsBlackWins: 1,
+      netWagerDeltaPlayerA: 65,
+      currentStreak: { player: "GALICE", count: 2 },
+    });
+    expect(resAB.body.data.recentMatches).toHaveLength(2);
+
+    const resBA = await request(app).get("/api/games/h2h?playerA=GBOB&playerB=GALICE&limit=2");
+    expect(resBA.status).toBe(200);
+    expect(resBA.body.data.playerAWins).toBe(resAB.body.data.playerBWins);
+    expect(resBA.body.data.playerBWins).toBe(resAB.body.data.playerAWins);
+    expect(resBA.body.data.netWagerDeltaPlayerA).toBe(-resAB.body.data.netWagerDeltaPlayerA);
   });
 });

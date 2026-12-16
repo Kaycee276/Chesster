@@ -1,11 +1,143 @@
 const tournamentModel = require("../models/tournamentModel");
 const gameModel = require("../models/gameModel");
 const escrowService = require("./escrowService");
+const notificationService = require("./notificationService");
+const { withLock } = require("../utils/distributedLock");
 const logger = require("../utils/logger");
 
 const REFUND_BATCH_SIZE = 5;
+const WITHDRAWAL_CUTOFF_MS = 5 * 60 * 1000;
 
 class TournamentService {
+	/**
+	 * Registers a player as active or waitlisted if the tournament is full (Issue #832).
+	 */
+	async registerWithWaitlist(tournamentId, walletAddress, { allowWaitlist = true } = {}) {
+		const tournament = await tournamentModel.getTournamentById(tournamentId);
+		if (!tournament) {
+			const err = new Error("Tournament not found");
+			err.statusCode = 404;
+			throw err;
+		}
+		if (tournament.status !== "open") {
+			const err = new Error(`Registration is closed for tournaments with status '${tournament.status}'`);
+			err.statusCode = 409;
+			throw err;
+		}
+		if (await tournamentModel.isParticipant(tournamentId, walletAddress)) {
+			const err = new Error("Wallet is already registered for this tournament");
+			err.statusCode = 409;
+			throw err;
+		}
+
+		const activeCount = await tournamentModel.countParticipantsByStatus(tournamentId, "active");
+		if (activeCount < tournament.max_players) {
+			const participant = await tournamentModel.addParticipant(
+				tournamentId,
+				walletAddress,
+				activeCount + 1,
+				"active",
+			);
+			return { participant, status: "active", participantCount: activeCount + 1 };
+		}
+
+		if (!allowWaitlist) {
+			const err = new Error("Tournament has reached its maximum number of players");
+			err.statusCode = 409;
+			throw err;
+		}
+
+		const waitlistCap = Math.floor(tournament.max_players / 2);
+		const waitlistedCount = await tournamentModel.countParticipantsByStatus(tournamentId, "waitlisted");
+		if (waitlistedCount >= waitlistCap) {
+			const err = new Error("Tournament and waitlist are full");
+			err.statusCode = 409;
+			throw err;
+		}
+
+		const participant = await tournamentModel.addParticipant(
+			tournamentId,
+			walletAddress,
+			null,
+			"waitlisted",
+		);
+		return { participant, status: "waitlisted", waitlistPosition: waitlistedCount + 1 };
+	}
+
+	/**
+	 * Withdraws a registered player before tournament start and promotes the earliest
+	 * waitlisted participant in FIFO order (Issue #832).
+	 */
+	async withdrawPlayer(tournamentId, walletAddress, { io = null } = {}) {
+		return await withLock(`tournament:withdraw:${tournamentId}`, 3000, async () => {
+			const tournament = await tournamentModel.getTournamentById(tournamentId);
+			if (!tournament) {
+				const err = new Error("Tournament not found");
+				err.statusCode = 404;
+				throw err;
+			}
+			if (tournament.status !== "open") {
+				const err = new Error("Cannot withdraw from a tournament that is not open");
+				err.statusCode = 409;
+				throw err;
+			}
+
+			const startsAt = tournament.starts_at || tournament.startsAt;
+			if (startsAt) {
+				const timeUntilStart = new Date(startsAt).getTime() - Date.now();
+				if (timeUntilStart < WITHDRAWAL_CUTOFF_MS) {
+					const err = new Error("Withdrawals are closed within 5 minutes of tournament start");
+					err.statusCode = 400;
+					throw err;
+				}
+			}
+
+			const isRegistered = await tournamentModel.isParticipant(tournamentId, walletAddress);
+			if (!isRegistered) {
+				const err = new Error("Player is not registered in this tournament");
+				err.statusCode = 404;
+				throw err;
+			}
+
+			await tournamentModel.updateParticipantStatus(tournamentId, walletAddress, "withdrawn");
+
+			const fee = Number(tournament.entry_fee ?? tournament.entryFee ?? 0);
+			if (fee > 0) {
+				await tournamentModel.ensureRefundEntries([
+					{ tournament_id: tournamentId, wallet_address: walletAddress, amount: fee },
+				]);
+			}
+
+			const nextWaitlisted = await tournamentModel.getNextWaitlistedParticipant(tournamentId);
+			let promotedParticipant = null;
+			if (nextWaitlisted) {
+				const promotedWallet = nextWaitlisted.wallet_address || nextWaitlisted.walletAddress;
+				promotedParticipant = await tournamentModel.updateParticipantStatus(
+					tournamentId,
+					promotedWallet,
+					"active",
+				);
+
+				if (io && typeof io.to === "function") {
+					io.to(`tournament:${tournamentId}`).emit("tournament:waitlist_promoted", {
+						tournamentId,
+						walletAddress: promotedWallet,
+					});
+				}
+				if (typeof notificationService.sendDiscordAnnouncement === "function" && process.env.DISCORD_WEBHOOK_URL) {
+					notificationService
+						.sendDiscordAnnouncement(process.env.DISCORD_WEBHOOK_URL, {
+							title: `Waitlist Promotion: ${tournament.name || tournamentId}`,
+							description: `Player ${promotedWallet} has been promoted from the waitlist to active.`,
+						})
+						.catch(() => {});
+				}
+			}
+
+			return { withdrawn: true, promotedParticipant };
+		});
+	}
+
 	/**
 	 * Cancels a tournament that has not started and refunds every buy-in.
 	 *

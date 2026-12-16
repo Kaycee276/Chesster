@@ -461,4 +461,86 @@ describe("Round-robin scheduling (Issue #660)", () => {
 			});
 		});
 	});
+
+	describe("Pre-start withdrawal and waitlist auto-promotion (#832)", () => {
+		it("places excess registrations onto waitlist up to max_players / 2 cap", async () => {
+			tournamentModel.getTournamentById.mockResolvedValue({
+				id: "T-WAIT",
+				status: "open",
+				max_players: 4,
+			});
+			tournamentModel.isParticipant.mockResolvedValue(false);
+			tournamentModel.countParticipantsByStatus
+				.mockResolvedValueOnce(4) // active count = 4 (full)
+				.mockResolvedValueOnce(1); // waitlisted count = 1 (< cap 2)
+			tournamentModel.addParticipant.mockResolvedValue({
+				tournament_id: "T-WAIT",
+				wallet_address: "GW5",
+				status: "waitlisted",
+			});
+
+			const res = await tournamentService.registerWithWaitlist("T-WAIT", "GW5", { allowWaitlist: true });
+			expect(res.status).toBe("waitlisted");
+			expect(res.waitlistPosition).toBe(2);
+			expect(tournamentModel.addParticipant).toHaveBeenCalledWith("T-WAIT", "GW5", null, "waitlisted");
+		});
+
+		it("withdraws player, records refund ledger for paid tournament, and promotes earliest waitlisted player", async () => {
+			const futureStart = new Date(Date.now() + 20 * 60 * 1000).toISOString();
+			tournamentModel.getTournamentById.mockResolvedValue({
+				id: "T-PAID",
+				name: "Weekend Open",
+				status: "open",
+				entry_fee: 50,
+				starts_at: futureStart,
+			});
+			tournamentModel.isParticipant.mockResolvedValue(true);
+			tournamentModel.updateParticipantStatus.mockResolvedValue({
+				wallet_address: "GWAIT1",
+				status: "active",
+			});
+			tournamentModel.ensureRefundEntries.mockResolvedValue([]);
+			tournamentModel.getNextWaitlistedParticipant.mockResolvedValue({
+				id: "p-wait-1",
+				wallet_address: "GWAIT1",
+				status: "waitlisted",
+			});
+
+			const emit = jest.fn();
+			const io = { to: jest.fn(() => ({ emit })) };
+
+			const res = await tournamentService.withdrawPlayer("T-PAID", "GACTIVE1", { io });
+			expect(res.withdrawn).toBe(true);
+			expect(res.promotedParticipant).toEqual({ wallet_address: "GWAIT1", status: "active" });
+			expect(tournamentModel.updateParticipantStatus).toHaveBeenCalledWith("T-PAID", "GACTIVE1", "withdrawn");
+			expect(tournamentModel.ensureRefundEntries).toHaveBeenCalledWith([
+				{ tournament_id: "T-PAID", wallet_address: "GACTIVE1", amount: 50 },
+			]);
+			expect(tournamentModel.updateParticipantStatus).toHaveBeenCalledWith("T-PAID", "GWAIT1", "active");
+			expect(emit).toHaveBeenCalledWith("tournament:waitlist_promoted", {
+				tournamentId: "T-PAID",
+				walletAddress: "GWAIT1",
+			});
+		});
+
+		it("rejects withdrawal within 5 minutes of starts_at or when tournament is not open", async () => {
+			const soonStart = new Date(Date.now() + 2 * 60 * 1000).toISOString();
+			tournamentModel.getTournamentById.mockResolvedValueOnce({
+				id: "T-SOON",
+				status: "open",
+				starts_at: soonStart,
+			});
+
+			await expect(tournamentService.withdrawPlayer("T-SOON", "GP1"))
+				.rejects.toThrow("Withdrawals are closed within 5 minutes of tournament start");
+
+			tournamentModel.getTournamentById.mockResolvedValueOnce({
+				id: "T-ACTIVE",
+				status: "active",
+			});
+
+			await expect(tournamentService.withdrawPlayer("T-ACTIVE", "GP1"))
+				.rejects.toThrow("Cannot withdraw from a tournament that is not open");
+		});
+	});
 });
