@@ -7,6 +7,7 @@ const LANGUAGES = [
 	{ code: "es", nativeName: "Español", flag: "🇪🇸" },
 	{ code: "fr", nativeName: "Français", flag: "🇫🇷" },
 	{ code: "zh", nativeName: "中文", flag: "🇨🇳" },
+	{ code: "ar", nativeName: "العربية (AR)", flag: "🇸🇦" },
 ] as const;
 
 export default function LanguageSelector() {

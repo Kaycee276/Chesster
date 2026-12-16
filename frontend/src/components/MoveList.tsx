@@ -81,7 +81,7 @@ export const MoveList: React.FC<MoveListProps> = ({
   };
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto rounded-xl bg-(--bg-secondary) border border-(--border)">
+    <div dir="ltr" className="flex-1 min-h-0 overflow-y-auto rounded-xl bg-(--bg-secondary) border border-(--border)">
       {moves.length > 0 && (
         <div className="flex justify-end px-2 pt-1">
           <button
