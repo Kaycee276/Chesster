@@ -1,5 +1,16 @@
 const matchmakingService = require("../services/matchmakingService");
-const { MatchmakingService, getPlayerTolerance, getEligibleRatingDelta, calculateEloTolerance, MATCHMAKING_CONFIG, SBMM_CONFIG } = matchmakingService;
+const {
+	MatchmakingService,
+	getPlayerTolerance,
+	getEligibleRatingDelta,
+	calculateEloTolerance,
+	resolveRatingWindow,
+	EXPANSION_STRATEGIES,
+	EXPONENTIAL_BRACKETS,
+	DEFAULT_EXPANSION_STRATEGY,
+	MATCHMAKING_CONFIG,
+	SBMM_CONFIG,
+} = matchmakingService;
 const { emitQueueExpanded } = require("../socket/moveAuthority");
 
 describe("MatchmakingService", () => {
@@ -1150,5 +1161,98 @@ describe("Redis Streams distributed queue (Issue #644)", () => {
 			expect(onExpired).not.toHaveBeenCalled();
 			expect(service.streamTimer).toBeNull();
 		});
+	});
+});
+
+describe("Issue #886: Unified EXPANSION_STRATEGIES & resolveRatingWindow", () => {
+	const FakeRedisStreams = require("./fixtures/fakeRedisStreams");
+	const T0 = 1_700_000_000_000;
+	const sec = (s) => T0 + s * 1000;
+
+	test("exposes EXPONENTIAL_BRACKETS and EXPANSION_STRATEGIES with exponential default", () => {
+		expect(DEFAULT_EXPANSION_STRATEGY).toBe("exponential");
+		expect(EXPONENTIAL_BRACKETS).toEqual([
+			{ minSeconds: 45, tolerance: 400 },
+			{ minSeconds: 25, tolerance: 200 },
+			{ minSeconds: 10, tolerance: 100 },
+			{ minSeconds: 0, tolerance: 50 },
+		]);
+		expect(Object.keys(EXPANSION_STRATEGIES).sort()).toEqual(["exponential", "linear"]);
+	});
+
+	test.each([
+		[0, 50],
+		[9.999, 50],
+		[10, 100],
+		[24.999, 100],
+		[25, 200],
+		[44.999, 200],
+		[45, 400],
+		[120, 400],
+	])("resolveRatingWindow defaults to exponential strategy at %ss -> ±%i", (waitSec, expected) => {
+		expect(resolveRatingWindow(T0, { now: sec(waitSec) })).toBe(expected);
+		expect(resolveRatingWindow(T0, { strategy: "exponential", now: sec(waitSec) })).toBe(expected);
+	});
+
+	test.each([
+		[0, 75],
+		[10, 75],
+		[15, 150],
+		[25, 150],
+		[30, 225],
+		[45, 300],
+		[60, 375],
+		[75, 400],
+	])("resolveRatingWindow supports linear strategy at %ss -> ±%i", (waitSec, expected) => {
+		expect(resolveRatingWindow(T0, { strategy: "linear", now: sec(waitSec) })).toBe(expected);
+	});
+
+	test("throws on unknown expansion strategy", () => {
+		expect(() => resolveRatingWindow(T0, { strategy: "quadratic", now: T0 })).toThrow(
+			/Unknown matchmaking expansion strategy/
+		);
+		expect(() => new MatchmakingService({ expansionStrategy: "invalid" })).toThrow(
+			/Unknown matchmaking expansion strategy/
+		);
+	});
+
+	test("calculateEloTolerance preserves legacy linear positional signature and supports strategy option", () => {
+		expect(calculateEloTolerance(T0, 75, 400, sec(10))).toBe(75);
+		expect(calculateEloTolerance(T0, 75, 400, sec(10), { strategy: "exponential" })).toBe(100);
+		expect(calculateEloTolerance(T0, { strategy: "exponential", now: sec(25) })).toBe(200);
+		expect(calculateEloTolerance(T0, { strategy: "exponential", now: sec(45) })).toBe(400);
+		expect(calculateEloTolerance(T0, { strategy: "linear", now: sec(15) })).toBe(150);
+	});
+
+	test("in-memory queue and Redis Streams queue share identical boundary behavior at 0s, 10s, 25s, and 45s", async () => {
+		const scenarios = [
+			{ gap: 50, waitBefore: null, waitMatch: 0 },
+			{ gap: 100, waitBefore: 9.999, waitMatch: 10 },
+			{ gap: 200, waitBefore: 24.999, waitMatch: 25 },
+			{ gap: 400, waitBefore: 44.999, waitMatch: 45 },
+		];
+
+		for (const { gap, waitBefore, waitMatch } of scenarios) {
+			const memService = new MatchmakingService();
+			memService.addToQueue({ userId: "m1", socketId: "s1", elo: 1500, wagerTier: "free", queuedAt: T0 });
+			memService.addToQueue({ userId: "m2", socketId: "s2", elo: 1500 + gap, wagerTier: "free", queuedAt: T0 });
+
+			let nowMs = T0;
+			const redis = new FakeRedisStreams({ now: () => nowMs });
+			const streamService = new MatchmakingService();
+			streamService.setRedis(redis);
+			await streamService.enqueueTicket({ wallet: "r1", rating: 1500, wagerTier: "free", wagerAmount: 0, enqueuedAt: T0 });
+			await streamService.enqueueTicket({ wallet: "r2", rating: 1500 + gap, wagerTier: "free", wagerAmount: 0, enqueuedAt: T0 });
+
+			if (waitBefore !== null) {
+				nowMs = sec(waitBefore);
+				expect(memService.processQueue(nowMs)).toHaveLength(0);
+				expect(await streamService.processStreamQueue("w1", { now: nowMs })).toHaveLength(0);
+			}
+
+			nowMs = sec(waitMatch);
+			expect(memService.processQueue(nowMs)).toHaveLength(1);
+			expect(await streamService.processStreamQueue("w1", { now: nowMs })).toHaveLength(1);
+		}
 	});
 });

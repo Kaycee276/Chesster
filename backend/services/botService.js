@@ -151,6 +151,21 @@ class BotService {
 	}
 
 	/**
+	 * Analyze a FEN with UCI MultiPV candidate lines (Issue #888).
+	 * Enforces `depth` in 1..18 and `multiPv` in 1..5 inside the worker pool.
+	 * @param {string} fen
+	 * @param {{ depth?: number, multiPv?: number }} [options]
+	 */
+	async analyzePosition(fen, { depth = 12, multiPv = 3 } = {}) {
+		return this.pool.analyzePosition(fen, {
+			depth,
+			multiPv,
+			timeoutMs: ANALYSIS_TIMEOUT_MS,
+			queueTimeoutMs: ANALYSIS_QUEUE_TIMEOUT_MS,
+		});
+	}
+
+	/**
 	 * Compute the bot's move for a single-player game. The search runs in a
 	 * pooled worker thread (Stockfish when available, otherwise a heuristic
 	 * picker) and is capped at BOT_MOVE_TIMEOUT_MS.

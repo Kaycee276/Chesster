@@ -321,6 +321,99 @@ async function refundUnresolvedMatch(gameCode) {
 }
 
 /**
+ * Read dispute details for a match from the escrow contract (Issue #885).
+ * Returns null when no dispute exists on-chain (EscrowError::DisputeNotFound / #24).
+ *
+ * @param {string} gameCode - Human-readable game code
+ * @returns {Promise<object|null>} Normalized dispute record or null if not found
+ */
+async function getDispute(gameCode) {
+	if (!contract) throw new Error("Escrow contract not configured");
+	if (!gameCode || typeof gameCode !== "string") {
+		throw new Error("gameCode is required");
+	}
+
+	const tx = new TransactionBuilder(
+		await server.getAccount(ESCROW_ADDRESS).catch(() => new rpc.Account(ESCROW_ADDRESS, "0")),
+		{
+			fee: "10000",
+			networkPassphrase: NETWORK_PASSPHRASE,
+		},
+	)
+		.addOperation(contract.call("get_dispute", gameCodeToScVal(gameCode)))
+		.setTimeout(30)
+		.build();
+
+	const simResponse = await server.simulateTransaction(tx);
+	if (simResponse?.error) {
+		const errMsg = String(simResponse.error);
+		if (
+			/DisputeNotFound/i.test(errMsg) ||
+			/Error\(Contract,\s*#24\)/i.test(errMsg) ||
+			/not found/i.test(errMsg)
+		) {
+			return null;
+		}
+		throw new Error(`Simulation failed: ${errMsg}`);
+	}
+
+	if (!simResponse?.result || simResponse.result.retval === undefined || simResponse.result.retval === null) {
+		return null;
+	}
+
+	const result = scValToNative(simResponse.result.retval);
+	if (!result) {
+		return null;
+	}
+
+	const rawStatus = result.status;
+	const statusNum =
+		typeof rawStatus === "number" || typeof rawStatus === "bigint" ? Number(rawStatus) : null;
+	const statusLabel =
+		statusNum === 0
+			? "locked"
+			: statusNum === 1
+				? "settled"
+				: typeof rawStatus === "string"
+					? rawStatus.toLowerCase()
+					: "unknown";
+
+	return {
+		gameCode: result.game_code ?? gameCode,
+		raisedBy: result.raised_by ?? null,
+		createdAt: result.created_at !== undefined && result.created_at !== null ? Number(result.created_at) : null,
+		releaseAt: result.release_at !== undefined && result.release_at !== null ? Number(result.release_at) : null,
+		status: statusNum !== null ? statusNum : rawStatus,
+		statusLabel,
+	};
+}
+
+/**
+ * Claim a timeout refund for a match via the Soroban `claim_refund` entrypoint (Issue #885).
+ *
+ * @param {string} gameCode      - Human-readable game code
+ * @param {string} callerAddress - Stellar public key of the player claiming the refund
+ * @returns {Promise<object>} Confirmed transaction response including `hash`
+ */
+async function claimRefund(gameCode, callerAddress) {
+	if (!contract) throw new Error("Escrow contract not configured");
+	if (!coordinatorKeypair) throw new Error("Coordinator secret key not configured");
+	if (!gameCode || typeof gameCode !== "string") {
+		throw new Error("gameCode is required");
+	}
+	if (!callerAddress || typeof callerAddress !== "string") {
+		throw new Error("callerAddress is required");
+	}
+
+	const callerScVal = nativeToScVal(callerAddress, { type: "address" });
+
+	return submitWithRetry(
+		() => contract.call("claim_refund", gameCodeToScVal(gameCode), callerScVal),
+		{ label: `claim_refund(${gameCode})` },
+	);
+}
+
+/**
  * Read match details from the contract.
  */
 async function getMatch(gameCode) {
@@ -1230,6 +1323,8 @@ module.exports = {
 	completeTournament,
 	forfeitMatch,
 	refundUnresolvedMatch,
+	getDispute,
+	claimRefund,
 	getMatch,
 	estimateFee,
 	isRetryableError,

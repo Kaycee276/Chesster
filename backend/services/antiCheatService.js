@@ -54,6 +54,20 @@ const FIDE_ACPL_THRESHOLD = 12;
 const FIDE_TOP1_MATCH_RATE_THRESHOLD = 0.90;
 const ANTI_CHEAT_FLAG_SUSPICIOUS_ENGINE_ACCURACY = "SUSPICIOUS_ENGINE_ACCURACY";
 
+// Tab-switch focus-loss burst correlation with move-time uniformity (Issue #887).
+const TAB_SWITCH_CORRELATION_FLAG = "TAB_SWITCH_CORRELATION";
+const TAB_SWITCH_MIN_MOVES = 10;
+const TAB_SWITCH_MIN_HIDDEN_MS = 1500;
+const TAB_SWITCH_PRE_MOVE_WINDOW_MS = 5000;
+const TAB_SWITCH_MIN_MATCHED_PLIES = 4;
+const TAB_SWITCH_FLAG_SCORE_THRESHOLD = 0.5;
+const TAB_SWITCH_MAX_EVENTS = 200;
+const TAB_SWITCH_MAX_HIDDEN_MS = 300_000;
+const TAB_SWITCH_MAX_PLY = 1000;
+const TAB_SWITCH_ROBOTIC_MIN_MS = 1800;
+const TAB_SWITCH_ROBOTIC_MAX_MS = 4500;
+const TAB_SWITCH_ROBOTIC_STDDEV_MAX_MS = 600;
+
 function mean(values) {
 	return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
 }
@@ -644,6 +658,197 @@ function calculateTimingHomogeneity(moveDurations) {
 	};
 }
 
+/**
+ * Sanitize and strictly bound client focus-loss telemetry events (Issue #887).
+ * Drops malformed entries and caps array length, ply range, and hiddenMs duration.
+ *
+ * @param {Array<object>} focusEvents
+ * @returns {Array<{ ply: number, hiddenMs: number, timestamp: number }>}
+ */
+function sanitizeFocusLossEvents(focusEvents = []) {
+	if (!Array.isArray(focusEvents) || focusEvents.length === 0) return [];
+	const sanitized = [];
+	const limit = Math.min(focusEvents.length, TAB_SWITCH_MAX_EVENTS);
+	for (let i = 0; i < limit; i++) {
+		const ev = focusEvents[i];
+		if (!ev || typeof ev !== "object") continue;
+		const ply = toFiniteNumber(ev.ply);
+		const hiddenMs = toFiniteNumber(ev.hiddenMs);
+		const timestamp = toFiniteNumber(ev.timestamp);
+		if (
+			ply === null || !Number.isInteger(ply) || ply < 1 || ply > TAB_SWITCH_MAX_PLY ||
+			hiddenMs === null || hiddenMs < 0 || hiddenMs > TAB_SWITCH_MAX_HIDDEN_MS ||
+			timestamp === null || timestamp < 0
+		) {
+			continue;
+		}
+		sanitized.push({
+			ply,
+			hiddenMs: Math.round(hiddenMs),
+			timestamp: Math.round(timestamp),
+		});
+	}
+	return sanitized;
+}
+
+/**
+ * Correlate repeated tab-switch / focus-loss bursts (`hiddenMs >= 1500ms`) occurring
+ * within 5s before non-book moves with uniform move-time variance (Issue #887).
+ *
+ * Designed to avoid false positives on isolated accidental alt-tabs (< 4 correlated plies).
+ *
+ * @param {Array<number|object>} moves - Ordered per-player move objects (or move durations in ms)
+ * @param {Array<{ ply: number, hiddenMs: number, timestamp: number }>} [focusEvents=[]]
+ * @param {object} [options]
+ * @returns {{
+ *   score: number,
+ *   matchedPlies: number[],
+ *   matchedCount: number,
+ *   nonBookMoveCount: number,
+ *   correlationRatio: number,
+ *   timingHomogeneityBoost: boolean,
+ *   flagged: boolean,
+ *   flagType: string|null
+ * }}
+ */
+function computeTabSwitchCorrelation(moves = [], focusEvents = [], options = {}) {
+	const minMoves = options.minMoves ?? TAB_SWITCH_MIN_MOVES;
+	const minHiddenMs = options.minHiddenMs ?? TAB_SWITCH_MIN_HIDDEN_MS;
+	const preMoveWindowMs = options.preMoveWindowMs ?? TAB_SWITCH_PRE_MOVE_WINDOW_MS;
+	const minMatchedPlies = options.minMatchedPlies ?? TAB_SWITCH_MIN_MATCHED_PLIES;
+	const flagScoreThreshold = options.flagScoreThreshold ?? TAB_SWITCH_FLAG_SCORE_THRESHOLD;
+	const openingBookMoves = options.openingBookMoves ?? OPENING_BOOK_MOVES;
+
+	const emptyResult = {
+		score: 0,
+		matchedPlies: [],
+		matchedCount: 0,
+		nonBookMoveCount: 0,
+		correlationRatio: 0,
+		timingHomogeneityBoost: false,
+		flagged: false,
+		flagType: null,
+	};
+
+	const sanitizedEvents = sanitizeFocusLossEvents(focusEvents);
+	if (!Array.isArray(moves) || moves.length < minMoves || sanitizedEvents.length === 0) {
+		return emptyResult;
+	}
+
+	const normalizedMoves = moves.map((entry, idx) => {
+		if (typeof entry === "number") {
+			return {
+				index: idx,
+				ply: idx + 1,
+				timestamp: null,
+				durationMs: Number.isFinite(entry) && entry >= 0 ? entry : null,
+				isBook: idx < openingBookMoves,
+				isForced: false,
+			};
+		}
+		if (!entry || typeof entry !== "object") {
+			return null;
+		}
+		const eventData = entry.event_data || {};
+		const legalMoveCount = toFiniteNumber(entry.legalMoveCount ?? eventData.legalMoveCount);
+		const ply = toFiniteNumber(entry.ply ?? entry.moveNumber ?? eventData.ply ?? eventData.moveNumber) ?? (idx + 1);
+		const timestamp = toFiniteNumber(entry.timestamp ?? entry.move_timestamp_ms);
+		const durationMs = toFiniteNumber(entry.durationMs ?? entry.move_duration_ms);
+		const isForced = entry.isForced === true || (legalMoveCount !== null && legalMoveCount <= 1);
+		const isBook = entry.isBook === true || idx < openingBookMoves;
+		return { index: idx, ply, timestamp, durationMs, isBook, isForced };
+	}).filter(Boolean);
+
+	const nonBookMoves = normalizedMoves.filter((m) => !m.isBook && !m.isForced);
+	if (nonBookMoves.length === 0) return emptyResult;
+
+	const qualifyingEvents = sanitizedEvents.filter((ev) => ev.hiddenMs >= minHiddenMs);
+	if (qualifyingEvents.length === 0) return emptyResult;
+
+	const usedEventIndices = new Set();
+	const matchedPlies = [];
+	const matchedDurations = [];
+
+	for (const move of nonBookMoves) {
+		let matchedIdx = -1;
+		for (let i = 0; i < qualifyingEvents.length; i++) {
+			if (usedEventIndices.has(i)) continue;
+			const ev = qualifyingEvents[i];
+			if (move.timestamp !== null) {
+				const deltaFromEvent = move.timestamp - ev.timestamp;
+				const returnTs = ev.timestamp + ev.hiddenMs;
+				const deltaFromReturn = move.timestamp - returnTs;
+				const withinWindow =
+					(deltaFromEvent >= 0 && deltaFromEvent <= preMoveWindowMs) ||
+					(deltaFromReturn >= 0 && deltaFromReturn <= preMoveWindowMs);
+				if (withinWindow) {
+					matchedIdx = i;
+					break;
+				}
+			} else if (ev.ply === move.ply) {
+				matchedIdx = i;
+				break;
+			}
+		}
+
+		if (matchedIdx !== -1) {
+			usedEventIndices.add(matchedIdx);
+			matchedPlies.push(move.ply);
+			if (move.durationMs !== null) {
+				matchedDurations.push(move.durationMs);
+			}
+		}
+	}
+
+	const matchedCount = matchedPlies.length;
+	const correlationRatio = Number((matchedCount / nonBookMoves.length).toFixed(4));
+
+	// Isolated accidental alt-tabs (<= 1 event) produce zero suspicion; 2..minMatchedPlies-1 stay safely below flag threshold.
+	if (matchedCount <= 1) {
+		return {
+			...emptyResult,
+			matchedPlies,
+			matchedCount,
+			nonBookMoveCount: nonBookMoves.length,
+			correlationRatio,
+		};
+	}
+
+	const allDurations = normalizedMoves
+		.map((m) => m.durationMs)
+		.filter((d) => d !== null && d >= 0);
+	const timingMetrics = computeTimingMetrics(allDurations);
+	const hasRoboticMatchedTiming =
+		matchedDurations.length >= minMatchedPlies &&
+		standardDeviation(matchedDurations) <= TAB_SWITCH_ROBOTIC_STDDEV_MAX_MS &&
+		mean(matchedDurations) >= TAB_SWITCH_ROBOTIC_MIN_MS &&
+		mean(matchedDurations) <= TAB_SWITCH_ROBOTIC_MAX_MS;
+	const timingHomogeneityBoost = Boolean(timingMetrics.isHomogeneous || hasRoboticMatchedTiming);
+
+	let rawScore;
+	if (matchedCount < minMatchedPlies) {
+		rawScore = Math.min(0.25, (matchedCount / minMatchedPlies) * 0.25);
+	} else {
+		const countFactor = Math.min(1, matchedCount / 8);
+		const ratioFactor = Math.min(1, correlationRatio / 0.5);
+		rawScore = 0.55 * countFactor + 0.45 * ratioFactor + (timingHomogeneityBoost ? 0.2 : 0);
+	}
+
+	const score = Number(Math.min(1, Math.max(0, rawScore)).toFixed(4));
+	const flagged = matchedCount >= minMatchedPlies && score >= flagScoreThreshold;
+
+	return {
+		score,
+		matchedPlies,
+		matchedCount,
+		nonBookMoveCount: nonBookMoves.length,
+		correlationRatio,
+		timingHomogeneityBoost,
+		flagged,
+		flagType: flagged ? TAB_SWITCH_CORRELATION_FLAG : null,
+	};
+}
+
 function coordsToSquare(coords) {
 	if (!Array.isArray(coords) || coords.length !== 2) return "";
 	return `${String.fromCharCode("a".charCodeAt(0) + coords[1])}${8 - coords[0]}`;
@@ -792,7 +997,7 @@ class AntiCheatService {
 		return moves;
 	}
 
-	buildPlayerAnalysis(color, playerAddress, telemetry, engineResults, rating = null, timing = null, tactical = null) {
+	buildPlayerAnalysis(color, playerAddress, telemetry, engineResults, rating = null, timing = null, tactical = null, focusLossEvents = []) {
 		const durations = telemetry
 			.map((entry) => entry.move_duration_ms)
 			.filter((value) => Number.isFinite(value) && value >= 0);
@@ -803,11 +1008,26 @@ class AntiCheatService {
 			.filter((value) => Number.isFinite(value));
 		const averageMoveMs = durations.length ? Math.round(mean(durations)) : null;
 		const stdDevMoveMs = durations.length ? Math.round(standardDeviation(durations)) : null;
-		const score = calculateAnomalyScore({
+		const baseScore = calculateAnomalyScore({
 			moveDurationsMs: durations,
 			engineMatches,
 			centipawnLosses,
 		});
+
+		const embeddedFocusEvents = telemetry.flatMap((entry) =>
+			Array.isArray(entry.event_data?.focusLossEvents) ? entry.event_data.focusLossEvents : []
+		);
+		const combinedFocusEvents = [
+			...(Array.isArray(focusLossEvents) ? focusLossEvents : []),
+			...embeddedFocusEvents,
+		];
+		const tabSwitchCorrelation = computeTabSwitchCorrelation(telemetry, combinedFocusEvents);
+		const tabSwitchScoreBoost =
+			tabSwitchCorrelation.matchedCount >= TAB_SWITCH_MIN_MATCHED_PLIES
+				? tabSwitchCorrelation.score * 0.35
+				: 0;
+		const score = Number(Math.min(1, baseScore + tabSwitchScoreBoost).toFixed(4));
+
 		const hasRating = rating !== null && rating !== undefined && Number.isFinite(Number(rating));
 		const evaluationWindows = computeWindowedCentipawnLoss(engineResults);
 		const suspiciousEngineWindow = evaluationWindows.find((window) =>
@@ -816,9 +1036,14 @@ class AntiCheatService {
 			window.engineMatchRate > ENGINE_STREAK_MIN_CORRELATION
 		);
 		const ratingRisk = hasRating ? Math.max(0, Math.min(1, (2000 - Number(rating)) / 1200)) : 0;
+		const tabSwitchSuspicionBoost =
+			tabSwitchCorrelation.matchedCount >= TAB_SWITCH_MIN_MATCHED_PLIES
+				? Math.round(tabSwitchCorrelation.score * 30)
+				: 0;
 		const suspicionScore = Math.round(Math.min(100, Math.max(0,
 			(tactical?.suspicionBoost || 0) +
-			score * 35 +
+			tabSwitchSuspicionBoost +
+			baseScore * 35 +
 			(engineMatches.length ? engineMatches.filter(Boolean).length / engineMatches.length : 0) * 40 +
 			(centipawnLosses.length ? Math.max(0, 1 - mean(centipawnLosses) / 200) : 0) * 15 +
 			ratingRisk * 10,
@@ -874,6 +1099,20 @@ class AntiCheatService {
 			reasons.push("suspicious engine-level accuracy (FIDE ACPL < 12 with > 90% top-1 move match rate)");
 		}
 
+		if (tabSwitchCorrelation.flagged) {
+			antiCheatFlags.push({
+				type: TAB_SWITCH_CORRELATION_FLAG,
+				score: tabSwitchCorrelation.score,
+				matchedPlies: tabSwitchCorrelation.matchedPlies,
+				matchedCount: tabSwitchCorrelation.matchedCount,
+				correlationRatio: tabSwitchCorrelation.correlationRatio,
+				timingHomogeneityBoost: tabSwitchCorrelation.timingHomogeneityBoost,
+			});
+			reasons.push(
+				`repeated tab-switch focus-loss bursts correlated with ${tabSwitchCorrelation.matchedCount} non-book moves (score ${tabSwitchCorrelation.score})`
+			);
+		}
+
 		return {
 			color,
 			playerAddress,
@@ -885,6 +1124,7 @@ class AntiCheatService {
 			engineMatchRate: engineCorrelation == null ? null : Number(engineCorrelation.toFixed(4)),
 			centipawnLoss: summarizeCentipawnLoss(centipawnLosses),
 			acplProfile,
+			tabSwitchCorrelation,
 			evaluationWindows,
 			rating: hasRating ? Number(rating) : null,
 			timeVarianceEntropyScore: moveTiming.timeVarianceEntropyScore,
@@ -898,10 +1138,11 @@ class AntiCheatService {
 		};
 	}
 
-	async analyzeGame(gameId) {
+	async analyzeGame(gameId, options = {}) {
 		const pendingWrite = this.pendingTelemetry.get(gameId);
 		if (pendingWrite) await pendingWrite;
 		const telemetry = await this.getTelemetry(gameId);
+		const focusLossByColor = options?.focusLossEvents || {};
 		let ratings = { white: null, black: null };
 		try {
 			const { data: game, error: gameError } = await this.db.from("games")
@@ -955,6 +1196,7 @@ class AntiCheatService {
 				ratings[color],
 				moveTimes[color],
 				detectInstantTacticalRefutations(this.collectTacticalMoves(telemetry, color, engineByEntry)),
+				Array.isArray(focusLossByColor[color]) ? focusLossByColor[color] : [],
 			);
 		}
 
@@ -1198,3 +1440,11 @@ module.exports.TAB_FOCUS_TO_MOVE_MAX_MS = TAB_FOCUS_TO_MOVE_MAX_MS;
 module.exports.TAB_SWITCH_CORRELATION_THRESHOLD = TAB_SWITCH_CORRELATION_THRESHOLD;
 module.exports.assessBlurMoveCorrelation = assessBlurMoveCorrelation;
 module.exports.analyzeTabSwitchingTelemetry = analyzeTabSwitchingTelemetry;
+module.exports.sanitizeFocusLossEvents = sanitizeFocusLossEvents;
+module.exports.computeTabSwitchCorrelation = computeTabSwitchCorrelation;
+module.exports.TAB_SWITCH_CORRELATION_FLAG = TAB_SWITCH_CORRELATION_FLAG;
+module.exports.TAB_SWITCH_MIN_MOVES = TAB_SWITCH_MIN_MOVES;
+module.exports.TAB_SWITCH_MIN_HIDDEN_MS = TAB_SWITCH_MIN_HIDDEN_MS;
+module.exports.TAB_SWITCH_PRE_MOVE_WINDOW_MS = TAB_SWITCH_PRE_MOVE_WINDOW_MS;
+module.exports.TAB_SWITCH_MIN_MATCHED_PLIES = TAB_SWITCH_MIN_MATCHED_PLIES;
+module.exports.TAB_SWITCH_MAX_EVENTS = TAB_SWITCH_MAX_EVENTS;

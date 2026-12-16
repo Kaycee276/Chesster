@@ -1,6 +1,16 @@
 const os = require("os");
 const path = require("path");
 const { Worker } = require("worker_threads");
+const { parseBotFen } = require("./botInput");
+const { parseMultiPvInfoLine, parseMultiPvLines } = require("../workers/stockfishWorker");
+
+// MultiPV analysis defaults and hard DoS bounds (Issue #888).
+const ANALYZE_DEFAULT_DEPTH = 12;
+const ANALYZE_MAX_DEPTH = 18;
+const ANALYZE_DEFAULT_MULTIPV = 3;
+const ANALYZE_MAX_MULTIPV = 5;
+const ANALYZE_POSITION_TIMEOUT_MS = parseInt(process.env.STOCKFISH_ANALYSIS_TIMEOUT_MS || "15000", 10);
+const ANALYZE_POSITION_QUEUE_TIMEOUT_MS = parseInt(process.env.STOCKFISH_ANALYSIS_QUEUE_TIMEOUT_MS || "30000", 10);
 
 // Hard ceiling for a single engine task, including engine start-up. A worker
 // that hasn't answered by then is terminated (along with its engine) and
@@ -90,6 +100,45 @@ class StockfishPool {
 	 */
 	executeMove(payload, options = {}) {
 		return this.run(payload, { priority: PRIORITY.MOVE, ...options });
+	}
+
+	/**
+	 * Run a bounded UCI MultiPV analysis for a FEN position at background priority (Issue #888).
+	 * Enforces `1 <= depth <= 18` and `1 <= multiPv <= 5` to protect worker pool capacity.
+	 *
+	 * @param {string} fen
+	 * @param {{ depth?: number, multiPv?: number, timeoutMs?: number, queueTimeoutMs?: number }} [options]
+	 * @returns {Promise<{ fen: string, depth: number, multiPv: number, bestMove: string|null, lines: Array<{ rank: number, depth: number|null, cp: number|null, mate: number|null, pv: string[] }> }>}
+	 */
+	async analyzePosition(
+		fen,
+		{
+			depth = ANALYZE_DEFAULT_DEPTH,
+			multiPv = ANALYZE_DEFAULT_MULTIPV,
+			timeoutMs = ANALYZE_POSITION_TIMEOUT_MS,
+			queueTimeoutMs = ANALYZE_POSITION_QUEUE_TIMEOUT_MS,
+		} = {},
+	) {
+		const position = parseBotFen(fen);
+		if (!Number.isInteger(depth) || depth < 1 || depth > ANALYZE_MAX_DEPTH) {
+			throw botError(`depth must be an integer between 1 and ${ANALYZE_MAX_DEPTH}`, "BOT_INVALID_INPUT");
+		}
+		if (!Number.isInteger(multiPv) || multiPv < 1 || multiPv > ANALYZE_MAX_MULTIPV) {
+			throw botError(`multiPv must be an integer between 1 and ${ANALYZE_MAX_MULTIPV}`, "BOT_INVALID_INPUT");
+		}
+
+		const result = await this.run(
+			{ kind: "analyze-multipv", fen: position.fen, depth, multiPv },
+			{ priority: PRIORITY.ANALYSIS, timeoutMs, queueTimeoutMs },
+		);
+
+		return {
+			fen: position.fen,
+			depth: result?.depth ?? depth,
+			multiPv,
+			bestMove: result?.bestMove ?? null,
+			lines: Array.isArray(result?.lines) ? result.lines : [],
+		};
 	}
 
 	/**
@@ -286,4 +335,10 @@ module.exports = {
 	configuredPoolSize,
 	defaultPoolSize,
 	BOT_MOVE_TIMEOUT_MS,
+	ANALYZE_DEFAULT_DEPTH,
+	ANALYZE_MAX_DEPTH,
+	ANALYZE_DEFAULT_MULTIPV,
+	ANALYZE_MAX_MULTIPV,
+	parseMultiPvInfoLine,
+	parseMultiPvLines,
 };
