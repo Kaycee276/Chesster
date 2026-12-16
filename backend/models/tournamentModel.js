@@ -235,13 +235,13 @@ class TournamentModel {
 	 * @param {number|null} [seed=null]
 	 * @returns {Promise<object>}
 	 */
-	async addParticipant(tournamentId, walletAddress, seed = null) {
+	async addParticipant(tournamentId, walletAddress, seed = null, status = "active") {
 		const payload = {
 			tournament_id: tournamentId,
 			wallet_address: walletAddress,
 			seed_number: seed,
 			seed: seed,
-			status: "active",
+			status,
 			registered_at: new Date().toISOString(),
 			joined_at: new Date().toISOString(),
 		};
@@ -291,6 +291,31 @@ class TournamentModel {
 			.eq("tournament_id", tournamentId);
 		if (error) throw error;
 		return count || 0;
+	}
+
+	/** Count participants with a specific status (e.g. 'active' or 'waitlisted'). */
+	async countParticipantsByStatus(tournamentId, status) {
+		const { count, error } = await supabase
+			.from("tournament_participants")
+			.select("id", { count: "exact", head: true })
+			.eq("tournament_id", tournamentId)
+			.eq("status", status);
+		if (error) throw error;
+		return count || 0;
+	}
+
+	/** Fetch earliest waitlisted participant in FIFO order (registered_at ASC). */
+	async getNextWaitlistedParticipant(tournamentId) {
+		const { data, error } = await supabase
+			.from("tournament_participants")
+			.select("*")
+			.eq("tournament_id", tournamentId)
+			.eq("status", "waitlisted")
+			.order("registered_at", { ascending: true })
+			.limit(1)
+			.maybeSingle();
+		if (error) throw error;
+		return data || null;
 	}
 
 	/** Check one wallet's registration within this tournament. */

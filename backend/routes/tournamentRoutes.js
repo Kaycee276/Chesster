@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const tournamentController = require("../controllers/tournamentController");
+const { requireAuth } = require("../middleware/authMiddleware");
 const {
 	validate,
 	listTournamentsSchema,
@@ -56,6 +57,13 @@ router.post(
 	validate(tournamentIdSchema, "params"),
 	validate(registerPlayerSchema, "body"),
 	tournamentController.registerPlayer,
+);
+
+router.delete(
+	"/tournaments/:id/register",
+	requireAuth,
+	validate(tournamentIdSchema, "params"),
+	tournamentController.withdrawPlayer,
 );
 
 module.exports = router;

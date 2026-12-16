@@ -164,8 +164,11 @@ class GameModel {
 		timeIncrementSeconds = 0,
 	) {
 		if (!gameCode) gameCode = this.generateGameCode();
-		const initialBoard = chessEngine.initBoard();
-		const variant = ["standard", "blindfold", "fog_of_war"].includes(gameType) ? gameType : "standard";
+		const variant = ["standard", "blindfold", "fog_of_war", "chess960"].includes(gameType)
+			? gameType
+			: "standard";
+		const initialBoard =
+			variant === "chess960" ? chessEngine.createChess960Board().board : chessEngine.initBoard();
 
 		const insertPayload = {
 			game_code: gameCode,
@@ -1404,6 +1407,32 @@ class GameModel {
 		const { data, error } = await supabase.from("games").insert(rows).select("id, game_code");
 		if (error) throw error;
 		return data;
+	}
+
+	/**
+	 * Queries completed, non-deleted head-to-head matches between two players (Issue #834).
+	 * Evaluates both color permutations ordered by `ended_at DESC`.
+	 */
+	async getHeadToHeadMatches(playerA, playerB, limit = 10) {
+		const safeLimit = Math.min(25, Math.max(1, Number.parseInt(limit, 10) || 10));
+		const { data, error } = await supabase
+			.from("games")
+			.select(
+				"id, game_code, player_white_address, player_black_address, winner, is_draw, wager_amount, move_count, ended_at, created_at, end_reason, variant, status",
+			)
+			.in("status", ["finished", "completed"])
+			.is("deleted_at", null)
+			.or(
+				`and(player_white_address.eq.${playerA},player_black_address.eq.${playerB}),and(player_white_address.eq.${playerB},player_black_address.eq.${playerA})`,
+			)
+			.order("ended_at", { ascending: false, nullsFirst: false });
+
+		if (error) throw error;
+		const matches = Array.isArray(data) ? data : [];
+		return {
+			matches,
+			recentMatches: matches.slice(0, safeLimit),
+		};
 	}
 }
 

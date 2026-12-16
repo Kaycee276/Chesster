@@ -185,6 +185,29 @@ class TournamentController {
 		}
 	}
 
+	/** DELETE /api/tournaments/:id/register */
+	async withdrawPlayer(req, res, next) {
+		try {
+			const { id } = req.validated?.params || req.params;
+			const walletAddress =
+				req.user?.walletAddress || req.user?.wallet_address || req.body?.walletAddress;
+			if (!walletAddress) {
+				return res.status(400).json({ success: false, error: "walletAddress is required" });
+			}
+
+			const result = await tournamentService.withdrawPlayer(id, walletAddress, {
+				io: req.app?.get?.("io") || null,
+			});
+
+			return res.json({ success: true, ...result });
+		} catch (error) {
+			if (error.statusCode) {
+				return res.status(error.statusCode).json({ success: false, error: error.message });
+			}
+			next(error);
+		}
+	}
+
 	/** POST /api/tournaments/:id/advance */
 	async advanceRound(req, res, next) {
 		try {

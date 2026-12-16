@@ -116,6 +116,36 @@ router.get('/games/pending', gameController.getPendingGames);
 
 /**
  * @openapi
+ * /api/games/h2h:
+ *   get:
+ *     summary: Get head-to-head rivalry statistics between two players
+ *     tags: [Games]
+ *     parameters:
+ *       - in: query
+ *         name: playerA
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: playerB
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: limit
+ *         schema:
+ *           type: integer
+ *           default: 10
+ *     responses:
+ *       200:
+ *         description: Head-to-head statistics and recent matches
+ *       400:
+ *         description: Invalid or identical player addresses
+ */
+router.get('/games/h2h', gameController.getHeadToHeadStats);
+
+/**
+ * @openapi
  * /api/games:
  *   get:
  *     summary: Query completed games history

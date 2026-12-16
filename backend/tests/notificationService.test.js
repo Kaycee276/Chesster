@@ -174,3 +174,79 @@ describe("broadcastHighWagerAlert", () => {
 		expect(fieldNames).not.toContain("Time Control");
 	});
 });
+
+describe("broadcastUpsetAlert & broadcastStreakMilestone (#831)", () => {
+	afterEach(() => {
+		delete process.env.COMMUNITY_WEBHOOK_URL;
+		delete process.env.APP_URL;
+	});
+
+	test("neutralizes @everyone/@here and markdown injection in escapeDiscordMarkdown", () => {
+		const { escapeDiscordMarkdown } = require("../services/notificationService");
+		const escaped = escapeDiscordMarkdown("@everyone *bold* _it_ `code`");
+		expect(escaped).not.toContain("@everyone");
+		expect(escaped).toContain("@\u200beveryone");
+		expect(escaped).toContain("\\*bold\\*");
+	});
+
+	test("posts upset alert when rating difference >= 200", async () => {
+		process.env.COMMUNITY_WEBHOOK_URL = "https://discord.test/community-hook";
+		const http = { post: jest.fn().mockResolvedValue({ data: {} }) };
+		const service = new NotificationService({ http });
+
+		const res = await service.broadcastUpsetAlert({
+			winner: "@everyone_winner",
+			loser: "Grandmaster",
+			winnerRating: 1400,
+			loserRating: 1650,
+			gameCode: "UPSET1",
+			wagerAmount: 25,
+		});
+
+		expect(res).toEqual({ sent: true });
+		expect(http.post).toHaveBeenCalledTimes(1);
+		const [, body, opts] = http.post.mock.calls[0];
+		expect(opts.timeout).toBe(3000);
+		expect(body.embeds[0].description).toContain("@\u200beveryone\\_winner");
+		expect(body.embeds[0].description).toContain("+250 Elo");
+	});
+
+	test("does not send upset alert when rating diff < 200 or webhook missing", async () => {
+		process.env.COMMUNITY_WEBHOOK_URL = "https://discord.test/community-hook";
+		const http = { post: jest.fn() };
+		const service = new NotificationService({ http });
+
+		expect(await service.broadcastUpsetAlert({
+			winner: "A",
+			loser: "B",
+			winnerRating: 1500,
+			loserRating: 1699,
+		})).toEqual({ sent: false });
+		expect(http.post).not.toHaveBeenCalled();
+
+		delete process.env.COMMUNITY_WEBHOOK_URL;
+		expect(await service.broadcastUpsetAlert({
+			winner: "A",
+			loser: "B",
+			winnerRating: 1400,
+			loserRating: 1700,
+		})).toEqual({ sent: false });
+	});
+
+	test("posts streak milestone only on [5, 10, 15, 20, 25] and swallows HTTP errors", async () => {
+		process.env.COMMUNITY_WEBHOOK_URL = "https://discord.test/community-hook";
+		const http = { post: jest.fn().mockRejectedValue(new Error("timeout")) };
+		const service = new NotificationService({ http });
+
+		expect(await service.broadcastStreakMilestone({ username: "Alice", streak: 4 })).toEqual({ sent: false });
+		expect(http.post).not.toHaveBeenCalled();
+
+		await expect(service.broadcastStreakMilestone({
+			username: "@here_Alice",
+			walletAddress: "GALICE",
+			streak: 10,
+			category: "blitz",
+		})).resolves.toEqual({ sent: true });
+		expect(http.post).toHaveBeenCalledTimes(1);
+	});
+});

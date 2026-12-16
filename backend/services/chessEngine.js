@@ -484,12 +484,193 @@ class ChessEngine {
     return this.boardToFen(masked, turn, moveCount, fullmoveNumber);
   }
 
-  isValidVariantMove(board, from, to, turn, variant = 'standard', lastMove = null) {
+  isValidVariantMove(board, from, to, turn, variant = 'standard', lastMove = null, castlingRights = null) {
+    if (variant === 'chess960') {
+      const piece = board?.[from[0]]?.[from[1]];
+      const target = board?.[to[0]]?.[to[1]];
+      const ownRook = turn === 'white' ? 'R' : 'r';
+      if (piece && piece.toLowerCase() === 'k' && target === ownRook) {
+        return this.isValidChess960Castle(board, from, to, turn, castlingRights);
+      }
+      return this.isValidMove(board, from, to, turn, lastMove);
+    }
     if (!['blindfold', 'fog_of_war'].includes(variant)) return this.isValidMove(board, from, to, turn, lastMove);
     const target = board[to[0]][to[1]];
     const isEnemyKing = target && target.toLowerCase() === 'k' && ((turn === 'white' && target === 'k') || (turn === 'black' && target === 'K'));
     const result = this.isValidMove(board, from, to, turn, lastMove);
     return isEnemyKing && result.valid ? { ...result, kingCaptured: true } : result;
+  }
+
+  /**
+   * Generate a Chess960 (Fischer Random) back rank using the Scharnagl SP-ID algorithm (0..959).
+   * @param {number} positionId - Integer from 0 to 959 (518 is standard chess).
+   * @returns {string[]} 8-element array of uppercase piece letters.
+   */
+  generateChess960BackRank(positionId) {
+    if (!Number.isInteger(positionId) || positionId < 0 || positionId > 959) {
+      throw new Error('Chess960 position ID must be an integer between 0 and 959');
+    }
+
+    const rank = Array(8).fill(null);
+
+    // 1. Light-square bishop (files b=1, d=3, f=5, h=7)
+    const b1 = positionId % 4;
+    rank[b1 * 2 + 1] = 'B';
+
+    // 2. Dark-square bishop (files a=0, c=2, e=4, g=6)
+    let q = Math.floor(positionId / 4);
+    const b2 = q % 4;
+    rank[b2 * 2] = 'B';
+
+    // 3. Queen on queenIdx-th empty square
+    q = Math.floor(q / 4);
+    const queenIdx = q % 6;
+    const emptyAfterBishops = [];
+    for (let i = 0; i < 8; i++) {
+      if (rank[i] === null) emptyAfterBishops.push(i);
+    }
+    rank[emptyAfterBishops[queenIdx]] = 'Q';
+
+    // 4. Knights via 10-combo table on remaining 5 empty squares
+    const kCombo = Math.floor(q / 6);
+    const KNIGHT_COMBOS = [
+      [0, 1], [0, 2], [0, 3], [0, 4],
+      [1, 2], [1, 3], [1, 4],
+      [2, 3], [2, 4],
+      [3, 4],
+    ];
+    const emptyAfterQueen = [];
+    for (let i = 0; i < 8; i++) {
+      if (rank[i] === null) emptyAfterQueen.push(i);
+    }
+    const [n1, n2] = KNIGHT_COMBOS[kCombo];
+    rank[emptyAfterQueen[n1]] = 'N';
+    rank[emptyAfterQueen[n2]] = 'N';
+
+    // 5. Remaining 3 empty squares get R, K, R in order
+    const remaining = [];
+    for (let i = 0; i < 8; i++) {
+      if (rank[i] === null) remaining.push(i);
+    }
+    rank[remaining[0]] = 'R';
+    rank[remaining[1]] = 'K';
+    rank[remaining[2]] = 'R';
+
+    return rank;
+  }
+
+  /**
+   * Create a full 8x8 Chess960 starting board and castling rook-file metadata.
+   * @param {number} positionId - Integer from 0 to 959.
+   */
+  createChess960Board(positionId = Math.floor(Math.random() * 960)) {
+    const whiteRank = this.generateChess960BackRank(positionId);
+    const blackRank = whiteRank.map((p) => p.toLowerCase());
+    const board = [
+      blackRank,
+      Array(8).fill('p'),
+      Array(8).fill('.'),
+      Array(8).fill('.'),
+      Array(8).fill('.'),
+      Array(8).fill('.'),
+      Array(8).fill('P'),
+      whiteRank,
+    ];
+    const kingFile = whiteRank.indexOf('K');
+    const queensideRookFile = whiteRank.indexOf('R');
+    const kingsideRookFile = whiteRank.lastIndexOf('R');
+    const qFileChar = String.fromCharCode(65 + queensideRookFile);
+    const kFileChar = String.fromCharCode(65 + kingsideRookFile);
+
+    return {
+      board,
+      positionId,
+      kingFile,
+      castlingRooks: {
+        queenside: queensideRookFile,
+        kingside: kingsideRookFile,
+      },
+      shredderFenCastling: `${kFileChar}${qFileChar}${kFileChar.toLowerCase()}${qFileChar.toLowerCase()}`,
+    };
+  }
+
+  /**
+   * Validate Chess960 castling encoded as "King captures own Rook" (kingFile -> rookFile).
+   */
+  isValidChess960Castle(board, from, to, turn, castlingRights = null) {
+    const [fromRow, fromCol] = from;
+    const [toRow, toCol] = to;
+    const homeRow = turn === 'white' ? 7 : 0;
+    const expectedKing = turn === 'white' ? 'K' : 'k';
+    const expectedRook = turn === 'white' ? 'R' : 'r';
+
+    if (fromRow !== homeRow || toRow !== homeRow) {
+      return { valid: false, reason: 'Castling must occur on home rank' };
+    }
+    if (board[fromRow][fromCol] !== expectedKing || board[toRow][toCol] !== expectedRook) {
+      return { valid: false, reason: 'Invalid king or rook for Chess960 castling' };
+    }
+    if (fromCol === toCol) {
+      return { valid: false, reason: 'King and rook cannot share a square' };
+    }
+
+    const isKingside = toCol > fromCol;
+    const side = isKingside ? 'kingside' : 'queenside';
+
+    if (castlingRights) {
+      const colorRights = castlingRights[turn] || castlingRights;
+      if (colorRights && colorRights[side] !== undefined && colorRights[side] !== toCol) {
+        return { valid: false, reason: `Castling right not available on ${side}` };
+      }
+      if (colorRights && colorRights[side] === false) {
+        return { valid: false, reason: `Castling right revoked on ${side}` };
+      }
+    }
+
+    const kingDestCol = isKingside ? 6 : 2; // g-file or c-file
+    const rookDestCol = isKingside ? 5 : 3; // f-file or d-file
+
+    // All squares between King origin & destination, and Rook origin & destination,
+    // must be empty except for the castling King and Rook themselves.
+    const checkClearRange = (colA, colB) => {
+      const minC = Math.min(colA, colB);
+      const maxC = Math.max(colA, colB);
+      for (let c = minC; c <= maxC; c++) {
+        if (c === fromCol || c === toCol) continue;
+        if (board[homeRow][c] !== '.') {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (!checkClearRange(fromCol, kingDestCol) || !checkClearRange(toCol, rookDestCol)) {
+      return { valid: false, reason: 'Castling transit squares are obstructed' };
+    }
+
+    // King's origin, transit, and destination squares must not be under attack.
+    const testBoard = board.map((r) => [...r]);
+    testBoard[homeRow][fromCol] = '.';
+    const minKing = Math.min(fromCol, kingDestCol);
+    const maxKing = Math.max(fromCol, kingDestCol);
+    for (let c = minKing; c <= maxKing; c++) {
+      const saved = testBoard[homeRow][c];
+      testBoard[homeRow][c] = expectedKing;
+      const inCheck = this.isKingInCheck(testBoard, turn);
+      testBoard[homeRow][c] = saved;
+      if (inCheck) {
+        return { valid: false, reason: 'King cannot castle through or into check' };
+      }
+    }
+
+    return {
+      valid: true,
+      isCastle: true,
+      chess960: true,
+      side,
+      kingDest: [homeRow, kingDestCol],
+      rookDest: [homeRow, rookDestCol],
+    };
   }
 
   /**

@@ -177,3 +177,68 @@ describe("isValidFenStructure", () => {
   });
 });
 
+describe("Chess960 (Fischer Random) support (#833)", () => {
+  it("generates exact standard chess back rank for SP-ID 518", () => {
+    expect(chessEngine.generateChess960BackRank(518)).toEqual(["R", "N", "B", "Q", "K", "B", "N", "R"]);
+  });
+
+  it("rejects out-of-range or non-integer position IDs", () => {
+    expect(() => chessEngine.generateChess960BackRank(-1)).toThrow();
+    expect(() => chessEngine.generateChess960BackRank(960)).toThrow();
+    expect(() => chessEngine.generateChess960BackRank(1.5)).toThrow();
+  });
+
+  it("satisfies opposite-color bishops, R..K..R ordering, and uniqueness across all 960 IDs", () => {
+    const seen = new Set();
+    for (let id = 0; id < 960; id++) {
+      const rank = chessEngine.generateChess960BackRank(id);
+      expect(rank).toHaveLength(8);
+      seen.add(rank.join(""));
+
+      const b1 = rank.indexOf("B");
+      const b2 = rank.lastIndexOf("B");
+      expect(b1 % 2).not.toBe(b2 % 2);
+
+      const r1 = rank.indexOf("R");
+      const k = rank.indexOf("K");
+      const r2 = rank.lastIndexOf("R");
+      expect(r1).toBeLessThan(k);
+      expect(k).toBeLessThan(r2);
+    }
+    expect(seen.size).toBe(960);
+  });
+
+  it("validates Chess960 castling including edge cases where King/Rook occupy destination squares", () => {
+    // Empty board with White King on g1 (col 6) and Rook on f1 (col 5) -> queenside/kingside edge cases
+    // Wait: f1 (5) and g1 (6) -> King on f1 (5) and Rook on g1 (6): King moves to g1 (Rook's square!), Rook moves to f1 (King's square!)
+    const board = Array.from({ length: 8 }, () => Array(8).fill("."));
+    board[0][4] = "k";
+    board[7][5] = "K"; // f1
+    board[7][6] = "R"; // g1 (kingside rook)
+    board[7][2] = "R"; // c1 (queenside rook)
+
+    const kingside = chessEngine.isValidVariantMove(board, [7, 5], [7, 6], "white", "chess960");
+    expect(kingside.valid).toBe(true);
+    expect(kingside.isCastle).toBe(true);
+    expect(kingside.kingDest).toEqual([7, 6]);
+    expect(kingside.rookDest).toEqual([7, 5]);
+
+    // Queenside: King on f1 (5) -> c1 (2), King lands c1 (2), Rook lands d1 (3)
+    const queenside = chessEngine.isValidVariantMove(board, [7, 5], [7, 2], "white", "chess960");
+    expect(queenside.valid).toBe(true);
+    expect(queenside.kingDest).toEqual([7, 2]);
+    expect(queenside.rookDest).toEqual([7, 3]);
+
+    // Obstructed by knight on d1 (3)
+    board[7][3] = "N";
+    const blocked = chessEngine.isValidVariantMove(board, [7, 5], [7, 2], "white", "chess960");
+    expect(blocked.valid).toBe(false);
+
+    // King transit square attacked by black rook on e8 (col 4)
+    board[7][3] = ".";
+    board[1][4] = "r";
+    const attacked = chessEngine.isValidVariantMove(board, [7, 5], [7, 2], "white", "chess960");
+    expect(attacked.valid).toBe(false);
+  });
+});
+
