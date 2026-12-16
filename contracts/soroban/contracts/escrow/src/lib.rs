@@ -61,6 +61,12 @@ pub const BPS_DENOMINATOR: i128 = 10_000;
 pub const CANCELLATION_PROPOSAL_TIMEOUT_SECS: u64 = 900;
 /// Maximum number of match IDs returned per page by `get_player_matches` (Issue #736).
 pub const MAX_PAGE_SIZE: u32 = 50;
+/// Minimum byte length for match game codes and tournament IDs (Issue #821).
+pub const MIN_GAME_CODE_LEN: u32 = 3;
+/// Maximum byte length for match game codes and tournament IDs (Issue #821).
+pub const MAX_GAME_CODE_LEN: u32 = 32;
+/// Maximum share of the protocol fee that may be allocated to a referrer (2,000 bps = 20%) (Issue #822).
+pub const MAX_REFERRAL_SHARE_BPS: u32 = 2_000;
 
 /// Errors returned by the Chesster Escrow smart contract.
 #[contracterror]
@@ -239,6 +245,16 @@ pub enum EscrowErrorExt {
     RematchExpired = 79,
     /// Rematch proposal already exists for this game code (Issue #826).
     RematchAlreadyExists = 80,
+    /// Match game code or tournament ID is empty, out of length bounds, or contains invalid characters (Issue #821).
+    InvalidGameCode = 81,
+    /// Player cannot register themselves as their own referrer (Issue #822).
+    SelfReferralNotAllowed = 82,
+    /// Player already has a registered referrer (Issue #822).
+    ReferrerAlreadyRegistered = 83,
+    /// Referral share exceeds `MAX_REFERRAL_SHARE_BPS` (Issue #822).
+    ReferralShareTooHigh = 84,
+    /// Referrer has no accrued fees available to claim (Issue #822).
+    NoReferralFeesToClaim = 85,
 }
 
 /// Payload for player deposit authorization with nonce-based replay protection (Issue #284).
@@ -821,6 +837,47 @@ pub struct TournamentMatchesCancelledEvent {
     pub token: Address,
 }
 
+/// Published when a tournament is cancelled (Issue #820).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TournamentCancelledEvent {
+    pub tournament_id: String,
+    pub token: Address,
+    pub participant_count: u32,
+    pub total_pool: i128,
+    pub cancelled_at: u64,
+}
+
+/// Published when a player claims a buy-in refund from a cancelled tournament (Issue #820).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TournamentRefundClaimedEvent {
+    pub tournament_id: String,
+    pub player: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub claimed_at: u64,
+}
+
+/// Published when a portion of protocol fees is accrued to a referrer (Issue #822).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferralFeeAccruedEvent {
+    pub game_code: String,
+    pub referrer: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
+/// Published when a referrer claims accrued referral fees (Issue #822).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferralFeeClaimedEvent {
+    pub referrer: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Published when a match passes its configured expiration time.
@@ -1265,6 +1322,12 @@ pub enum DataKey {
     PlayerTier(Address),
     /// Authorized operator allowed to assign player collateral tiers (Issue #739).
     TierOperator,
+    /// Immutable referrer address registered by a player (Issue #822).
+    PlayerReferrer(Address),
+    /// Global referral share of protocol fees in basis points (Issue #822).
+    ReferralShareBps,
+    /// Claimable referral fee balance for (referrer, token) (Issue #822).
+    ReferralBalance(Address, Address),
     /// Pending new admin address for two-step admin ownership transfer (Issue #823).
     PendingAdmin,
     /// Per-token side-bet stake and pool limits (Issue #824).
@@ -3838,6 +3901,23 @@ impl ChessterEscrow {
         Self::create_match_internal(env, game_code, player1, token, amount, max_duration_seconds);
     }
 
+    fn validate_identifier(code: &String) -> Result<(), EscrowErrorExt> {
+        let len = code.len();
+        if !(MIN_GAME_CODE_LEN..=MAX_GAME_CODE_LEN).contains(&len) {
+            return Err(EscrowErrorExt::InvalidGameCode);
+        }
+        let mut buf = [0u8; MAX_GAME_CODE_LEN as usize];
+        let slice = &mut buf[..len as usize];
+        code.copy_into_slice(slice);
+        if !slice
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+        {
+            return Err(EscrowErrorExt::InvalidGameCode);
+        }
+        Ok(())
+    }
+
     fn create_match_internal(
         env: Env,
         game_code: String,
@@ -3848,6 +3928,10 @@ impl ChessterEscrow {
     ) {
         acquire_reentrancy(&env);
         player1.require_auth();
+
+        if let Err(err) = Self::validate_identifier(&game_code) {
+            panic_with_error!(&env, err);
+        }
 
         if !(MIN_MATCH_DURATION_SECS..=MAX_MATCH_DURATION_SECS).contains(&max_duration_seconds) {
             panic_with_error!(&env, EscrowError::InvalidMatchDuration);
@@ -5028,7 +5112,54 @@ impl ChessterEscrow {
             let fee_recipient =
                 Self::get_treasury_vault(env.clone()).unwrap_or_else(|| coordinator.clone());
             if admin_fee > 0 {
-                token_client.transfer(&env.current_contract_address(), &fee_recipient, &admin_fee);
+                let share_bps: u32 = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::ReferralShareBps)
+                    .unwrap_or(0);
+                let mut treasury_fee = admin_fee;
+                if share_bps > 0 {
+                    let loser = if w == m.player1 {
+                        m.player2.clone().unwrap_or_else(|| m.player1.clone())
+                    } else {
+                        m.player1.clone()
+                    };
+                    if let Some(referrer) = env
+                        .storage()
+                        .persistent()
+                        .get::<_, Address>(&DataKey::PlayerReferrer(loser))
+                    {
+                        let referrer_cut =
+                            checked_mul_div(env, admin_fee, share_bps as i128, BPS_DENOMINATOR);
+                        if referrer_cut > 0 {
+                            treasury_fee = checked_sub(env, admin_fee, referrer_cut);
+                            let bal_key =
+                                DataKey::ReferralBalance(referrer.clone(), m.token.clone());
+                            let prev: i128 = env.storage().persistent().get(&bal_key).unwrap_or(0);
+                            env.storage()
+                                .persistent()
+                                .set(&bal_key, &checked_add(env, prev, referrer_cut));
+                            Self::bump_entry_ttl(env, &bal_key);
+                            Self::add_locked(env, &m.token, referrer_cut);
+                            env.events().publish(
+                                (symbol_short!("referral"), symbol_short!("accrued")),
+                                ReferralFeeAccruedEvent {
+                                    game_code: game_code.clone(),
+                                    referrer,
+                                    token: m.token.clone(),
+                                    amount: referrer_cut,
+                                },
+                            );
+                        }
+                    }
+                }
+                if treasury_fee > 0 {
+                    token_client.transfer(
+                        &env.current_contract_address(),
+                        &fee_recipient,
+                        &treasury_fee,
+                    );
+                }
                 let fee_key = DataKey::TotalFeesCollected(m.token.clone());
                 let total = env
                     .storage()
@@ -5037,11 +5168,11 @@ impl ChessterEscrow {
                     .unwrap_or(0);
                 env.storage()
                     .persistent()
-                    .set(&fee_key, &checked_add(env, total, admin_fee));
+                    .set(&fee_key, &checked_add(env, total, treasury_fee));
                 Self::bump_entry_ttl(env, &fee_key);
                 env.events().publish(
                     (symbol_short!("escrow"), symbol_short!("fee_paid")),
-                    (m.nonce, m.token.clone(), admin_fee, fee_recipient),
+                    (m.nonce, m.token.clone(), treasury_fee, fee_recipient),
                 );
             }
         } else {
@@ -6513,6 +6644,10 @@ impl ChessterEscrow {
             panic_with_error!(&env, EscrowError::ContractPaused);
         }
 
+        if let Err(err) = Self::validate_identifier(&tournament_id) {
+            panic_with_error!(&env, err);
+        }
+
         if Self::is_asset_deprecated(env.clone(), token.clone()) {
             panic_with_error!(&env, EscrowErrorExt::AssetDeprecated);
         }
@@ -6583,6 +6718,10 @@ impl ChessterEscrow {
 
         if Self::is_paused(env.clone()) {
             panic_with_error!(&env, EscrowError::ContractPaused);
+        }
+
+        if let Err(err) = Self::validate_identifier(&tournament_id) {
+            panic_with_error!(&env, err);
         }
 
         let mut tournament: TournamentPrizePool = env
@@ -6980,12 +7119,14 @@ impl ChessterEscrow {
         Self::bump_entry_ttl(&env, &tournament_id);
 
         env.events().publish(
-            (
-                Symbol::new(&env, "v1"),
-                symbol_short!("tourn_can"),
+            (symbol_short!("tourn"), symbol_short!("cancel")),
+            TournamentCancelledEvent {
                 tournament_id,
-            ),
-            tournament.players.len(),
+                token: tournament.token,
+                participant_count: tournament.players.len(),
+                total_pool: tournament.total_pool,
+                cancelled_at: env.ledger().timestamp(),
+            },
         );
     }
 
@@ -7042,13 +7183,14 @@ impl ChessterEscrow {
         Self::assert_balance_invariant(&env, &tournament.token);
 
         env.events().publish(
-            (
-                Symbol::new(&env, "v1"),
-                symbol_short!("tourn_ref"),
+            (symbol_short!("tourn"), symbol_short!("refund")),
+            TournamentRefundClaimedEvent {
                 tournament_id,
                 player,
-            ),
-            tournament.buy_in_amount,
+                token: tournament.token,
+                amount: tournament.buy_in_amount,
+                claimed_at: env.ledger().timestamp(),
+            },
         );
     }
 
@@ -7134,6 +7276,121 @@ impl ChessterEscrow {
             .unwrap_or_else(|| panic_with_error!(&env, EscrowError::InvalidTournament));
         Self::bump_entry_ttl(&env, &tournament_id);
         tournament
+    }
+
+    /// Returns a paginated slice of participant addresses for a tournament (Issue #819).
+    pub fn get_tournament_participants(
+        env: Env,
+        tournament_id: String,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<Address>, EscrowError> {
+        let tournament: TournamentPrizePool = env
+            .storage()
+            .persistent()
+            .get(&tournament_id)
+            .ok_or(EscrowError::InvalidTournament)?;
+        Self::bump_entry_ttl(&env, &tournament_id);
+
+        let total = tournament.players.len();
+        if offset >= total || limit == 0 {
+            return Ok(Vec::new(&env));
+        }
+        let clamped = limit.min(MAX_PAGE_SIZE);
+        let end = offset.saturating_add(clamped).min(total);
+        let mut page = Vec::new(&env);
+        for i in offset..end {
+            if let Some(addr) = tournament.players.get(i) {
+                page.push_back(addr);
+            }
+        }
+        Ok(page)
+    }
+
+    /// Registers an immutable referrer address for a player (Issue #822).
+    pub fn register_referrer(env: Env, player: Address, referrer: Address) {
+        player.require_auth();
+        if player == referrer {
+            panic_with_error!(&env, EscrowErrorExt::SelfReferralNotAllowed);
+        }
+        let key = DataKey::PlayerReferrer(player);
+        if env.storage().persistent().has(&key) {
+            panic_with_error!(&env, EscrowErrorExt::ReferrerAlreadyRegistered);
+        }
+        env.storage().persistent().set(&key, &referrer);
+        Self::bump_entry_ttl(&env, &key);
+    }
+
+    /// Returns the registered referrer for a player, if any (Issue #822).
+    pub fn get_referrer(env: Env, player: Address) -> Option<Address> {
+        let key = DataKey::PlayerReferrer(player);
+        let res = env.storage().persistent().get(&key);
+        if res.is_some() {
+            Self::bump_entry_ttl(&env, &key);
+        }
+        res
+    }
+
+    /// Configures the global referrer share of protocol fees in basis points (Issue #822).
+    pub fn set_referral_share_bps(env: Env, admin: Address, share_bps: u32) {
+        let coordinator = Self::get_coordinator(env.clone());
+        if admin != coordinator {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+        admin.require_auth();
+        if share_bps > MAX_REFERRAL_SHARE_BPS {
+            panic_with_error!(&env, EscrowErrorExt::ReferralShareTooHigh);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::ReferralShareBps, &share_bps);
+        Self::bump_instance_ttl(&env);
+    }
+
+    /// Returns the configured referrer share in basis points (Issue #822).
+    pub fn get_referral_share_bps(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::ReferralShareBps)
+            .unwrap_or(0)
+    }
+
+    /// Returns the claimable referral fee balance for a referrer and token (Issue #822).
+    pub fn get_referral_balance(env: Env, referrer: Address, token: Address) -> i128 {
+        let key = DataKey::ReferralBalance(referrer, token);
+        env.storage().persistent().get(&key).unwrap_or(0)
+    }
+
+    /// Withdraws all accrued referral fees for a referrer in the given token (Issue #822).
+    pub fn claim_referral_fees(env: Env, referrer: Address, token: Address) -> i128 {
+        let _guard = ReentrancyGuard::new(&env);
+        referrer.require_auth();
+
+        let bal_key = DataKey::ReferralBalance(referrer.clone(), token.clone());
+        let amount: i128 = env.storage().persistent().get(&bal_key).unwrap_or(0);
+        if amount <= 0 {
+            panic_with_error!(&env, EscrowErrorExt::NoReferralFeesToClaim);
+        }
+
+        // Effects before interactions
+        env.storage().persistent().set(&bal_key, &0i128);
+        Self::bump_entry_ttl(&env, &bal_key);
+        Self::sub_locked(&env, &token, amount);
+
+        let token_client = token::Client::new(&env, &token);
+        token_client.transfer(&env.current_contract_address(), &referrer, &amount);
+
+        Self::assert_balance_invariant(&env, &token);
+
+        env.events().publish(
+            (symbol_short!("referral"), symbol_short!("claimed")),
+            ReferralFeeClaimedEvent {
+                referrer,
+                token,
+                amount,
+            },
+        );
+        amount
     }
 
     /// Updates the Elo rating for a player.
