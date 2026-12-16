@@ -502,6 +502,70 @@ class ChessEngine {
   }
 
   /**
+   * Returns true if `color`'s King occupies one of the four central hill squares
+   * (`d4`, `e4`, `d5`, `e5` -> rows 3..4, cols 3..4) for King of the Hill (Issue #835).
+   */
+  isKingOnHill(board, color) {
+    const kingPiece = color === 'white' ? 'K' : 'k';
+    for (let r = 3; r <= 4; r++) {
+      for (let c = 3; c <= 4; c++) {
+        if (board?.[r]?.[c] === kingPiece) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Counts cumulative checks delivered by White and Black from move history (Issue #835).
+   */
+  countChecksFromHistory(moveHistory = []) {
+    let whiteChecks = 0;
+    let blackChecks = 0;
+    for (const m of moveHistory) {
+      const isCheck = Boolean(m?.is_check ?? m?.isCheck);
+      if (!isCheck) continue;
+      const mover = m?.player ?? m?.color;
+      if (mover === 'white') whiteChecks += 1;
+      else if (mover === 'black') blackChecks += 1;
+    }
+    return { whiteChecks, blackChecks };
+  }
+
+  /**
+   * Evaluates variant-specific immediate victory conditions (Issue #835).
+   * Supports `king_of_the_hill` and `three_check`.
+   */
+  evaluateVariantVictory(board, variant, state = {}) {
+    if (variant === 'king_of_the_hill') {
+      if (this.isKingOnHill(board, 'white')) {
+        return { isOver: true, winner: 'white', endReason: 'king_of_the_hill' };
+      }
+      if (this.isKingOnHill(board, 'black')) {
+        return { isOver: true, winner: 'black', endReason: 'king_of_the_hill' };
+      }
+    }
+
+    if (variant === 'three_check') {
+      const counts = state.moveHistory
+        ? this.countChecksFromHistory(state.moveHistory)
+        : {
+            whiteChecks: Number(state.whiteChecks || 0),
+            blackChecks: Number(state.blackChecks || 0),
+          };
+      if (counts.whiteChecks >= 3) {
+        return { isOver: true, winner: 'white', endReason: 'three_check' };
+      }
+      if (counts.blackChecks >= 3) {
+        return { isOver: true, winner: 'black', endReason: 'three_check' };
+      }
+    }
+
+    return { isOver: false, winner: null, endReason: null };
+  }
+
+  /**
    * Generate a Chess960 (Fischer Random) back rank using the Scharnagl SP-ID algorithm (0..959).
    * @param {number} positionId - Integer from 0 to 959 (518 is standard chess).
    * @returns {string[]} 8-element array of uppercase piece letters.

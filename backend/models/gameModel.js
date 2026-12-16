@@ -164,7 +164,14 @@ class GameModel {
 		timeIncrementSeconds = 0,
 	) {
 		if (!gameCode) gameCode = this.generateGameCode();
-		const variant = ["standard", "blindfold", "fog_of_war", "chess960"].includes(gameType)
+		const variant = [
+			"standard",
+			"blindfold",
+			"fog_of_war",
+			"chess960",
+			"king_of_the_hill",
+			"three_check",
+		].includes(gameType)
 			? gameType
 			: "standard";
 		const initialBoard =
@@ -702,10 +709,25 @@ class GameModel {
 		let winner = null;
 		let endReason = null;
 
+		let whiteChecks = Number(game.white_checks || 0);
+		let blackChecks = Number(game.black_checks || 0);
+		if (game.variant === "three_check" && isCheck) {
+			if (game.current_turn === "white") whiteChecks += 1;
+			else blackChecks += 1;
+		}
+		const variantVictory = chessEngine.evaluateVariantVictory(newBoard, game.variant, {
+			whiteChecks,
+			blackChecks,
+		});
+
 		if (kingCaptured || isCheckmate) {
 			newStatus = "finished";
 			winner = game.current_turn;
 			endReason = "checkmate";
+		} else if (variantVictory.isOver) {
+			newStatus = "finished";
+			winner = variantVictory.winner;
+			endReason = variantVictory.endReason;
 		} else if (isStalemate) {
 			newStatus = "finished";
 			winner = "draw";
