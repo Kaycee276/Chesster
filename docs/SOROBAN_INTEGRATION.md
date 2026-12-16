@@ -274,6 +274,32 @@ endpoint (printed by `stellar network start local`) to develop against this cont
 without any Testnet dependency. For Mainnet/Testnet deployment procedures and the production
 release checklist, see [`contracts/soroban/DEPLOYMENT.md`](../contracts/soroban/DEPLOYMENT.md).
 
+## Reproducible WASM builds & provenance verification
+
+External auditors and verifiers can reproduce the exact `.wasm` bytecode compiled in CI and verify its SLSA build provenance attestation.
+
+### 1. Reproduce the build locally
+
+From `contracts/soroban`:
+
+```bash
+./scripts/build-reproducible.sh
+sha256sum -c target/wasm32-unknown-unknown/release/escrow.wasm.sha256
+```
+
+This pins the Rust toolchain via `contracts/soroban/rust-toolchain.toml`, sets `SOURCE_DATE_EPOCH`, normalizes source paths via `--remap-path-prefix`, and builds with `--locked`.
+
+### 2. Verify GitHub artifact attestation
+
+Download `escrow.wasm` (or `escrow.optimized.wasm`) from the release or workflow artifact and verify its provenance against `Kaycee276/Chesster`:
+
+```bash
+gh attestation verify escrow.wasm --repo Kaycee276/Chesster
+gh attestation verify escrow.optimized.wasm --repo Kaycee276/Chesster
+```
+
+Compare the local `sha256sum` output against `escrow.wasm.sha256` (or `escrow.optimized.wasm.sha256`) published with the release.
+
 ## Related documentation
 
 - [`ARCHITECTURE.md`](./ARCHITECTURE.md) — component responsibilities, trust boundaries, and the

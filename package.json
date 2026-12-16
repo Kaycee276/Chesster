@@ -8,9 +8,13 @@
     "prepare": "husky",
     "verify:branch-protection": "node scripts/verify-branch-protection.js",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "lint:commit": "commitlint --edit",
+    "lint:dead-code": "knip"
   },
   "devDependencies": {
+    "@commitlint/cli": "^21.3.0",
+    "@commitlint/config-conventional": "^21.3.0",
     "@octokit/rest": "^22.0.1",
     "@semantic-release/changelog": "^6.0.3",
     "@semantic-release/commit-analyzer": "^13.0.1",
@@ -20,6 +24,7 @@
     "@semantic-release/release-notes-generator": "^14.0.3",
     "eslint": "^10.14.0",
     "husky": "^9.1.7",
+    "knip": "^6.56.0",
     "lint-staged": "^15.4.3",
     "prettier": "^3.10.1",
     "semantic-release": "^25.0.9"

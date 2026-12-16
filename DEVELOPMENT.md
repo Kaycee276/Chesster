@@ -81,6 +81,27 @@ Before opening a Pull Request targeting `dev`, run the checks relevant to your c
   cargo test
   make optimize
   ```
+- **Dead-code and unused dependency check** (`knip` across `frontend` and `backend`):
+  ```bash
+  pnpm run lint:dead-code
+  ```
+- **Commit message lint & local Husky hook**:
+  `.husky/commit-msg` automatically validates every commit message against `commitlint.config.cjs` (Conventional Commits). You can also test a message manually:
+  ```bash
+  echo "feat(escrow): add fee cap" | pnpm exec commitlint
+  ```
+- **Database schema validation & migration dry-run** (`backend`):
+  ```bash
+  cd backend
+  node scripts/check-migration-order.js
+  DATABASE_URL="postgresql://chesster_test:chesster_test_password@localhost:5432/chesster_test" \
+  DIRECT_URL="postgresql://chesster_test:chesster_test_password@localhost:5432/chesster_test" \
+  pnpm exec prisma validate
+  pnpm exec prisma generate
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/schema.sql
+  node database/migrate.js up
+  node database/seed.js && node database/seed.js
+  ```
 - **Dependency vulnerability audit** (blocks CI on high or critical advisories in production dependencies):
   ```bash
   scripts/pnpm-audit.sh .          # root

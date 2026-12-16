@@ -1,0 +1,46 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "exclude": ["exports", "types", "duplicates"],
+  "ignore": [
+    "commit-and-push.js",
+    "backend/database/archiveMoves.js",
+    "backend/middleware/geoBlock.js",
+    "backend/middleware/proxyDetection.js",
+    "backend/middleware/signatureAuth.js",
+    "backend/tests/fixtures/**",
+    "backend/tests/load/**",
+    "frontend/src/components/OfflineReplayBanner.tsx",
+    "frontend/src/components/PieceGraveyard.tsx",
+    "frontend/src/hooks/usePuzzleCache.ts"
+  ],
+  "ignoreDependencies": [
+    "@semantic-release/commit-analyzer",
+    "@semantic-release/github",
+    "@semantic-release/npm",
+    "@semantic-release/release-notes-generator",
+    "@sentry/node",
+    "prom-client",
+    "stellar-sdk",
+    "tailwindcss",
+    "@stellar/freighter-api",
+    "@types/dompurify",
+    "is-extglob"
+  ],
+  "workspaces": {
+    ".": {
+      "entry": ["scripts/*.{js,cjs}"]
+    },
+    "frontend": {
+      "entry": ["src/workers/*.ts", "scripts/*.mjs"],
+      "project": ["src/**/*.{ts,tsx}"]
+    },
+    "backend": {
+      "entry": [
+        "server.js",
+        "database/seeds/*.js",
+        "scripts/*.js"
+      ],
+      "project": ["**/*.js", "!coverage/**", "!node_modules/**"]
+    }
+  }
+}
