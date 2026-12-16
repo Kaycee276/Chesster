@@ -223,6 +223,22 @@ pub enum EscrowErrorExt {
     InvalidMatchStatus = 71,
     /// Challenge/dispute ledger window is still active (Issue #797).
     DisputeWindowActive = 72,
+    /// No pending admin ownership transfer exists (Issue #823).
+    NoPendingAdminTransfer = 73,
+    /// Side bet amount is below the configured minimum for this token (Issue #824).
+    SideBetBelowMinimum = 74,
+    /// Side bet exceeds the per-bettor ceiling for this match (Issue #824).
+    SideBetExceedsMaxPerBettor = 75,
+    /// Side bet would push the match pool over the configured cap (Issue #824).
+    SideBetPoolCapReached = 76,
+    /// Asset is deprecated and no longer accepts new wagers or bets (Issue #825).
+    AssetDeprecated = 77,
+    /// Rematch proposal was not found (Issue #826).
+    RematchNotFound = 78,
+    /// Rematch proposal has expired (Issue #826).
+    RematchExpired = 79,
+    /// Rematch proposal already exists for this game code (Issue #826).
+    RematchAlreadyExists = 80,
 }
 
 /// Payload for player deposit authorization with nonce-based replay protection (Issue #284).
@@ -1249,6 +1265,86 @@ pub enum DataKey {
     PlayerTier(Address),
     /// Authorized operator allowed to assign player collateral tiers (Issue #739).
     TierOperator,
+    /// Pending new admin address for two-step admin ownership transfer (Issue #823).
+    PendingAdmin,
+    /// Per-token side-bet stake and pool limits (Issue #824).
+    SideBetLimits(Address),
+    /// Deprecated token flag blocking new deposits while permitting settlements (Issue #825).
+    DeprecatedAsset(Address),
+    /// Pending rematch proposal keyed by new game code (Issue #826).
+    RematchProposal(String),
+}
+
+/// Default TTL in seconds for an on-chain rematch proposal (10 minutes, Issue #826).
+pub const REMATCH_PROPOSAL_TTL_SECS: u64 = 600;
+
+/// Admin transfer proposed event (Issue #823).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferProposedEvent {
+    pub current_admin: Address,
+    pub new_admin: Address,
+    pub proposed_at: u64,
+}
+
+/// Admin transfer completed event (Issue #823).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferCompletedEvent {
+    pub previous_admin: Address,
+    pub new_admin: Address,
+}
+
+/// Admin transfer cancelled event (Issue #823).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferCancelledEvent {
+    pub current_admin: Address,
+    pub cancelled_admin: Address,
+}
+
+/// Per-token side-bet stake ceiling and pool cap configuration (Issue #824).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SideBetLimits {
+    pub min_bet: i128,
+    pub max_bet_per_bettor: i128,
+    pub max_pool_total: i128,
+}
+
+/// Event emitted when side-bet limits are updated for a token (Issue #824).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SideBetLimitsUpdatedEvent {
+    pub token: Address,
+    pub min_bet: i128,
+    pub max_bet_per_bettor: i128,
+    pub max_pool_total: i128,
+}
+
+/// Pending on-chain rematch proposal locking the proposer's stake (Issue #826).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RematchProposal {
+    pub parent_game_code: String,
+    pub new_game_code: String,
+    pub proposer: Address,
+    pub opponent: Address,
+    pub token: Address,
+    pub wager_amount: i128,
+    pub expires_at: u64,
+}
+
+/// Event emitted when a rematch proposal is accepted and the new match starts (Issue #826).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RematchAcceptedEvent {
+    pub parent_game_code: String,
+    pub new_game_code: String,
+    pub player1: Address,
+    pub player2: Address,
+    pub token: Address,
+    pub wager_amount: i128,
 }
 
 /// Aggregated operational metrics for off-chain indexing and monitoring (Issue #288).
@@ -3761,6 +3857,10 @@ impl ChessterEscrow {
             panic_with_error!(&env, EscrowError::ContractPaused);
         }
 
+        if Self::is_asset_deprecated(env.clone(), token.clone()) {
+            panic_with_error!(&env, EscrowErrorExt::AssetDeprecated);
+        }
+
         if env.storage().persistent().has(&game_code) {
             panic_with_error!(&env, EscrowError::MatchAlreadyExists);
         }
@@ -3878,6 +3978,10 @@ impl ChessterEscrow {
 
         if m.status != MatchStatus::Pending {
             panic_with_error!(&env, EscrowError::MatchNotPending);
+        }
+
+        if Self::is_asset_deprecated(env.clone(), m.token.clone()) {
+            panic_with_error!(&env, EscrowErrorExt::AssetDeprecated);
         }
 
         let timeout = if m.max_duration_seconds > 0 {
@@ -4029,12 +4133,52 @@ impl ChessterEscrow {
         if token != m.token {
             panic_with_error!(&env, EscrowErrorExt::SideBetTokenMismatch);
         }
+        if Self::is_asset_deprecated(env.clone(), token.clone()) {
+            panic_with_error!(&env, EscrowErrorExt::AssetDeprecated);
+        }
         Self::validate_wager_amount(&env, &token, amount);
 
         let mut ledger = Self::side_bet_ledger(&env, &game_code)
             .unwrap_or_else(|| Self::new_side_bet_ledger(&game_code, &token));
         if ledger.betting_closed {
             panic_with_error!(&env, EscrowError::SideBetClosed);
+        }
+
+        if let Some(limits) = env
+            .storage()
+            .persistent()
+            .get::<_, SideBetLimits>(&DataKey::SideBetLimits(token.clone()))
+        {
+            if amount < limits.min_bet {
+                panic_with_error!(&env, EscrowErrorExt::SideBetBelowMinimum);
+            }
+            let white_stake: i128 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::SideBetStake(
+                    game_code.clone(),
+                    bettor.clone(),
+                    PlayerColor::White,
+                ))
+                .unwrap_or(0);
+            let black_stake: i128 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::SideBetStake(
+                    game_code.clone(),
+                    bettor.clone(),
+                    PlayerColor::Black,
+                ))
+                .unwrap_or(0);
+            let existing_user_stake = checked_add(&env, white_stake, black_stake);
+            let next_user_stake = checked_add(&env, existing_user_stake, amount);
+            if next_user_stake > limits.max_bet_per_bettor {
+                panic_with_error!(&env, EscrowErrorExt::SideBetExceedsMaxPerBettor);
+            }
+            let next_pool_total = checked_add(&env, ledger.outstanding, amount);
+            if next_pool_total > limits.max_pool_total {
+                panic_with_error!(&env, EscrowErrorExt::SideBetPoolCapReached);
+            }
         }
 
         Self::deposit_wager(&env, &token, &bettor, amount);
@@ -6369,6 +6513,10 @@ impl ChessterEscrow {
             panic_with_error!(&env, EscrowError::ContractPaused);
         }
 
+        if Self::is_asset_deprecated(env.clone(), token.clone()) {
+            panic_with_error!(&env, EscrowErrorExt::AssetDeprecated);
+        }
+
         if !Self::is_token_supported(env.clone(), token.clone()) {
             panic_with_error!(&env, EscrowError::TokenNotWhitelisted);
         }
@@ -7160,6 +7308,362 @@ impl ChessterEscrow {
             (symbol_short!("escrow"), symbol_short!("recovered")),
             (token, recipient, amount),
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Two-Step Admin Ownership Transfer (Issue #823)
+    // -----------------------------------------------------------------------
+
+    /// Proposes transferring admin/coordinator ownership to `new_admin` (Issue #823).
+    pub fn propose_admin_transfer(env: Env, current_admin: Address, new_admin: Address) {
+        current_admin.require_auth();
+        let coord = Self::get_coordinator(env.clone());
+        if current_admin != coord {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+        if new_admin == current_admin {
+            panic_with_error!(&env, EscrowErrorExt::InvalidAddress);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        Self::bump_instance_ttl(&env);
+        env.events().publish(
+            (symbol_short!("admin"), symbol_short!("proposed")),
+            AdminTransferProposedEvent {
+                current_admin,
+                new_admin,
+                proposed_at: env.ledger().timestamp(),
+            },
+        );
+    }
+
+    /// Accepts a pending admin ownership transfer; must be signed by `new_admin` (Issue #823).
+    pub fn accept_admin_transfer(env: Env, new_admin: Address) {
+        new_admin.require_auth();
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::NoPendingAdminTransfer));
+        if pending != new_admin {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+        let previous_admin = Self::get_coordinator(env.clone());
+        env.storage()
+            .instance()
+            .set(&symbol_short!("coord"), &new_admin);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::bump_instance_ttl(&env);
+        env.events().publish(
+            (symbol_short!("admin"), symbol_short!("accepted")),
+            AdminTransferCompletedEvent {
+                previous_admin,
+                new_admin,
+            },
+        );
+    }
+
+    /// Cancels a pending admin ownership transfer prior to acceptance (Issue #823).
+    pub fn cancel_admin_transfer(env: Env, current_admin: Address) {
+        current_admin.require_auth();
+        let coord = Self::get_coordinator(env.clone());
+        if current_admin != coord {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::NoPendingAdminTransfer));
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::bump_instance_ttl(&env);
+        env.events().publish(
+            (symbol_short!("admin"), symbol_short!("cancel")),
+            AdminTransferCancelledEvent {
+                current_admin,
+                cancelled_admin: pending,
+            },
+        );
+    }
+
+    /// Returns the pending admin address if an ownership transfer is in progress (Issue #823).
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    // -----------------------------------------------------------------------
+    // Side-Bet Stake Ceiling & Pool Cap Enforcement (Issue #824)
+    // -----------------------------------------------------------------------
+
+    /// Configures per-token side-bet stake and match pool limits (Issue #824).
+    pub fn set_side_bet_limits(
+        env: Env,
+        admin: Address,
+        token: Address,
+        min_bet: i128,
+        max_bet_per_bettor: i128,
+        max_pool_total: i128,
+    ) {
+        admin.require_auth();
+        let coord = Self::get_coordinator(env.clone());
+        if admin != coord {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+        if min_bet <= 0 || min_bet > max_bet_per_bettor || max_bet_per_bettor > max_pool_total {
+            panic_with_error!(&env, EscrowError::InvalidWagerLimit);
+        }
+        let limits = SideBetLimits {
+            min_bet,
+            max_bet_per_bettor,
+            max_pool_total,
+        };
+        let key = DataKey::SideBetLimits(token.clone());
+        env.storage().persistent().set(&key, &limits);
+        Self::bump_entry_ttl(&env, &key);
+        env.events().publish(
+            (symbol_short!("side_bet"), symbol_short!("limits")),
+            SideBetLimitsUpdatedEvent {
+                token,
+                min_bet,
+                max_bet_per_bettor,
+                max_pool_total,
+            },
+        );
+    }
+
+    /// Retrieves configured side-bet limits for `token`, if any (Issue #824).
+    pub fn get_side_bet_limits(env: Env, token: Address) -> Option<SideBetLimits> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SideBetLimits(token))
+    }
+
+    // -----------------------------------------------------------------------
+    // Allowlisted Token Asset Deprecation Mode (Issue #825)
+    // -----------------------------------------------------------------------
+
+    /// Marks `token` as deprecated, blocking new deposits while permitting settlements (Issue #825).
+    pub fn deprecate_asset(env: Env, admin: Address, token: Address) {
+        admin.require_auth();
+        let coord = Self::get_coordinator(env.clone());
+        if admin != coord {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+        let key = DataKey::DeprecatedAsset(token.clone());
+        env.storage().persistent().set(&key, &true);
+        Self::bump_entry_ttl(&env, &key);
+        env.events()
+            .publish((symbol_short!("asset"), symbol_short!("deprec")), token);
+    }
+
+    /// Re-activates a previously deprecated `token` asset (Issue #825).
+    pub fn reactivate_asset(env: Env, admin: Address, token: Address) {
+        admin.require_auth();
+        let coord = Self::get_coordinator(env.clone());
+        if admin != coord {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+        let key = DataKey::DeprecatedAsset(token.clone());
+        env.storage().persistent().remove(&key);
+        env.events()
+            .publish((symbol_short!("asset"), symbol_short!("react")), token);
+    }
+
+    /// Returns true if `token` is currently deprecated (Issue #825).
+    pub fn is_asset_deprecated(env: Env, token: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::DeprecatedAsset(token))
+            .unwrap_or(false)
+    }
+
+    // -----------------------------------------------------------------------
+    // On-Chain Rematch Chaining & Escrow Rollover (Issue #826)
+    // -----------------------------------------------------------------------
+
+    /// Proposes a rematch after a settled match, locking the proposer's wager (Issue #826).
+    pub fn propose_rematch(
+        env: Env,
+        player: Address,
+        previous_game_code: String,
+        new_game_code: String,
+        wager_amount: i128,
+    ) {
+        let _guard = ReentrancyGuard::new(&env);
+        player.require_auth();
+
+        if Self::is_paused(env.clone()) {
+            panic_with_error!(&env, EscrowError::ContractPaused);
+        }
+
+        let parent = Self::load_match(&env, &previous_game_code);
+        if parent.status != MatchStatus::Resolved {
+            panic_with_error!(&env, EscrowError::MatchNotActive);
+        }
+
+        let opponent = if player == parent.player1 {
+            parent
+                .player2
+                .clone()
+                .unwrap_or_else(|| panic_with_error!(&env, EscrowError::MatchNotActive))
+        } else if Some(player.clone()) == parent.player2 {
+            parent.player1.clone()
+        } else {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        };
+
+        if env.storage().persistent().has(&new_game_code) {
+            panic_with_error!(&env, EscrowError::MatchAlreadyExists);
+        }
+        let proposal_key = DataKey::RematchProposal(new_game_code.clone());
+        if env.storage().persistent().has(&proposal_key) {
+            panic_with_error!(&env, EscrowErrorExt::RematchAlreadyExists);
+        }
+        if Self::is_asset_deprecated(env.clone(), parent.token.clone()) {
+            panic_with_error!(&env, EscrowErrorExt::AssetDeprecated);
+        }
+        Self::validate_wager_amount(&env, &parent.token, wager_amount);
+
+        Self::deposit_wager(&env, &parent.token, &player, wager_amount);
+
+        let proposal = RematchProposal {
+            parent_game_code: previous_game_code,
+            new_game_code: new_game_code.clone(),
+            proposer: player.clone(),
+            opponent,
+            token: parent.token,
+            wager_amount,
+            expires_at: env.ledger().timestamp() + REMATCH_PROPOSAL_TTL_SECS,
+        };
+        env.storage().persistent().set(&proposal_key, &proposal);
+        Self::bump_entry_ttl(&env, &proposal_key);
+        env.events().publish(
+            (symbol_short!("rematch"), symbol_short!("propose")),
+            (new_game_code, player, wager_amount),
+        );
+    }
+
+    /// Accepts a pending rematch proposal, locking the opponent's stake and starting an Active match with swapped colors (Issue #826).
+    pub fn accept_rematch(env: Env, opponent: Address, new_game_code: String) {
+        let _guard = ReentrancyGuard::new(&env);
+        opponent.require_auth();
+
+        if Self::is_paused(env.clone()) {
+            panic_with_error!(&env, EscrowError::ContractPaused);
+        }
+
+        let proposal_key = DataKey::RematchProposal(new_game_code.clone());
+        let proposal: RematchProposal = env
+            .storage()
+            .persistent()
+            .get(&proposal_key)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::RematchNotFound));
+
+        if proposal.opponent != opponent {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+        if env.ledger().timestamp() > proposal.expires_at {
+            panic_with_error!(&env, EscrowErrorExt::RematchExpired);
+        }
+        if Self::is_asset_deprecated(env.clone(), proposal.token.clone()) {
+            panic_with_error!(&env, EscrowErrorExt::AssetDeprecated);
+        }
+
+        Self::deposit_wager(&env, &proposal.token, &opponent, proposal.wager_amount);
+
+        let next_nonce = Self::get_match_nonce(env.clone()) + 1;
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "nonce"), &next_nonce);
+
+        let total_staked = checked_add(&env, proposal.wager_amount, proposal.wager_amount);
+        let new_match = Match {
+            wager_amount: proposal.wager_amount,
+            total_staked,
+            player1: opponent.clone(),
+            token: proposal.token.clone(),
+            player2: Some(proposal.proposer.clone()),
+            winner: None,
+            created_at: env.ledger().timestamp(),
+            nonce: next_nonce,
+            max_duration_seconds: MATCH_EXPIRATION_SECS,
+            cancellation_proposed_at: None,
+            flags: 0,
+            status: MatchStatus::Active,
+            cancellation_proposed_by: None,
+            proposed_winner: None,
+            challenge_until_ledger: 0,
+            game_code: new_game_code.clone(),
+        };
+
+        env.storage().persistent().set(&new_game_code, &new_match);
+        Self::bump_entry_ttl(&env, &new_game_code);
+        env.storage().persistent().remove(&proposal_key);
+
+        for addr in [opponent.clone(), proposal.proposer.clone()] {
+            let act_key = (Symbol::new(&env, "act_m"), addr);
+            let mut active: Vec<String> = env
+                .storage()
+                .persistent()
+                .get(&act_key)
+                .unwrap_or_else(|| Vec::new(&env));
+            active.push_back(new_game_code.clone());
+            env.storage().persistent().set(&act_key, &active);
+            Self::bump_entry_ttl(&env, &act_key);
+        }
+
+        env.events().publish(
+            (symbol_short!("rematch"), symbol_short!("accept")),
+            RematchAcceptedEvent {
+                parent_game_code: proposal.parent_game_code,
+                new_game_code,
+                player1: opponent,
+                player2: proposal.proposer,
+                token: proposal.token,
+                wager_amount: proposal.wager_amount,
+            },
+        );
+    }
+
+    /// Cancels a rematch proposal and refunds the proposer's locked stake (Issue #826).
+    /// Callable anytime by the proposer, or by anyone after expiry (even while paused).
+    pub fn cancel_rematch_proposal(env: Env, caller: Address, new_game_code: String) {
+        let _guard = ReentrancyGuard::new(&env);
+        caller.require_auth();
+
+        let proposal_key = DataKey::RematchProposal(new_game_code.clone());
+        let proposal: RematchProposal = env
+            .storage()
+            .persistent()
+            .get(&proposal_key)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::RematchNotFound));
+
+        let expired = env.ledger().timestamp() > proposal.expires_at;
+        if caller != proposal.proposer && !expired {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+
+        env.storage().persistent().remove(&proposal_key);
+        Self::sub_locked(&env, &proposal.token, proposal.wager_amount);
+        let token_client = token::Client::new(&env, &proposal.token);
+        token_client.transfer(
+            &env.current_contract_address(),
+            &proposal.proposer,
+            &proposal.wager_amount,
+        );
+
+        env.events().publish(
+            (symbol_short!("rematch"), symbol_short!("cancel")),
+            (new_game_code, proposal.proposer, proposal.wager_amount),
+        );
+    }
+
+    /// Retrieves a pending rematch proposal by its `new_game_code` (Issue #826).
+    pub fn get_rematch_proposal(env: Env, new_game_code: String) -> Option<RematchProposal> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::RematchProposal(new_game_code))
     }
 }
 
