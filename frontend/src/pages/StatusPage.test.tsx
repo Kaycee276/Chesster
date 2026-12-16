@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, cleanup, waitFor } from "@testing-library/react";
+import { render, screen, cleanup, waitFor, fireEvent } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import StatusPage from "./StatusPage";
+import { LatencySparkline } from "../components/LatencySparkline";
+import { buildSparklinePath, getSparklineColor } from "../utils/sparkline";
 
 // Mock socket
 vi.mock("../api/socket", () => ({
@@ -116,5 +118,45 @@ describe("StatusPage", () => {
 		await waitFor(() => {
 			expect(screen.getByText(/Service Disruption Detected|Some Services Experiencing Delays/i)).toBeInTheDocument();
 		});
+	});
+
+	it("renders latency sparklines with threshold colors", () => {
+		expect(getSparklineColor(80)).toBe("#10b981");
+		expect(getSparklineColor(250)).toBe("#f59e0b");
+		expect(getSparklineColor(650)).toBe("#ef4444");
+		expect(buildSparklinePath([40, 80, 120], 80, 22)).toMatch(/^M 0\.00 /);
+
+		render(<LatencySparkline samples={[45, 110, 95]} label="API trend" />);
+		const svg = screen.getByRole("img", { name: "API trend" });
+		expect(svg).toBeInTheDocument();
+		expect(svg.querySelector("path")).toHaveAttribute("stroke", "#10b981");
+	});
+
+	it("exports diagnostics JSON when clicking Download Diagnostics", async () => {
+		sessionStorage.clear();
+		const createObjectURL = vi.fn(() => "blob:diagnostics");
+		const revokeObjectURL = vi.fn();
+		vi.stubGlobal("URL", { ...URL, createObjectURL, revokeObjectURL });
+		const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+
+		render(
+			<MemoryRouter>
+				<StatusPage />
+			</MemoryRouter>,
+		);
+
+		await waitFor(() => {
+			expect(screen.getAllByTestId("latency-sparkline").length).toBeGreaterThan(0);
+		});
+
+		const downloadBtn = screen.getByRole("button", { name: /download diagnostics/i });
+		fireEvent.click(downloadBtn);
+
+		expect(createObjectURL).toHaveBeenCalledTimes(1);
+		expect(clickSpy).toHaveBeenCalledTimes(1);
+		expect(revokeObjectURL).toHaveBeenCalledWith("blob:diagnostics");
+
+		clickSpy.mockRestore();
+		vi.unstubAllGlobals();
 	});
 });

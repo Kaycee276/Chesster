@@ -105,4 +105,77 @@ describe("LeaderboardPage (#316)", () => {
 		await screen.findAllByText("Magnus");
 		expect(screen.queryByText(/your rank/i)).not.toBeInTheDocument();
 	});
+
+	it("filters players by search input and supports clearing empty results", async () => {
+		getLeaderboardMock.mockResolvedValue(entries);
+		const user = userEvent.setup();
+		render(
+			<MemoryRouter>
+				<LeaderboardPage />
+			</MemoryRouter>,
+		);
+
+		await screen.findAllByText("Magnus");
+		const searchInput = screen.getByRole("searchbox", { name: /search players/i });
+		await user.type(searchInput, "Hikaru");
+
+		const rows = screen.getAllByRole("row");
+		expect(rows).toHaveLength(2); // header + Hikaru
+		expect(rows[1]).toHaveTextContent("Hikaru");
+
+		await user.clear(searchInput);
+		await user.type(searchInput, "NoSuchPlayerXYZ");
+		expect(screen.getAllByText(/no players match/i)[0]).toBeInTheDocument();
+
+		await user.click(screen.getAllByRole("button", { name: "Clear search" })[0]);
+		expect(searchInput).toHaveValue("");
+		expect(screen.getAllByRole("row")).toHaveLength(5); // header + 4 players
+	});
+
+	it("sorts columns and updates aria-sort attributes", async () => {
+		const sortableEntries = [
+			entry({ rank: 1, address: "GA", username: "Magnus", elo: 2850, winRate: 0.7, wins: 7, losses: 3, draws: 0, totalEarnings: 50 }),
+			entry({ rank: 2, address: "GB", username: "Hikaru", elo: 2800, winRate: 0.9, wins: 9, losses: 1, draws: 0, totalEarnings: 300 }),
+		];
+		getLeaderboardMock.mockResolvedValue(sortableEntries);
+		const user = userEvent.setup();
+		render(
+			<MemoryRouter>
+				<LeaderboardPage />
+			</MemoryRouter>,
+		);
+
+		await screen.findAllByText("Magnus");
+		const eloHeader = screen.getByRole("columnheader", { name: /elo/i });
+		expect(eloHeader).toHaveAttribute("aria-sort", "descending");
+
+		await user.click(screen.getByRole("button", { name: "Elo" }));
+		expect(eloHeader).toHaveAttribute("aria-sort", "ascending");
+		let rows = screen.getAllByRole("row");
+		expect(rows[1]).toHaveTextContent("Hikaru");
+
+		await user.click(screen.getByRole("button", { name: "Earnings" }));
+		const earningsHeader = screen.getByRole("columnheader", { name: /earnings/i });
+		expect(earningsHeader).toHaveAttribute("aria-sort", "descending");
+		rows = screen.getAllByRole("row");
+		expect(rows[1]).toHaveTextContent("Hikaru");
+	});
+
+	it("scrolls to user row when clicking Jump to me", async () => {
+		useWalletStore.setState({ address: "GD", isConnected: true });
+		getLeaderboardMock.mockResolvedValue(entries);
+		const scrollIntoViewMock = vi.fn();
+		Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+		const user = userEvent.setup();
+		render(
+			<MemoryRouter>
+				<LeaderboardPage />
+			</MemoryRouter>,
+		);
+
+		const jumpBtn = await screen.findByRole("button", { name: /jump to me/i });
+		await user.click(jumpBtn);
+		expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+	});
 });

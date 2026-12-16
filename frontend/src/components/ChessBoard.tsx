@@ -1488,7 +1488,7 @@ function ChessBoardInner({ onOpenShortcuts }: ChessBoardProps) {
             No moves yet. Make the first move!
           </div>
         ) : (
-          <div className="flex flex-col text-xs font-mono">
+          <div dir="ltr" className="flex flex-col text-xs font-mono">
             {movePairs.map((pair) => (
               <div
                 key={pair.turnNumber}
@@ -1965,6 +1965,7 @@ function ChessBoardInner({ onOpenShortcuts }: ChessBoardProps) {
             {boardPx > 0 && (
               <div
                 ref={boardGridRef}
+                dir="ltr"
                 role="grid"
                 tabIndex={-1}
                 aria-label="Chessboard"

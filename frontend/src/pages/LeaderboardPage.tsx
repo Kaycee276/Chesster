@@ -1,12 +1,17 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
+	ArrowDown,
 	ArrowLeft,
+	ArrowUp,
+	ArrowUpDown,
 	Crosshair,
 	Crown,
 	Medal,
 	RefreshCw,
+	Search,
 	Trophy,
+	X,
 } from "lucide-react";
 import {
 	getLeaderboard,
@@ -57,12 +62,33 @@ function RankBadge({ rank }: { rank: number }) {
 	return <span className="text-(--text-tertiary) font-semibold">{rank}</span>;
 }
 
+type SortColumn = "elo" | "winRate" | "games" | "earnings";
+type SortDirection = "asc" | "desc";
+
+function getSortMetric(entry: LeaderboardEntry, col: SortColumn): number {
+	switch (col) {
+		case "elo":
+			return entry.elo;
+		case "winRate":
+			return entry.winRate;
+		case "games":
+			return entry.wins + entry.losses + entry.draws;
+		case "earnings":
+			return entry.totalEarnings;
+	}
+}
+
 export default function LeaderboardPage() {
 	const [entries, setEntries] = useState<LeaderboardEntry[]>([]);
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState<string | null>(null);
 	// Active time-control filter (#316).
 	const [category, setCategory] = useState<LeaderboardCategory>("all");
+	const [searchQuery, setSearchQuery] = useState("");
+	const [sortColumn, setSortColumn] = useState<SortColumn>("elo");
+	const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
+	const myRowRef = useRef<HTMLTableRowElement | null>(null);
+	const myMobileRowRef = useRef<HTMLLIElement | null>(null);
 	const walletAddress = useWalletStore((s) => s.address);
 
 	// Manual refresh (button handler): setting state synchronously here is fine
@@ -106,6 +132,49 @@ export default function LeaderboardPage() {
 	);
 	const topThree = entries.slice(0, 3);
 
+	const handleSort = (col: SortColumn) => {
+		if (sortColumn === col) {
+			setSortDirection((prev) => (prev === "desc" ? "asc" : "desc"));
+		} else {
+			setSortColumn(col);
+			setSortDirection("desc");
+		}
+	};
+
+	const displayedEntries = useMemo(() => {
+		const q = searchQuery.trim().toLowerCase();
+		const filtered = q
+			? entries.filter(
+					(e) =>
+						(e.username && e.username.toLowerCase().includes(q)) ||
+						e.address.toLowerCase().includes(q),
+				)
+			: entries;
+
+		return [...filtered].sort((a, b) => {
+			const diff = getSortMetric(a, sortColumn) - getSortMetric(b, sortColumn);
+			if (diff !== 0) return sortDirection === "desc" ? -diff : diff;
+			return a.rank - b.rank;
+		});
+	}, [entries, searchQuery, sortColumn, sortDirection]);
+
+	const jumpToMe = () => {
+		if (myRowRef.current && myRowRef.current.offsetParent !== null) {
+			myRowRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+		} else {
+			myMobileRowRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+		}
+	};
+
+	const renderSortIcon = (col: SortColumn) => {
+		if (sortColumn !== col) return <ArrowUpDown size={13} className="opacity-50" aria-hidden="true" />;
+		return sortDirection === "asc" ? (
+			<ArrowUp size={13} className="text-(--accent-primary)" aria-hidden="true" />
+		) : (
+			<ArrowDown size={13} className="text-(--accent-primary)" aria-hidden="true" />
+		);
+	};
+
 	return (
 		<main className="min-h-screen bg-(--bg) text-(--text) px-4 py-6 sm:px-6 lg:px-8">
 			<div className="mx-auto w-full max-w-4xl">
@@ -140,31 +209,59 @@ export default function LeaderboardPage() {
 					Top ranked players by Elo rating, win rate, and total XLM earnings.
 				</p>
 
-				{/* ── Time-control filter tabs (#316) ── */}
-				<div
-					role="group"
-					aria-label="Filter by time control"
-					className="flex flex-wrap gap-1 rounded-xl border border-(--border) bg-(--bg-secondary) p-1 mb-6 w-fit"
-				>
-					{CATEGORIES.map((c) => {
-						const active = category === c.value;
-						return (
+				{/* ── Time-control filter tabs (#316) & Search (#840) ── */}
+				<div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-6">
+					<div
+						role="group"
+						aria-label="Filter by time control"
+						className="flex flex-wrap gap-1 rounded-xl border border-(--border) bg-(--bg-secondary) p-1 w-fit"
+					>
+						{CATEGORIES.map((c) => {
+							const active = category === c.value;
+							return (
+								<button
+									key={c.value}
+									type="button"
+									aria-pressed={active}
+									title={c.hint}
+									onClick={() => setCategory(c.value)}
+									className={`px-3 py-1.5 text-sm font-semibold rounded-lg transition-colors ${
+										active
+											? "bg-(--accent-dark) text-white"
+											: "text-(--text-secondary) hover:bg-(--bg-tertiary)"
+									}`}
+								>
+									{c.label}
+								</button>
+							);
+						})}
+					</div>
+
+					<div className="relative w-full sm:w-64">
+						<Search
+							size={15}
+							className="absolute left-3 top-1/2 -translate-y-1/2 text-(--text-tertiary) pointer-events-none"
+							aria-hidden="true"
+						/>
+						<input
+							type="search"
+							value={searchQuery}
+							onChange={(e) => setSearchQuery(e.target.value)}
+							placeholder="Search player or address…"
+							aria-label="Search players"
+							className="w-full pl-9 pr-8 py-2 text-sm rounded-xl border border-(--border) bg-(--bg-secondary) text-(--text) placeholder:text-(--text-tertiary) focus:outline-none focus:border-(--accent-primary)"
+						/>
+						{searchQuery && (
 							<button
-								key={c.value}
 								type="button"
-								aria-pressed={active}
-								title={c.hint}
-								onClick={() => setCategory(c.value)}
-								className={`px-3 py-1.5 text-sm font-semibold rounded-lg transition-colors ${
-									active
-										? "bg-(--accent-dark) text-white"
-										: "text-(--text-secondary) hover:bg-(--bg-tertiary)"
-								}`}
+								onClick={() => setSearchQuery("")}
+								aria-label="Clear search"
+								className="absolute right-2.5 top-1/2 -translate-y-1/2 text-(--text-tertiary) hover:text-(--text) p-0.5 rounded"
 							>
-								{c.label}
+								<X size={14} />
 							</button>
-						);
-					})}
+						)}
+					</div>
 				</div>
 
 				{/* States */}
@@ -245,26 +342,109 @@ export default function LeaderboardPage() {
 										<th scope="col" className="px-4 py-3 font-semibold">
 											Player
 										</th>
-										<th scope="col" className="px-4 py-3 font-semibold text-right">
-											Elo
+										<th
+											scope="col"
+											aria-sort={
+												sortColumn === "elo"
+													? sortDirection === "asc"
+														? "ascending"
+														: "descending"
+													: "none"
+											}
+											className="px-4 py-3 font-semibold text-right"
+										>
+											<button
+												type="button"
+												onClick={() => handleSort("elo")}
+												className="inline-flex items-center gap-1 hover:text-(--text) transition-colors"
+											>
+												Elo
+												{renderSortIcon("elo")}
+											</button>
 										</th>
-										<th scope="col" className="px-4 py-3 font-semibold text-right">
-											Win rate
+										<th
+											scope="col"
+											aria-sort={
+												sortColumn === "winRate"
+													? sortDirection === "asc"
+														? "ascending"
+														: "descending"
+													: "none"
+											}
+											className="px-4 py-3 font-semibold text-right"
+										>
+											<button
+												type="button"
+												onClick={() => handleSort("winRate")}
+												className="inline-flex items-center gap-1 hover:text-(--text) transition-colors"
+											>
+												Win rate
+												{renderSortIcon("winRate")}
+											</button>
 										</th>
-										<th scope="col" className="px-4 py-3 font-semibold text-right">
-											W/L/D
+										<th
+											scope="col"
+											aria-sort={
+												sortColumn === "games"
+													? sortDirection === "asc"
+														? "ascending"
+														: "descending"
+													: "none"
+											}
+											className="px-4 py-3 font-semibold text-right"
+										>
+											<button
+												type="button"
+												onClick={() => handleSort("games")}
+												className="inline-flex items-center gap-1 hover:text-(--text) transition-colors"
+											>
+												W/L/D
+												{renderSortIcon("games")}
+											</button>
 										</th>
-										<th scope="col" className="px-4 py-3 font-semibold text-right">
-											Earnings
+										<th
+											scope="col"
+											aria-sort={
+												sortColumn === "earnings"
+													? sortDirection === "asc"
+														? "ascending"
+														: "descending"
+													: "none"
+											}
+											className="px-4 py-3 font-semibold text-right"
+										>
+											<button
+												type="button"
+												onClick={() => handleSort("earnings")}
+												className="inline-flex items-center gap-1 hover:text-(--text) transition-colors"
+											>
+												Earnings
+												{renderSortIcon("earnings")}
+											</button>
 										</th>
 									</tr>
 								</thead>
 								<tbody>
-									{entries.map((entry) => {
+									{displayedEntries.length === 0 ? (
+										<tr>
+											<td colSpan={6} className="px-4 py-12 text-center text-(--text-tertiary)">
+												<p className="mb-3">No players match &ldquo;{searchQuery.trim()}&rdquo;.</p>
+												<button
+													type="button"
+													onClick={() => setSearchQuery("")}
+													className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-(--border) hover:bg-(--bg-secondary) text-(--text)"
+												>
+													Clear search
+												</button>
+											</td>
+										</tr>
+									) : (
+										displayedEntries.map((entry) => {
 											const isMe = myEntry !== null && entry.address === myEntry.address;
 											return (
 										<tr
 											key={entry.address}
+											ref={isMe ? myRowRef : undefined}
 											className={`border-t border-(--border) hover:bg-(--bg-secondary)/60 transition-colors ${
 												isMe ? "bg-yellow-400/10 hover:bg-yellow-400/15" : ""
 											}`}
@@ -291,18 +471,34 @@ export default function LeaderboardPage() {
 											</td>
 										</tr>
 										);
-										})}
+										})
+									)}
 								</tbody>
 							</table>
 						</div>
 
 						{/* Card list on mobile */}
 						<ul className="sm:hidden flex flex-col gap-3">
-							{entries.map((entry) => (
+							{displayedEntries.length === 0 ? (
+								<li className="rounded-xl border border-(--border) bg-(--bg-secondary) p-6 text-center text-(--text-tertiary)">
+									<p className="mb-3">No players match &ldquo;{searchQuery.trim()}&rdquo;.</p>
+									<button
+										type="button"
+										onClick={() => setSearchQuery("")}
+										className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-(--border) hover:bg-(--bg-tertiary) text-(--text)"
+									>
+										Clear search
+									</button>
+								</li>
+							) : (
+								displayedEntries.map((entry) => {
+									const isMe = myEntry !== null && entry.address === myEntry.address;
+									return (
 							<li
 								key={entry.address}
+								ref={isMe ? myMobileRowRef : undefined}
 								className={`rounded-xl border p-4 ${
-									myEntry !== null && entry.address === myEntry.address
+									isMe
 										? "border-yellow-400/50 bg-yellow-400/10"
 										: "border-(--border) bg-(--bg-secondary)"
 								}`}
@@ -329,12 +525,14 @@ export default function LeaderboardPage() {
 										</span>
 									</div>
 								</li>
-							))}
+									);
+								})
+							)}
 						</ul>
 
-						{/* ── Your rank (#316) ── */}
+						{/* ── Your rank / Sticky self-rank bar (#316, #840) ── */}
 						{myEntry && (
-							<div className="sticky bottom-4 z-10 mt-6 flex items-center justify-between gap-3 rounded-xl border border-yellow-400/50 bg-(--bg-secondary) px-4 py-3 shadow-lg">
+							<div className="sticky bottom-4 z-10 mt-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-yellow-400/50 bg-(--bg-secondary) px-4 py-3 shadow-lg">
 								<p className="flex items-center gap-2 font-semibold text-sm min-w-0">
 									<Crosshair
 										size={16}
@@ -343,7 +541,7 @@ export default function LeaderboardPage() {
 									/>
 									<span className="truncate">Your rank</span>
 								</p>
-								<p className="flex items-center gap-3 text-sm tabular-nums shrink-0">
+								<div className="flex items-center gap-3 text-sm tabular-nums shrink-0">
 									<span className="font-bold">#{myEntry.rank}</span>
 									<span className="text-(--text-tertiary) truncate max-w-32">
 										{displayName(myEntry)}
@@ -351,7 +549,14 @@ export default function LeaderboardPage() {
 									<span className="text-(--text-tertiary)">
 										{myEntry.elo} Elo
 									</span>
-								</p>
+									<button
+										type="button"
+										onClick={jumpToMe}
+										className="px-2.5 py-1 text-xs font-semibold rounded-lg border border-yellow-400/40 bg-yellow-400/10 hover:bg-yellow-400/20 text-yellow-300 transition-colors"
+									>
+										Jump to me
+									</button>
+								</div>
 							</div>
 						)}
 					</>
