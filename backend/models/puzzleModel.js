@@ -11,28 +11,77 @@ function dailyPuzzleIndex(dateKey, puzzleCount) {
 	return hash.readUInt32BE(0) % puzzleCount;
 }
 
+const THEMES_CACHE_TTL_MS = 5 * 60 * 1000;
+
 class PuzzleModel {
-  async getAdaptivePuzzle(targetRating, range = 100, excludeId) {
+  constructor() {
+    this._themesCache = null;
+    this._themesCachedAt = 0;
+  }
+
+  async getAdaptivePuzzle(targetRating, range = 100, excludeId, filters = {}) {
+    const lowerRating = filters.minRating !== undefined ? filters.minRating : targetRating - range;
+    const upperRating = filters.maxRating !== undefined ? filters.maxRating : targetRating + range;
+    const themes = Array.isArray(filters.themes) ? filters.themes : [];
+    const excludeSet = new Set([
+      ...(excludeId ? [excludeId] : []),
+      ...(Array.isArray(filters.excludeIds) ? filters.excludeIds : []),
+    ]);
+
     let query = supabase.from("puzzles")
-      .select("id, fen, side_to_move, rating, solution_moves")
+      .select("id, fen, side_to_move, rating, theme_tags, solution_moves")
       .eq("is_active", true)
-      .gte("rating", targetRating - range)
-      .lte("rating", targetRating + range);
-    if (excludeId) query = query.neq("id", excludeId);
+      .gte("rating", lowerRating)
+      .lte("rating", upperRating);
+    if (excludeId && excludeSet.size === 1) query = query.neq("id", excludeId);
+    if (themes.length > 0 && typeof query.overlaps === "function") {
+      query = query.overlaps("theme_tags", themes);
+    }
     const { data, error } = await query.order("id", { ascending: true });
     if (error) throw error;
-    if (data?.length) return data[Math.floor(Math.random() * data.length)];
+    const filtered = (data || []).filter((p) => !excludeSet.has(p.id));
+    if (filtered.length) return filtered[Math.floor(Math.random() * filtered.length)];
     // Sparse catalogs can have no puzzle in the requested window. Pick the
     // nearest available rating so the initial rating and later updates work.
     let fallback = supabase.from("puzzles")
-      .select("id, fen, side_to_move, rating, solution_moves")
+      .select("id, fen, side_to_move, rating, theme_tags, solution_moves")
       .eq("is_active", true);
-    if (excludeId) fallback = fallback.neq("id", excludeId);
+    if (excludeId && excludeSet.size === 1) fallback = fallback.neq("id", excludeId);
+    if (themes.length > 0 && typeof fallback.overlaps === "function") {
+      fallback = fallback.overlaps("theme_tags", themes);
+    }
     const nearest = await fallback.order("rating", { ascending: true });
     if (nearest.error) throw nearest.error;
-    if (!nearest.data?.length) return null;
-    return nearest.data.reduce((best, puzzle) =>
+    const nearestFiltered = (nearest.data || []).filter((p) => !excludeSet.has(p.id));
+    if (!nearestFiltered.length) return null;
+    return nearestFiltered.reduce((best, puzzle) =>
       Math.abs(puzzle.rating - targetRating) < Math.abs(best.rating - targetRating) ? puzzle : best);
+  }
+
+  async getThemes() {
+    const now = Date.now();
+    if (this._themesCache && now - this._themesCachedAt < THEMES_CACHE_TTL_MS) {
+      return this._themesCache;
+    }
+    const { data, error } = await supabase
+      .from("puzzles")
+      .select("theme_tags")
+      .eq("is_active", true);
+    if (error) throw error;
+
+    const counts = new Map();
+    for (const row of data || []) {
+      const tags = Array.isArray(row.theme_tags) ? row.theme_tags : [];
+      for (const tag of tags) {
+        counts.set(tag, (counts.get(tag) || 0) + 1);
+      }
+    }
+    const result = Array.from(counts.entries())
+      .map(([theme, count]) => ({ theme, count }))
+      .sort((a, b) => b.count - a.count || a.theme.localeCompare(b.theme));
+    this._themesCache = result;
+    this._themesCachedAt = now;
+    return result;
   }
 
 	async getDailyPuzzle(date = new Date()) {

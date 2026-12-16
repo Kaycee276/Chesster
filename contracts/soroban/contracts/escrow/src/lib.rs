@@ -67,6 +67,8 @@ pub const MIN_GAME_CODE_LEN: u32 = 3;
 pub const MAX_GAME_CODE_LEN: u32 = 32;
 /// Maximum share of the protocol fee that may be allocated to a referrer (2,000 bps = 20%) (Issue #822).
 pub const MAX_REFERRAL_SHARE_BPS: u32 = 2_000;
+/// Maximum number of token addresses swept in a single `sweep_protocol_fees` call (Issue #827).
+pub const MAX_SWEEP_TOKENS: u32 = 10;
 
 /// Errors returned by the Chesster Escrow smart contract.
 #[contracterror]
@@ -1166,6 +1168,7 @@ fn release_reentrancy(env: &Env) {
 /// Overflow-checked addition of two i128 token/fee amounts. Panics with
 /// `EscrowError::InvariantViolated` instead of wrapping, so no arithmetic on funds can
 /// ever silently exceed i128 bounds.
+#[inline(never)]
 fn checked_add(env: &Env, a: i128, b: i128) -> i128 {
     a.checked_add(b)
         .unwrap_or_else(|| panic_with_error!(env, EscrowError::InvariantViolated))
@@ -1173,6 +1176,7 @@ fn checked_add(env: &Env, a: i128, b: i128) -> i128 {
 
 /// Overflow-checked subtraction. Panics with `EscrowError::InvariantViolated` on
 /// underflow rather than wrapping into a large positive balance.
+#[inline(never)]
 fn checked_sub(env: &Env, a: i128, b: i128) -> i128 {
     a.checked_sub(b)
         .unwrap_or_else(|| panic_with_error!(env, EscrowError::InvariantViolated))
@@ -1182,6 +1186,7 @@ fn checked_sub(env: &Env, a: i128, b: i128) -> i128 {
 /// overflow before the division. Used for fee (bps) and pari-mutuel payout
 /// math where `a * b` can exceed i128 for large wagers. Panics with
 /// `EscrowError::InvariantViolated` on overflow or a zero/negative denominator.
+#[inline(never)]
 fn checked_mul_div(env: &Env, a: i128, b: i128, denom: i128) -> i128 {
     if denom <= 0 {
         panic_with_error!(env, EscrowError::InvariantViolated);
@@ -1336,6 +1341,10 @@ pub enum DataKey {
     DeprecatedAsset(Address),
     /// Pending rematch proposal keyed by new game code (Issue #826).
     RematchProposal(String),
+    /// Per-token accrued protocol fee ledger retained for treasury sweeping (Issue #827).
+    AccruedProtocolFees(Address),
+    /// Authorized treasury collector allowed to sweep accrued protocol fees (Issue #827).
+    TreasuryCollector,
 }
 
 /// Default TTL in seconds for an on-chain rematch proposal (10 minutes, Issue #826).
@@ -1467,8 +1476,7 @@ impl ChessterEscrow {
 
     /// Sets the coordinator's Ed25519 public key for signature verification.
     pub fn set_coordinator_pubkey(env: Env, pubkey: BytesN<32>) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&symbol_short!("pubkey"), &pubkey);
@@ -1489,8 +1497,7 @@ impl ChessterEscrow {
     /// # Arguments
     /// * `env` - Environment reference.
     pub fn pause(env: Env) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "paused"), &true);
@@ -1507,8 +1514,7 @@ impl ChessterEscrow {
     /// # Arguments
     /// * `env` - Environment reference.
     pub fn unpause(env: Env) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "paused"), &false);
@@ -1522,8 +1528,7 @@ impl ChessterEscrow {
 
     /// Sets the designated pause guardian address (Admin / coordinator only) (Issue #550).
     pub fn set_pause_guardian(env: Env, guardian: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&DataKey::PauseGuardian, &guardian);
@@ -1566,8 +1571,7 @@ impl ChessterEscrow {
 
     /// Requests an unpause, initiating the timelock countdown (Admin / coordinator only) (Issue #550).
     pub fn request_unpause(env: Env) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         let current_ledger = env.ledger().sequence();
         env.storage()
             .instance()
@@ -1715,8 +1719,7 @@ impl ChessterEscrow {
     /// # Arguments
     /// * `env` - Environment reference.
     pub fn authorize_migration(env: Env) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
         if !Self::is_paused(env.clone()) {
             panic_with_error!(&env, EscrowError::NotPaused);
         }
@@ -1736,8 +1739,7 @@ impl ChessterEscrow {
     /// # Arguments
     /// * `env` - Environment reference.
     pub fn revoke_migration(env: Env) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&Self::migration_key(&env), &false);
@@ -1784,8 +1786,7 @@ impl ChessterEscrow {
     /// # Returns
     /// * `i128` - Amount transferred to the treasury vault.
     pub fn emergency_drain(env: Env, token: Address) -> i128 {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
         let _guard = ReentrancyGuard::new(&env);
 
         if !Self::is_paused(env.clone()) {
@@ -1806,7 +1807,7 @@ impl ChessterEscrow {
             panic_with_error!(&env, EscrowError::NothingToDrain);
         }
 
-        token_client.transfer(&env.current_contract_address(), &treasury_vault, &amount);
+        Self::transfer_from_contract(&env, &token, &treasury_vault, amount);
 
         // The full balance (including any locked escrow) has moved to the secure
         // treasury vault, so the on-chain locked accounting no longer reflects
@@ -1846,8 +1847,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `gov_token` - Governance token contract address.
     pub fn set_gov_token(env: Env, gov_token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "gov_tok"), &gov_token);
@@ -1884,8 +1884,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `token` - Token contract address to add.
     pub fn add_supported_token(env: Env, token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         let key = (Symbol::new(&env, "sup_tok"), token);
         env.storage().instance().set(&key, &true);
     }
@@ -1896,8 +1895,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `token` - Token contract address to remove.
     pub fn remove_supported_token(env: Env, token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         let key = (Symbol::new(&env, "sup_tok"), token);
         env.storage().instance().remove(&key);
     }
@@ -1971,8 +1969,7 @@ impl ChessterEscrow {
     /// * `organizer` - Organizer address whose tier is configured.
     /// * `tier` - Protocol fee discount tier to assign.
     pub fn set_organizer_tier(env: Env, organizer: Address, tier: OrganizerTier) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         let key = DataKey::OrganizerTier(organizer.clone());
         env.storage().persistent().set(&key, &tier);
         Self::bump_entry_ttl(&env, &key);
@@ -2031,8 +2028,7 @@ impl ChessterEscrow {
     /// Designates an authorized tier operator able to manage player collateral tiers
     /// in addition to the coordinator (Coordinator/admin only) (Issue #739).
     pub fn set_tier_operator(env: Env, operator: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&DataKey::TierOperator, &operator);
@@ -2167,8 +2163,7 @@ impl ChessterEscrow {
     /// Schedules an emergency escrow evacuation with a 7-day timelock delay (Issue #285).
     /// Restricted to coordinator admin authority.
     pub fn schedule_emergency_drain(env: Env, recipient: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let unlock_timestamp = env.ledger().timestamp() + EMERGENCY_DRAIN_TIMELOCK_SECS;
         let schedule = (recipient.clone(), unlock_timestamp);
@@ -2184,8 +2179,7 @@ impl ChessterEscrow {
     /// Cancels a previously scheduled emergency drain (Issue #285).
     /// Restricted to coordinator admin authority.
     pub fn cancel_emergency_drain(env: Env) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         env.storage().persistent().remove(&DataKey::DrainSchedule);
         env.events()
@@ -2195,8 +2189,7 @@ impl ChessterEscrow {
     /// Executes a scheduled emergency drain after the 7-day timelock has expired (Issue #285).
     /// Evacuates the contract's entire balance of the specified token to the registered cold recipient.
     pub fn execute_emergency_drain(env: Env, token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let (recipient, unlock_timestamp): (Address, u64) = env
             .storage()
@@ -2365,8 +2358,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `treasury_vault` - Treasury vault wallet contract address.
     pub fn set_treasury_vault(env: Env, treasury_vault: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "trsy_vlt"), &treasury_vault);
@@ -2390,8 +2382,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `fee_bps` - Tournament fee basis points (max 500 = 5%).
     pub fn set_tournament_fee_bps(env: Env, fee_bps: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         if fee_bps > MAX_TOURNAMENT_FEE_BPS {
             panic_with_error!(&env, EscrowError::InvalidWager);
         }
@@ -2465,8 +2456,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `native_token` - Address of native XLM SAC token.
     pub fn set_native_xlm_address(env: Env, native_token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "xlm_tok"), &native_token);
@@ -2508,8 +2498,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `signer` - Address to grant multisig signing authority.
     pub fn add_admin_signer(env: Env, signer: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         let key = Self::signers_key(&env);
         let mut signers = Self::get_signers(&env);
         if !signers.contains(&signer) {
@@ -2525,8 +2514,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `signer` - Address to revoke multisig signing authority.
     pub fn remove_admin_signer(env: Env, signer: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         let key = Self::signers_key(&env);
         let signers = Self::get_signers(&env);
         if !signers.contains(&signer) {
@@ -2588,8 +2576,7 @@ impl ChessterEscrow {
     /// * `admin2` - Second admin address.
     /// * `admin3` - Third admin address.
     pub fn set_multisig_admins(env: Env, admin1: Address, admin2: Address, admin3: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         // Ensure all three addresses are distinct
         if admin1 == admin2 || admin2 == admin3 || admin1 == admin3 {
@@ -2915,8 +2902,7 @@ impl ChessterEscrow {
 
     /// Stores the guardian allowlist and approval threshold for emergency admin actions.
     pub fn set_guardians(env: Env, guardians: Vec<Address>, threshold: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         if threshold == 0 || threshold > guardians.len() {
             panic_with_error!(&env, EscrowError::InvalidWagerLimit);
@@ -3165,8 +3151,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `new_wasm_hash` - 32-byte WASM hash of the upgraded contract.
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
         env.deployer()
             .update_current_contract_wasm(new_wasm_hash.clone());
         env.events()
@@ -3283,8 +3268,7 @@ impl ChessterEscrow {
     /// * `min_wager` - Minimum allowable wager amount (must be > 0).
     /// * `max_wager` - Maximum allowable wager amount (must be >= min_wager).
     pub fn set_wager_limits(env: Env, min_wager: i128, max_wager: i128) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         Self::set_wager_limits_internal(&env, min_wager, max_wager);
     }
 
@@ -3367,15 +3351,13 @@ impl ChessterEscrow {
     /// * `min_wager` - Minimum allowable wager for token (must be > 0).
     /// * `max_wager` - Maximum allowable wager for token (must be >= min_wager).
     pub fn set_token_wager_limits(env: Env, token: Address, min_wager: i128, max_wager: i128) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         Self::set_token_wager_limits_internal(&env, &token, min_wager, max_wager);
     }
 
     /// Removes token-specific wager limits, falling back to global limits (Coordinator only) (Issue #23).
     pub fn remove_token_wager_limits(env: Env, token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let key = (Symbol::new(&env, "tok_wlim"), token);
         env.storage().instance().remove(&key);
@@ -3404,8 +3386,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `scale_bps` - Scale factor in basis points (must be > 0).
     pub fn scale_wager_limits(env: Env, scale_bps: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         if scale_bps == 0 {
             panic_with_error!(&env, EscrowError::InvalidWagerLimit);
@@ -3430,8 +3411,7 @@ impl ChessterEscrow {
 
     /// Scales token-specific wager limits dynamically by a scale factor in basis points (Coordinator only) (Issue #23).
     pub fn scale_token_wager_limits(env: Env, token: Address, scale_bps: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         if scale_bps == 0 {
             panic_with_error!(&env, EscrowError::InvalidWagerLimit);
@@ -3460,16 +3440,14 @@ impl ChessterEscrow {
 
     /// Admin-gated: add a token to the wager-asset whitelist (Issue #40).
     pub fn add_whitelisted_token(env: Env, token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         Self::add_whitelisted_token_with_decimals_internal(&env, token, 7);
     }
 
     /// Admin-gated: whitelist a wager token and record its decimal precision (Issue #504).
     pub fn add_whitelisted_token_decimals(env: Env, token: Address, decimals: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         Self::add_whitelisted_token_with_decimals_internal(&env, token, decimals);
     }
@@ -3503,8 +3481,7 @@ impl ChessterEscrow {
 
     /// Admin-gated: remove a token from the wager-asset whitelist (Issue #40).
     pub fn remove_whitelisted_token(env: Env, token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let key = Self::whitelist_key(&env);
         let tokens: Vec<Address> = env
@@ -3562,19 +3539,90 @@ impl ChessterEscrow {
         filtered
     }
 
+    #[inline(never)]
     fn bump_instance_ttl(env: &Env) {
         env.storage()
             .instance()
             .extend_ttl(STORAGE_TTL_THRESHOLD, STORAGE_TTL_EXTENDED);
     }
 
+    #[inline(never)]
+    fn transfer_from_contract(env: &Env, token: &Address, to: &Address, amount: i128) {
+        token::Client::new(env, token).transfer(&env.current_contract_address(), to, &amount);
+    }
+
+    #[inline(never)]
+    fn require_coordinator(env: &Env) -> Address {
+        let coordinator = Self::get_coordinator(env.clone());
+        coordinator.require_auth();
+        coordinator
+    }
+
+    #[inline(never)]
+    fn require_not_paused(env: &Env) {
+        if Self::is_paused(env.clone()) {
+            panic_with_error!(env, EscrowError::ContractPaused);
+        }
+    }
+
+    #[inline(never)]
+    fn require_admin(env: &Env, admin: &Address) {
+        admin.require_auth();
+        if *admin != Self::get_coordinator(env.clone()) {
+            panic_with_error!(env, EscrowError::Unauthorized);
+        }
+    }
+
+    #[inline(never)]
+    fn load_metrics(env: &Env) -> PlatformMetrics {
+        env.storage()
+            .persistent()
+            .get::<_, PlatformMetrics>(&DataKey::Metrics)
+            .unwrap_or(PlatformMetrics {
+                total_matches_created: 0,
+                active_matches_count: 0,
+                total_volume_xlm: 0,
+                total_rake_collected: 0,
+            })
+    }
+
+    #[inline(never)]
+    fn save_metrics(env: &Env, metrics: &PlatformMetrics) {
+        env.storage().persistent().set(&DataKey::Metrics, metrics);
+        Self::bump_entry_ttl(env, &DataKey::Metrics);
+    }
+
+    #[inline(never)]
+    fn decrement_active_matches(env: &Env) {
+        let mut metrics = Self::load_metrics(env);
+        metrics.active_matches_count = metrics.active_matches_count.saturating_sub(1);
+        Self::save_metrics(env, &metrics);
+    }
+
+    #[inline(never)]
+    fn add_metrics_volume(env: &Env, token: &Address, amount: i128, new_match: bool) {
+        let mut metrics = Self::load_metrics(env);
+        if new_match {
+            metrics.total_matches_created += 1;
+            metrics.active_matches_count += 1;
+        }
+        let decimals = Self::asset_decimals(env, token);
+        metrics.total_volume_xlm += Self::normalize_wager(env, amount, decimals);
+        Self::save_metrics(env, &metrics);
+    }
+
+    #[inline(never)]
+    fn bump_persistent_val(env: &Env, key: Val) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, STORAGE_TTL_THRESHOLD, STORAGE_TTL_EXTENDED);
+    }
+
     fn bump_entry_ttl<K>(env: &Env, key: &K)
     where
         K: IntoVal<Env, Val>,
     {
-        env.storage()
-            .persistent()
-            .extend_ttl(key, STORAGE_TTL_THRESHOLD, STORAGE_TTL_EXTENDED);
+        Self::bump_persistent_val(env, key.into_val(env));
     }
 
     fn load_match(env: &Env, game_code: &String) -> Match {
@@ -3786,8 +3834,7 @@ impl ChessterEscrow {
     /// asset (Coordinator only) (Issue #431). Validates the fee tier and wager
     /// bounds before persisting, and publishes an `asset_config_updated` event.
     pub fn set_asset_config(env: Env, token: Address, config: AssetConfig) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         // Reuses InvalidWager, mirroring the existing set_fee_bps convention,
         // since EscrowError has no spare case slots (see the comment above).
@@ -3937,9 +3984,7 @@ impl ChessterEscrow {
             panic_with_error!(&env, EscrowError::InvalidMatchDuration);
         }
 
-        if Self::is_paused(env.clone()) {
-            panic_with_error!(&env, EscrowError::ContractPaused);
-        }
+        Self::require_not_paused(&env);
 
         if Self::is_asset_deprecated(env.clone(), token.clone()) {
             panic_with_error!(&env, EscrowErrorExt::AssetDeprecated);
@@ -3992,22 +4037,7 @@ impl ChessterEscrow {
         Self::bump_entry_ttl(&env, &game_code);
 
         // Update platform metrics (Issue #288)
-        let mut metrics = env
-            .storage()
-            .persistent()
-            .get::<_, PlatformMetrics>(&DataKey::Metrics)
-            .unwrap_or(PlatformMetrics {
-                total_matches_created: 0,
-                active_matches_count: 0,
-                total_volume_xlm: 0,
-                total_rake_collected: 0,
-            });
-        metrics.total_matches_created += 1;
-        metrics.active_matches_count += 1;
-        let decimals = Self::asset_decimals(&env, &token);
-        metrics.total_volume_xlm += Self::normalize_wager(&env, amount, decimals);
-        env.storage().persistent().set(&DataKey::Metrics, &metrics);
-        Self::bump_entry_ttl(&env, &DataKey::Metrics);
+        Self::add_metrics_volume(&env, &token, amount, true);
 
         let mut updated_matches = active_matches.clone();
         updated_matches.push_back(game_code.clone());
@@ -4054,9 +4084,7 @@ impl ChessterEscrow {
         acquire_reentrancy(&env);
         player2.require_auth();
 
-        if Self::is_paused(env.clone()) {
-            panic_with_error!(&env, EscrowError::ContractPaused);
-        }
+        Self::require_not_paused(&env);
 
         let mut m = Self::load_match(&env, &game_code);
 
@@ -4115,20 +4143,7 @@ impl ChessterEscrow {
         Self::bump_entry_ttl(&env, &game_code);
 
         // Update platform metrics volume (Issue #288)
-        let mut metrics = env
-            .storage()
-            .persistent()
-            .get::<_, PlatformMetrics>(&DataKey::Metrics)
-            .unwrap_or(PlatformMetrics {
-                total_matches_created: 0,
-                active_matches_count: 0,
-                total_volume_xlm: 0,
-                total_rake_collected: 0,
-            });
-        let decimals = Self::asset_decimals(&env, &m.token);
-        metrics.total_volume_xlm += Self::normalize_wager(&env, m.wager_amount, decimals);
-        env.storage().persistent().set(&DataKey::Metrics, &metrics);
-        Self::bump_entry_ttl(&env, &DataKey::Metrics);
+        Self::add_metrics_volume(&env, &m.token, m.wager_amount, false);
 
         let mut updated_matches = active_matches.clone();
         updated_matches.push_back(game_code.clone());
@@ -4298,8 +4313,7 @@ impl ChessterEscrow {
 
     /// Stops new side bets on a live match, e.g. once the game reaches move 10 (Coordinator only) (Issue #459).
     pub fn close_side_betting(env: Env, game_code: String) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let m = Self::load_match(&env, &game_code);
         if m.status != MatchStatus::Pending && m.status != MatchStatus::Active {
@@ -4369,15 +4383,15 @@ impl ChessterEscrow {
         Self::sub_locked(&env, &ledger.token, released);
         Self::store_side_bet_ledger(&env, &ledger);
 
-        let token_client = token::Client::new(&env, &ledger.token);
         if payout > 0 {
-            token_client.transfer(&env.current_contract_address(), &bettor, &payout);
+            Self::transfer_from_contract(&env, &ledger.token, &bettor, payout);
         }
         if treasury_remainder > 0 {
-            token_client.transfer(
-                &env.current_contract_address(),
+            Self::transfer_from_contract(
+                &env,
+                &ledger.token,
                 &Self::side_bet_fee_recipient(&env),
-                &treasury_remainder,
+                treasury_remainder,
             );
         }
         Self::assert_balance_invariant(&env, &ledger.token);
@@ -4396,8 +4410,7 @@ impl ChessterEscrow {
 
     /// Sets the protocol fee taken from losing side pools, at most `MAX_SIDE_BET_FEE_BPS` (Coordinator only) (Issue #459).
     pub fn set_side_bet_fee_bps(env: Env, fee_bps: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         // Reuses InvalidWager, mirroring the existing set_fee_bps convention.
         if fee_bps > MAX_SIDE_BET_FEE_BPS {
             panic_with_error!(&env, EscrowError::InvalidWager);
@@ -4526,11 +4539,8 @@ impl ChessterEscrow {
                 Self::sub_locked(env, &ledger.token, fee);
                 Self::store_side_bet_ledger(env, &ledger);
                 if fee > 0 {
-                    token::Client::new(env, &ledger.token).transfer(
-                        &env.current_contract_address(),
-                        &Self::side_bet_fee_recipient(env),
-                        &fee,
-                    );
+                    let fee_recipient = Self::side_bet_fee_recipient(env);
+                    Self::route_protocol_fee(env, &ledger.token, fee, &fee_recipient);
                 }
             }
             // Draws, refunds and results nobody backed return every stake without a fee.
@@ -4563,7 +4573,6 @@ impl ChessterEscrow {
         );
         Self::sub_locked(env, &m.token, total);
 
-        let token_client = token::Client::new(env, &m.token);
         let winning_staked = match winner {
             Some(w) if *w == m.player1 => pool.total_player1_side_staked,
             Some(_) => pool.total_player2_side_staked,
@@ -4579,7 +4588,7 @@ impl ChessterEscrow {
                 }
                 _ => bet.amount,
             };
-            token_client.transfer(&env.current_contract_address(), &bet.spectator, &amount);
+            Self::transfer_from_contract(env, &m.token, &bet.spectator, amount);
         }
         Self::bump_entry_ttl(env, &pool_key);
     }
@@ -4640,10 +4649,9 @@ impl ChessterEscrow {
 
         if is_canceled {
             Self::assert_balance_invariant(&env, &m.token);
-            let token_client = token::Client::new(&env, &m.token);
-            token_client.transfer(&env.current_contract_address(), &m.player1, &m.wager_amount);
+            Self::transfer_from_contract(&env, &m.token, &m.player1, m.wager_amount);
             if let Some(p2) = m.player2.clone() {
-                token_client.transfer(&env.current_contract_address(), &p2, &m.wager_amount);
+                Self::transfer_from_contract(&env, &m.token, &p2, m.wager_amount);
             }
 
             Self::sub_locked(&env, &m.token, m.total_staked);
@@ -4654,19 +4662,7 @@ impl ChessterEscrow {
             Self::remove_from_active_lists(&env, &game_code, &m);
 
             // Update platform metrics (Issue #288)
-            let mut metrics = env
-                .storage()
-                .persistent()
-                .get::<_, PlatformMetrics>(&DataKey::Metrics)
-                .unwrap_or(PlatformMetrics {
-                    total_matches_created: 0,
-                    active_matches_count: 0,
-                    total_volume_xlm: 0,
-                    total_rake_collected: 0,
-                });
-            metrics.active_matches_count = metrics.active_matches_count.saturating_sub(1);
-            env.storage().persistent().set(&DataKey::Metrics, &metrics);
-            Self::bump_entry_ttl(&env, &DataKey::Metrics);
+            Self::decrement_active_matches(&env);
 
             Self::emit_match_cancelled(&env, &game_code, &m, Symbol::new(&env, "mutual"));
         }
@@ -4729,8 +4725,7 @@ impl ChessterEscrow {
         }
 
         Self::assert_balance_invariant(env, &m.token);
-        let token_client = token::Client::new(env, &m.token);
-        token_client.transfer(&env.current_contract_address(), &m.player1, &m.wager_amount);
+        Self::transfer_from_contract(env, &m.token, &m.player1, m.wager_amount);
 
         Self::sub_locked(env, &m.token, m.total_staked);
         Self::settle_side_bets(env, game_code, &m, None);
@@ -4740,19 +4735,7 @@ impl ChessterEscrow {
         Self::remove_from_active_lists(env, game_code, &m);
 
         // Update platform metrics (Issue #288)
-        let mut metrics = env
-            .storage()
-            .persistent()
-            .get::<_, PlatformMetrics>(&DataKey::Metrics)
-            .unwrap_or(PlatformMetrics {
-                total_matches_created: 0,
-                active_matches_count: 0,
-                total_volume_xlm: 0,
-                total_rake_collected: 0,
-            });
-        metrics.active_matches_count = metrics.active_matches_count.saturating_sub(1);
-        env.storage().persistent().set(&DataKey::Metrics, &metrics);
-        Self::bump_entry_ttl(env, &DataKey::Metrics);
+        Self::decrement_active_matches(env);
 
         env.storage().persistent().set(game_code, &m);
         Self::bump_entry_ttl(env, game_code);
@@ -4891,8 +4874,7 @@ impl ChessterEscrow {
     /// * `winner` - Optional winner address, or None for a draw.
     pub fn resolve_match(env: Env, game_code: String, winner: Option<Address>) {
         let _guard = ReentrancyGuard::new(&env);
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
 
         Self::ensure_dispute_not_locked(&env, &game_code);
 
@@ -4984,8 +4966,7 @@ impl ChessterEscrow {
     /// Coordinator forfeits an active match on behalf of a disconnected/timing out player (Issue #39).
     pub fn forfeit_match(env: Env, game_code: String, forfeiting_player: Address) {
         let _guard = ReentrancyGuard::new(&env);
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
 
         Self::ensure_dispute_not_locked(&env, &game_code);
 
@@ -5070,8 +5051,6 @@ impl ChessterEscrow {
         m: &mut Match,
         winner: Option<Address>,
     ) -> i128 {
-        let token_client = token::Client::new(env, &m.token);
-
         Self::assert_balance_invariant(env, &m.token);
 
         if let Some(w) = winner.clone() {
@@ -5108,7 +5087,7 @@ impl ChessterEscrow {
         // --- INTERACTIONS: external token transfers only after state is final. ---
         if let Some(w) = winner.clone() {
             let winner_pay = checked_sub(env, m.total_staked, admin_fee);
-            token_client.transfer(&env.current_contract_address(), &w, &winner_pay);
+            Self::transfer_from_contract(env, &m.token, &w, winner_pay);
             let fee_recipient =
                 Self::get_treasury_vault(env.clone()).unwrap_or_else(|| coordinator.clone());
             if admin_fee > 0 {
@@ -5154,11 +5133,7 @@ impl ChessterEscrow {
                     }
                 }
                 if treasury_fee > 0 {
-                    token_client.transfer(
-                        &env.current_contract_address(),
-                        &fee_recipient,
-                        &treasury_fee,
-                    );
+                    Self::route_protocol_fee(env, &m.token, treasury_fee, &fee_recipient);
                 }
                 let fee_key = DataKey::TotalFeesCollected(m.token.clone());
                 let total = env
@@ -5176,9 +5151,9 @@ impl ChessterEscrow {
                 );
             }
         } else {
-            token_client.transfer(&env.current_contract_address(), &m.player1, &m.wager_amount);
+            Self::transfer_from_contract(env, &m.token, &m.player1, m.wager_amount);
             if let Some(p2) = m.player2.clone() {
-                token_client.transfer(&env.current_contract_address(), &p2, &m.wager_amount);
+                Self::transfer_from_contract(env, &m.token, &p2, m.wager_amount);
             }
         }
 
@@ -5221,20 +5196,10 @@ impl ChessterEscrow {
             }
         }
         // Update platform metrics (Issue #288)
-        let mut metrics = env
-            .storage()
-            .persistent()
-            .get::<_, PlatformMetrics>(&DataKey::Metrics)
-            .unwrap_or(PlatformMetrics {
-                total_matches_created: 0,
-                active_matches_count: 0,
-                total_volume_xlm: 0,
-                total_rake_collected: 0,
-            });
+        let mut metrics = Self::load_metrics(env);
         metrics.active_matches_count = metrics.active_matches_count.saturating_sub(1);
         metrics.total_rake_collected += admin_fee;
-        env.storage().persistent().set(&DataKey::Metrics, &metrics);
-        Self::bump_entry_ttl(env, &DataKey::Metrics);
+        Self::save_metrics(env, &metrics);
 
         admin_fee
     }
@@ -5256,8 +5221,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `timeout_secs` - Timeout duration in seconds (must be > 0).
     pub fn set_match_timeout(env: Env, timeout_secs: u64) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         if timeout_secs == 0 {
             panic_with_error!(&env, EscrowError::InvalidWager);
@@ -5399,8 +5363,7 @@ impl ChessterEscrow {
     /// * `u32` - Number of expired matches successfully refunded.
     pub fn auto_claim_expired_matches(env: Env, game_codes: Vec<String>) -> u32 {
         let _guard = ReentrancyGuard::new(&env);
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let mut count: u32 = 0;
         let now = env.ledger().timestamp();
@@ -5436,8 +5399,7 @@ impl ChessterEscrow {
     /// whole batch (Issue #503).
     pub fn batch_refund_expired(env: Env, game_codes: Vec<String>) -> u32 {
         let _guard = ReentrancyGuard::new(&env);
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         if game_codes.is_empty() || game_codes.len() > MAX_BATCH_REFUNDS {
             panic_with_error!(&env, EscrowError::InvalidBatchSize);
@@ -5563,17 +5525,7 @@ impl ChessterEscrow {
     /// # Returns
     /// * `Result<PlatformMetrics, EscrowError>` - Aggregated platform counters.
     pub fn get_platform_metrics(env: Env) -> Result<PlatformMetrics, EscrowError> {
-        let metrics = env
-            .storage()
-            .persistent()
-            .get::<_, PlatformMetrics>(&DataKey::Metrics)
-            .unwrap_or(PlatformMetrics {
-                total_matches_created: 0,
-                active_matches_count: 0,
-                total_volume_xlm: 0,
-                total_rake_collected: 0,
-            });
-        Ok(metrics)
+        Ok(Self::load_metrics(&env))
     }
 
     /// Records a sponsored player deposit invocation funded by a sponsor keypair (Issue #289).
@@ -5594,9 +5546,7 @@ impl ChessterEscrow {
         sponsor.require_auth();
         acquire_reentrancy(&env);
 
-        if Self::is_paused(env.clone()) {
-            panic_with_error!(&env, EscrowError::ContractPaused);
-        }
+        Self::require_not_paused(&env);
 
         if amount <= 0 {
             panic_with_error!(&env, EscrowError::InvalidWager);
@@ -5648,20 +5598,7 @@ impl ChessterEscrow {
             Self::bump_entry_ttl(&env, &player2_key);
 
             // Update platform metrics volume
-            let mut metrics = env
-                .storage()
-                .persistent()
-                .get::<_, PlatformMetrics>(&DataKey::Metrics)
-                .unwrap_or(PlatformMetrics {
-                    total_matches_created: 0,
-                    active_matches_count: 0,
-                    total_volume_xlm: 0,
-                    total_rake_collected: 0,
-                });
-            let decimals = Self::asset_decimals(&env, &m.token);
-            metrics.total_volume_xlm += Self::normalize_wager(&env, amount, decimals);
-            env.storage().persistent().set(&DataKey::Metrics, &metrics);
-            Self::bump_entry_ttl(&env, &DataKey::Metrics);
+            Self::add_metrics_volume(&env, &m.token, amount, false);
 
             // Record cumulative sponsorship for player
             let sp_key = (Symbol::new(&env, "sp_exp"), player.clone());
@@ -5763,22 +5700,7 @@ impl ChessterEscrow {
             Self::bump_entry_ttl(&env, &player1_key);
             Self::bump_instance_ttl(&env);
 
-            let mut metrics = env
-                .storage()
-                .persistent()
-                .get::<_, PlatformMetrics>(&DataKey::Metrics)
-                .unwrap_or(PlatformMetrics {
-                    total_matches_created: 0,
-                    active_matches_count: 0,
-                    total_volume_xlm: 0,
-                    total_rake_collected: 0,
-                });
-            metrics.total_matches_created += 1;
-            metrics.active_matches_count += 1;
-            let decimals = Self::asset_decimals(&env, &token);
-            metrics.total_volume_xlm += Self::normalize_wager(&env, amount, decimals);
-            env.storage().persistent().set(&DataKey::Metrics, &metrics);
-            Self::bump_entry_ttl(&env, &DataKey::Metrics);
+            Self::add_metrics_volume(&env, &token, amount, true);
 
             let sp_key = (Symbol::new(&env, "sp_exp"), player.clone());
             let current_sponsored: i128 = env.storage().persistent().get(&sp_key).unwrap_or(0);
@@ -5962,13 +5884,11 @@ impl ChessterEscrow {
     }
 
     fn execute_refund(env: &Env, game_code: &String, m: &mut Match, reason: Symbol) {
-        let token_client = token::Client::new(env, &m.token);
-
         Self::assert_balance_invariant(env, &m.token);
 
-        token_client.transfer(&env.current_contract_address(), &m.player1, &m.wager_amount);
+        Self::transfer_from_contract(env, &m.token, &m.player1, m.wager_amount);
         if let Some(p2) = m.player2.clone() {
-            token_client.transfer(&env.current_contract_address(), &p2, &m.wager_amount);
+            Self::transfer_from_contract(env, &m.token, &p2, m.wager_amount);
         }
 
         Self::sub_locked(env, &m.token, m.total_staked);
@@ -5982,19 +5902,7 @@ impl ChessterEscrow {
         Self::remove_from_active_lists(env, game_code, m);
 
         // Update platform metrics (Issue #288)
-        let mut metrics = env
-            .storage()
-            .persistent()
-            .get::<_, PlatformMetrics>(&DataKey::Metrics)
-            .unwrap_or(PlatformMetrics {
-                total_matches_created: 0,
-                active_matches_count: 0,
-                total_volume_xlm: 0,
-                total_rake_collected: 0,
-            });
-        metrics.active_matches_count = metrics.active_matches_count.saturating_sub(1);
-        env.storage().persistent().set(&DataKey::Metrics, &metrics);
-        Self::bump_entry_ttl(env, &DataKey::Metrics);
+        Self::decrement_active_matches(env);
 
         emit_match_event(
             env,
@@ -6028,8 +5936,6 @@ impl ChessterEscrow {
     /// Splits an Active match's remaining locked collateral evenly between both players and marks
     /// the match `EmergencyRefunded`, bypassing the coordinator-settlement path entirely (Issue #433).
     fn execute_emergency_refund(env: &Env, game_code: &String, m: &mut Match) {
-        let token_client = token::Client::new(env, &m.token);
-
         Self::assert_balance_invariant(env, &m.token);
 
         let p2 = m
@@ -6039,8 +5945,8 @@ impl ChessterEscrow {
 
         let half_wager = m.total_staked / 2;
         let remaining_half = m.total_staked - half_wager;
-        token_client.transfer(&env.current_contract_address(), &m.player1, &half_wager);
-        token_client.transfer(&env.current_contract_address(), &p2, &remaining_half);
+        Self::transfer_from_contract(env, &m.token, &m.player1, half_wager);
+        Self::transfer_from_contract(env, &m.token, &p2, remaining_half);
 
         Self::sub_locked(env, &m.token, m.total_staked);
         Self::settle_side_bets(env, game_code, m, None);
@@ -6053,19 +5959,7 @@ impl ChessterEscrow {
         Self::remove_from_active_lists(env, game_code, m);
 
         // Update platform metrics (Issue #288)
-        let mut metrics = env
-            .storage()
-            .persistent()
-            .get::<_, PlatformMetrics>(&DataKey::Metrics)
-            .unwrap_or(PlatformMetrics {
-                total_matches_created: 0,
-                active_matches_count: 0,
-                total_volume_xlm: 0,
-                total_rake_collected: 0,
-            });
-        metrics.active_matches_count = metrics.active_matches_count.saturating_sub(1);
-        env.storage().persistent().set(&DataKey::Metrics, &metrics);
-        Self::bump_entry_ttl(env, &DataKey::Metrics);
+        Self::decrement_active_matches(env);
 
         emit_match_event(
             env,
@@ -6218,8 +6112,7 @@ impl ChessterEscrow {
     /// * `winner` - Optional winner address, or None for draw.
     pub fn resolve_dispute(env: Env, game_code: String, winner: Option<Address>) {
         let _guard = ReentrancyGuard::new(&env);
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
 
         let key = Self::dispute_key(&env, &game_code);
         let mut dispute: Dispute = env
@@ -6250,8 +6143,7 @@ impl ChessterEscrow {
     /// * `resolutions` - Vector of match resolutions.
     pub fn batch_resolve_matches(env: Env, resolutions: Vec<MatchResolution>) {
         let _guard = ReentrancyGuard::new(&env);
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
 
         let len = resolutions.len();
         if resolutions.is_empty() || len > MAX_BATCH_RESOLUTIONS {
@@ -6301,8 +6193,7 @@ impl ChessterEscrow {
         tournament_id: String,
         game_codes: Vec<String>,
     ) -> u32 {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         let _guard = ReentrancyGuard::new(&env);
 
         let count = game_codes.len();
@@ -6477,8 +6368,7 @@ impl ChessterEscrow {
     /// Coordinator proposes a tentative match resolution, entering `PendingSettlement`
     /// for `DISPUTE_WINDOW_LEDGERS` ledgers so an arbiter can dispute fraudulent results (Issue #797).
     pub fn propose_match_resolution(env: Env, game_code: String, winner: Option<Address>) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let mut m = Self::load_match(&env, &game_code);
         if m.status != MatchStatus::Active {
@@ -6553,8 +6443,7 @@ impl ChessterEscrow {
     /// # Returns
     /// * `u32` - Number of stale match storage entries removed.
     pub fn gc_stale_matches(env: Env, game_codes: Vec<String>) -> u32 {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let len = game_codes.len();
         if len > MAX_BATCH_GC_MATCHES {
@@ -6581,8 +6470,7 @@ impl ChessterEscrow {
     /// # Returns
     /// * `bool` - True if storage entry was removed, false otherwise.
     pub fn gc_stale_match(env: Env, game_code: String) -> bool {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let now = env.ledger().timestamp();
         Self::gc_stale_match_internal(&env, &game_code, now)
@@ -6637,12 +6525,9 @@ impl ChessterEscrow {
         registration_deadline: u64,
         token: Address,
     ) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
-        if Self::is_paused(env.clone()) {
-            panic_with_error!(&env, EscrowError::ContractPaused);
-        }
+        Self::require_not_paused(&env);
 
         if let Err(err) = Self::validate_identifier(&tournament_id) {
             panic_with_error!(&env, err);
@@ -6716,9 +6601,7 @@ impl ChessterEscrow {
         player.require_auth();
         let _guard = ReentrancyGuard::new(&env);
 
-        if Self::is_paused(env.clone()) {
-            panic_with_error!(&env, EscrowError::ContractPaused);
-        }
+        Self::require_not_paused(&env);
 
         if let Err(err) = Self::validate_identifier(&tournament_id) {
             panic_with_error!(&env, err);
@@ -6803,8 +6686,7 @@ impl ChessterEscrow {
         payout_bps: Vec<u32>,
     ) {
         let _guard = ReentrancyGuard::new(&env);
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
 
         let mut tournament: TournamentPrizePool = env
             .storage()
@@ -6884,9 +6766,8 @@ impl ChessterEscrow {
         env.storage().persistent().set(&tournament_id, &tournament);
         Self::bump_entry_ttl(&env, &tournament_id);
 
-        let token_client = token::Client::new(&env, &tournament.token);
         if rake > 0 {
-            token_client.transfer(&env.current_contract_address(), &fee_recipient, &rake);
+            Self::transfer_from_contract(&env, &tournament.token, &fee_recipient, rake);
         }
 
         let mut total_distributed: i128 = 0;
@@ -6926,13 +6807,12 @@ impl ChessterEscrow {
 
             if payout > 0 {
                 let is_disqualified = tournament.disqualified.get(winner.clone()).unwrap_or(false);
-
-                if is_disqualified {
-                    // Slashed prize is routed directly to the treasury pool (Issue #222)
-                    token_client.transfer(&env.current_contract_address(), &fee_recipient, &payout);
+                let recipient = if is_disqualified {
+                    &fee_recipient
                 } else {
-                    token_client.transfer(&env.current_contract_address(), &winner, &payout);
-                }
+                    &winner
+                };
+                Self::transfer_from_contract(&env, &tournament.token, recipient, payout);
             }
         }
 
@@ -6986,9 +6866,7 @@ impl ChessterEscrow {
         if coordinator != Self::get_coordinator(env.clone()) {
             panic_with_error!(&env, EscrowError::Unauthorized);
         }
-        if Self::is_paused(env.clone()) {
-            panic_with_error!(&env, EscrowError::ContractPaused);
-        }
+        Self::require_not_paused(&env);
         if total_pool <= 0 {
             panic_with_error!(&env, EscrowError::InvalidWager);
         }
@@ -7059,18 +6937,21 @@ impl ChessterEscrow {
         env.storage().persistent().set(&done_key, &true);
         Self::bump_entry_ttl(&env, &done_key);
 
-        let token_client = token::Client::new(&env, &token);
-        let contract = env.current_contract_address();
         for i in 0..recipients.len() {
             let amount = amounts.get(i).unwrap();
             if amount > 0 {
-                token_client.transfer(&contract, &recipients.get(i).unwrap().recipient, &amount);
+                Self::transfer_from_contract(
+                    &env,
+                    &token,
+                    &recipients.get(i).unwrap().recipient,
+                    amount,
+                );
             }
         }
         if fee > 0 {
             let fee_recipient =
                 Self::get_treasury_vault(env.clone()).unwrap_or_else(|| coordinator.clone());
-            token_client.transfer(&contract, &fee_recipient, &fee);
+            Self::route_protocol_fee(&env, &token, fee, &fee_recipient);
         }
 
         Self::sub_locked(&env, &token, total_pool);
@@ -7110,8 +6991,7 @@ impl ChessterEscrow {
             && tournament.players.len() < tournament.min_players;
 
         if !quorum_failed {
-            let coordinator = Self::get_coordinator(env.clone());
-            coordinator.require_auth();
+            Self::require_coordinator(&env);
         }
 
         tournament.status = TournamentStatus::Cancelled;
@@ -7213,8 +7093,7 @@ impl ChessterEscrow {
         player: Address,
         reason_code: u32,
     ) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let mut tournament: TournamentPrizePool = env
             .storage()
@@ -7243,8 +7122,7 @@ impl ChessterEscrow {
     /// * `tournament_id` - Unique tournament identifier.
     /// * `stage` - Checkpoint stage or round index.
     pub fn record_stage_checkpoint(env: Env, tournament_id: String, stage: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let mut tournament: TournamentPrizePool = env
             .storage()
@@ -7377,8 +7255,7 @@ impl ChessterEscrow {
         Self::bump_entry_ttl(&env, &bal_key);
         Self::sub_locked(&env, &token, amount);
 
-        let token_client = token::Client::new(&env, &token);
-        token_client.transfer(&env.current_contract_address(), &referrer, &amount);
+        Self::transfer_from_contract(&env, &token, &referrer, amount);
 
         Self::assert_balance_invariant(&env, &token);
 
@@ -7451,8 +7328,7 @@ impl ChessterEscrow {
     /// Commits an official Elo rating record for a player to on-chain storage.
     /// Requires authorization from the contract coordinator.
     pub fn commit_player_rating(env: Env, player: Address, rating: u32, games: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let record = PlayerRatingRecord {
             rating,
@@ -7543,28 +7419,105 @@ impl ChessterEscrow {
         amount: i128,
     ) {
         let _guard = ReentrancyGuard::new(&env);
-        admin.require_auth();
-        let current_admin = Self::get_coordinator(env.clone());
-        if admin != current_admin {
-            panic_with_error!(&env, EscrowError::Unauthorized);
-        }
+        Self::require_admin(&env, &admin);
 
         let client = token::Client::new(&env, &token);
         let current_balance = client.balance(&env.current_contract_address());
         let locked_balance = Self::get_locked(&env, &token);
+        let accrued_fees: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AccruedProtocolFees(token.clone()))
+            .unwrap_or(0);
+        let reserved = locked_balance
+            .checked_add(accrued_fees)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
         let available_surplus = current_balance
-            .checked_sub(locked_balance)
+            .checked_sub(reserved)
             .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
 
         if amount <= 0 || amount > available_surplus {
             panic_with_error!(&env, EscrowErrorExt::InsufficientRecoverableBalance);
         }
 
-        client.transfer(&env.current_contract_address(), &recipient, &amount);
+        Self::transfer_from_contract(&env, &token, &recipient, amount);
         env.events().publish(
             (symbol_short!("escrow"), symbol_short!("recovered")),
             (token, recipient, amount),
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-Asset Treasury Fee Accounting & Batch Sweep (Issue #827)
+    // -----------------------------------------------------------------------
+
+    fn route_protocol_fee(env: &Env, token: &Address, fee: i128, default_recipient: &Address) {
+        if fee <= 0 {
+            return;
+        }
+        if env.storage().instance().has(&DataKey::TreasuryCollector) {
+            let key = DataKey::AccruedProtocolFees(token.clone());
+            let prev: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+            env.storage()
+                .persistent()
+                .set(&key, &checked_add(env, prev, fee));
+            Self::bump_entry_ttl(env, &key);
+        } else {
+            Self::transfer_from_contract(env, token, default_recipient, fee);
+        }
+    }
+
+    /// Configures the authorized treasury collector for multi-asset fee sweeps (Issue #827).
+    pub fn set_treasury_collector(env: Env, admin: Address, collector: Address) {
+        Self::require_admin(&env, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::TreasuryCollector, &collector);
+        Self::bump_instance_ttl(&env);
+    }
+
+    /// Returns the accrued protocol fee balance for a given token (Issue #827).
+    pub fn get_accrued_protocol_fees(env: Env, token: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AccruedProtocolFees(token))
+            .unwrap_or(0)
+    }
+
+    /// Atomically sweeps accrued protocol fees across up to `MAX_SWEEP_TOKENS` assets (Issue #827).
+    pub fn sweep_protocol_fees(
+        env: Env,
+        caller: Address,
+        tokens: Vec<Address>,
+        recipient: Address,
+    ) -> i128 {
+        let _guard = ReentrancyGuard::new(&env);
+        caller.require_auth();
+
+        let coord = Self::get_coordinator(env.clone());
+        let collector: Option<Address> = env.storage().instance().get(&DataKey::TreasuryCollector);
+        if caller != coord && collector != Some(caller.clone()) {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+        if tokens.len() > MAX_SWEEP_TOKENS {
+            panic_with_error!(&env, EscrowError::InvalidBatchSize);
+        }
+
+        let mut total_swept: i128 = 0;
+        for token in tokens.iter() {
+            let key = DataKey::AccruedProtocolFees(token.clone());
+            let amount: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+            if amount > 0 {
+                env.storage().persistent().remove(&key);
+                Self::transfer_from_contract(&env, &token, &recipient, amount);
+                env.events().publish(
+                    (symbol_short!("treasury"), symbol_short!("swept")),
+                    (caller.clone(), recipient.clone(), token, amount),
+                );
+                total_swept = checked_add(&env, total_swept, amount);
+            }
+        }
+        total_swept
     }
 
     // -----------------------------------------------------------------------
@@ -7573,11 +7526,7 @@ impl ChessterEscrow {
 
     /// Proposes transferring admin/coordinator ownership to `new_admin` (Issue #823).
     pub fn propose_admin_transfer(env: Env, current_admin: Address, new_admin: Address) {
-        current_admin.require_auth();
-        let coord = Self::get_coordinator(env.clone());
-        if current_admin != coord {
-            panic_with_error!(&env, EscrowError::Unauthorized);
-        }
+        Self::require_admin(&env, &current_admin);
         if new_admin == current_admin {
             panic_with_error!(&env, EscrowErrorExt::InvalidAddress);
         }
@@ -7623,11 +7572,7 @@ impl ChessterEscrow {
 
     /// Cancels a pending admin ownership transfer prior to acceptance (Issue #823).
     pub fn cancel_admin_transfer(env: Env, current_admin: Address) {
-        current_admin.require_auth();
-        let coord = Self::get_coordinator(env.clone());
-        if current_admin != coord {
-            panic_with_error!(&env, EscrowError::Unauthorized);
-        }
+        Self::require_admin(&env, &current_admin);
         let pending: Address = env
             .storage()
             .instance()
@@ -7662,11 +7607,7 @@ impl ChessterEscrow {
         max_bet_per_bettor: i128,
         max_pool_total: i128,
     ) {
-        admin.require_auth();
-        let coord = Self::get_coordinator(env.clone());
-        if admin != coord {
-            panic_with_error!(&env, EscrowError::Unauthorized);
-        }
+        Self::require_admin(&env, &admin);
         if min_bet <= 0 || min_bet > max_bet_per_bettor || max_bet_per_bettor > max_pool_total {
             panic_with_error!(&env, EscrowError::InvalidWagerLimit);
         }
@@ -7702,11 +7643,7 @@ impl ChessterEscrow {
 
     /// Marks `token` as deprecated, blocking new deposits while permitting settlements (Issue #825).
     pub fn deprecate_asset(env: Env, admin: Address, token: Address) {
-        admin.require_auth();
-        let coord = Self::get_coordinator(env.clone());
-        if admin != coord {
-            panic_with_error!(&env, EscrowError::Unauthorized);
-        }
+        Self::require_admin(&env, &admin);
         let key = DataKey::DeprecatedAsset(token.clone());
         env.storage().persistent().set(&key, &true);
         Self::bump_entry_ttl(&env, &key);
@@ -7716,11 +7653,7 @@ impl ChessterEscrow {
 
     /// Re-activates a previously deprecated `token` asset (Issue #825).
     pub fn reactivate_asset(env: Env, admin: Address, token: Address) {
-        admin.require_auth();
-        let coord = Self::get_coordinator(env.clone());
-        if admin != coord {
-            panic_with_error!(&env, EscrowError::Unauthorized);
-        }
+        Self::require_admin(&env, &admin);
         let key = DataKey::DeprecatedAsset(token.clone());
         env.storage().persistent().remove(&key);
         env.events()
@@ -7750,9 +7683,7 @@ impl ChessterEscrow {
         let _guard = ReentrancyGuard::new(&env);
         player.require_auth();
 
-        if Self::is_paused(env.clone()) {
-            panic_with_error!(&env, EscrowError::ContractPaused);
-        }
+        Self::require_not_paused(&env);
 
         let parent = Self::load_match(&env, &previous_game_code);
         if parent.status != MatchStatus::Resolved {
@@ -7806,9 +7737,7 @@ impl ChessterEscrow {
         let _guard = ReentrancyGuard::new(&env);
         opponent.require_auth();
 
-        if Self::is_paused(env.clone()) {
-            panic_with_error!(&env, EscrowError::ContractPaused);
-        }
+        Self::require_not_paused(&env);
 
         let proposal_key = DataKey::RematchProposal(new_game_code.clone());
         let proposal: RematchProposal = env

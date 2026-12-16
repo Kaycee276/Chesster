@@ -13,6 +13,19 @@ router.get("/stats", requireAuth, async (req, res) => {
 	}
 });
 
+router.get("/referred", requireAuth, async (req, res) => {
+	try {
+		const result = await referralService.getReferredUsers(req.user.address, {
+			page: req.query.page,
+			limit: req.query.limit,
+			status: req.query.status,
+		});
+		res.json({ success: true, data: result });
+	} catch (error) {
+		res.status(400).json({ success: false, error: error.message });
+	}
+});
+
 router.post("/claim", requireAuth, async (req, res) => {
 	try {
 		const claim = await referralService.claimCommission(req.user.address);

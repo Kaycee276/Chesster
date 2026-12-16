@@ -727,18 +727,22 @@ class GameController {
 
 	async getLeaderboard(req, res) {
 		try {
-			const { category, limit, offset } = req.query;
+			const { category, limit, offset, search, sortBy, order, minGames } = req.query;
 			const leaderboard = await leaderboardService.getLeaderboard({
 				category,
 				limit: limit ? parseInt(limit, 10) : 50,
 				offset: offset ? parseInt(offset, 10) : 0,
+				search,
+				sortBy,
+				order,
+				minGames,
 			});
 			const cacheStatus = leaderboard && leaderboard._cacheHit ? "HIT" : "MISS";
 			res.setHeader("X-Cache", cacheStatus);
 			res.setHeader("Cache-Control", "public, max-age=30, stale-while-revalidate=60");
 			res.json({ success: true, data: leaderboard });
 		} catch (error) {
-			res.status(500).json({ success: false, error: error.message });
+			res.status(error.statusCode || 500).json({ success: false, error: error.message });
 		}
 	}
 
