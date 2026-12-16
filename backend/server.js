@@ -18,6 +18,9 @@ const healthRoutes = require("./routes/healthRoutes");
 const referralRoutes = require("./routes/referralRoutes");
 const puzzleRoutes = require("./routes/puzzleRoutes");
 const tournamentRoutes = require("./routes/tournamentRoutes");
+const endgameRoutes = require("./routes/endgameRoutes");
+const studyRoutes = require("./routes/studyRoutes");
+const achievementRoutes = require("./routes/achievementRoutes");
 const metricsRoutes = require("./routes/metricsRoutes");
 const chessEngine = require("./services/chessEngine");
 const timerService = require("./services/timerService");
@@ -189,6 +192,9 @@ app.use("/health", healthRoutes);
 app.use("/api/referrals", referralRoutes);
 app.use("/api/puzzles", puzzleRoutes);
 app.use("/api", tournamentRoutes);
+app.use("/api/endgame", endgameRoutes);
+app.use("/api/studies", studyRoutes);
+app.use("/api", achievementRoutes);
 app.use(metricsRoutes);
 
 // Root endpoint

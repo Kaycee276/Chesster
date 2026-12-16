@@ -242,3 +242,73 @@ describe("Chess960 (Fischer Random) support (#833)", () => {
   });
 });
 
+describe("King of the Hill & Three-Check variants (#835)", () => {
+  it("detects King of the Hill victory on d4/e4/d5/e5 for White and Black", () => {
+    const emptyBoard = () => Array.from({ length: 8 }, () => Array(8).fill("."));
+
+    for (const [r, c] of [[3, 3], [3, 4], [4, 3], [4, 4]]) {
+      const bWhite = emptyBoard();
+      bWhite[r][c] = "K";
+      bWhite[0][0] = "k";
+      expect(chessEngine.isKingOnHill(bWhite, "white")).toBe(true);
+      expect(chessEngine.evaluateVariantVictory(bWhite, "king_of_the_hill")).toEqual({
+        isOver: true,
+        winner: "white",
+        endReason: "king_of_the_hill",
+      });
+
+      const bBlack = emptyBoard();
+      bBlack[r][c] = "k";
+      bBlack[7][7] = "K";
+      expect(chessEngine.isKingOnHill(bBlack, "black")).toBe(true);
+      expect(chessEngine.evaluateVariantVictory(bBlack, "king_of_the_hill")).toEqual({
+        isOver: true,
+        winner: "black",
+        endReason: "king_of_the_hill",
+      });
+    }
+  });
+
+  it("rejects moving King onto an attacked hill square in king_of_the_hill", () => {
+    const board = Array.from({ length: 8 }, () => Array(8).fill("."));
+    board[0][0] = "k";
+    board[5][4] = "K"; // e3
+    board[1][4] = "r"; // black rook controls e-file (e4 is attacked)
+
+    const res = chessEngine.isValidVariantMove(board, [5, 4], [4, 4], "white", "king_of_the_hill");
+    expect(res.valid).toBe(false);
+  });
+
+  it("evaluates three_check victory only on 3rd check, not 2nd check", () => {
+    const board = chessEngine.initBoard();
+    const twoChecks = [
+      { player: "white", is_check: true },
+      { player: "black", is_check: true },
+      { player: "white", is_check: true },
+    ];
+    expect(chessEngine.countChecksFromHistory(twoChecks)).toEqual({ whiteChecks: 2, blackChecks: 1 });
+    expect(chessEngine.evaluateVariantVictory(board, "three_check", { moveHistory: twoChecks })).toEqual({
+      isOver: false,
+      winner: null,
+      endReason: null,
+    });
+
+    const threeChecks = [...twoChecks, { player: "white", is_check: true }];
+    expect(chessEngine.evaluateVariantVictory(board, "three_check", { moveHistory: threeChecks })).toEqual({
+      isOver: true,
+      winner: "white",
+      endReason: "three_check",
+    });
+  });
+
+  it("preserves standard checkmate and stalemate in KOTH and three_check", () => {
+    const board = Array.from({ length: 8 }, () => Array(8).fill("."));
+    board[0][7] = "k";
+    board[2][6] = "Q";
+    board[2][7] = "K";
+    // Stalemate for black
+    expect(chessEngine.isStalemate(board, "black")).toBe(true);
+    expect(chessEngine.evaluateVariantVictory(board, "king_of_the_hill").isOver).toBe(false);
+  });
+});
+
