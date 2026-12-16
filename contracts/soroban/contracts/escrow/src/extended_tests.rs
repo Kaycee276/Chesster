@@ -1380,3 +1380,253 @@ mod dispute_window_tests {
         assert_eq!(token.balance(&contract_id), 0);
     }
 }
+
+/// Unit tests for two-step admin transfer (#823), side-bet limits (#824),
+/// asset deprecation (#825), and rematch chaining (#826).
+#[cfg(test)]
+mod kelvin_escrow_feature_tests {
+    use super::*;
+    use soroban_sdk::testutils::Ledger;
+    use soroban_sdk::token::{Client as TokenClient, StellarAssetClient as TokenAdminClient};
+
+    fn setup_env<'a>(
+        env: &'a Env,
+        wager: i128,
+    ) -> (
+        ChessterEscrowClient<'a>,
+        TokenClient<'a>,
+        TokenAdminClient<'a>,
+        Address,
+        Address,
+        Address,
+        Address,
+    ) {
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000_000);
+        env.ledger().set_sequence_number(100);
+
+        let coordinator = Address::generate(env);
+        let player1 = Address::generate(env);
+        let player2 = Address::generate(env);
+        let token_admin = Address::generate(env);
+        let asset = env.register_stellar_asset_contract_v2(token_admin);
+        let token = TokenClient::new(env, &asset.address());
+        let token_admin_client = TokenAdminClient::new(env, &asset.address());
+        token_admin_client.mint(&player1, &(wager * 10));
+        token_admin_client.mint(&player2, &(wager * 10));
+
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(env, &contract_id);
+        client.init(&coordinator, &0);
+        client.add_whitelisted_token(&token.address);
+
+        (
+            client,
+            token,
+            token_admin_client,
+            contract_id,
+            coordinator,
+            player1,
+            player2,
+        )
+    }
+
+    #[test]
+    fn test_two_step_admin_transfer_lifecycle() {
+        let env = Env::default();
+        let (client, _token, _token_admin, _contract_id, admin1, admin2, outsider) =
+            setup_env(&env, 1_000_000);
+
+        assert_eq!(client.get_pending_admin(), None);
+
+        // Unauthorized propose fails
+        assert!(client
+            .try_propose_admin_transfer(&outsider, &admin2)
+            .is_err());
+
+        // Propose and cancel
+        client.propose_admin_transfer(&admin1, &admin2);
+        assert_eq!(client.get_pending_admin(), Some(admin2.clone()));
+        assert_eq!(client.get_coordinator(), admin1);
+
+        client.cancel_admin_transfer(&admin1);
+        assert_eq!(client.get_pending_admin(), None);
+        assert!(client.try_accept_admin_transfer(&admin2).is_err());
+
+        // Propose and accept
+        client.propose_admin_transfer(&admin1, &admin2);
+        assert!(client.try_accept_admin_transfer(&outsider).is_err());
+        client.accept_admin_transfer(&admin2);
+
+        assert_eq!(client.get_coordinator(), admin2);
+        assert_eq!(client.get_pending_admin(), None);
+    }
+
+    #[test]
+    fn test_side_bet_limits_prevent_split_bypass_and_pool_overflow() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, token_admin_client, contract_id, coordinator, player1, player2) =
+            setup_env(&env, wager);
+
+        let bettor1 = Address::generate(&env);
+        let bettor2 = Address::generate(&env);
+        token_admin_client.mint(&bettor1, &1_000_000_000);
+        token_admin_client.mint(&bettor2, &1_000_000_000);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 5), &expiry);
+        token.approve(&player2, &contract_id, &(wager * 5), &expiry);
+        token.approve(&bettor1, &contract_id, &1_000_000_000, &expiry);
+        token.approve(&bettor2, &contract_id, &1_000_000_000, &expiry);
+
+        let game_code = String::from_str(&env, "SIDEBET-LIMITS");
+        client.create_match(&game_code, &player1, &token.address, &wager);
+        client.join_match(&game_code, &player2);
+
+        client.set_side_bet_limits(
+            &coordinator,
+            &token.address,
+            &10_000_000,
+            &100_000_000,
+            &150_000_000,
+        );
+        assert!(client.get_side_bet_limits(&token.address).is_some());
+
+        // Below min_bet rejected
+        assert!(client
+            .try_place_side_bet(&game_code, &bettor1, &player1, &token.address, &5_000_000)
+            .is_err());
+
+        // Split bettor cap check: 60M succeeds, second 60M (120M > 100M) fails
+        client.place_side_bet(&game_code, &bettor1, &player1, &token.address, &60_000_000);
+        assert!(client
+            .try_place_side_bet(&game_code, &bettor1, &player2, &token.address, &60_000_000)
+            .is_err());
+
+        // Pool cap check: bettor2 bets 90M (60M + 90M = 150M ok), then 10M (160M > 150M) fails
+        client.place_side_bet(&game_code, &bettor2, &player2, &token.address, &90_000_000);
+        assert!(client
+            .try_place_side_bet(&game_code, &bettor2, &player2, &token.address, &10_000_000)
+            .is_err());
+    }
+
+    #[test]
+    fn test_asset_deprecation_blocks_new_deposits_allows_settlement() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, token_admin_client, contract_id, coordinator, player1, player2) =
+            setup_env(&env, wager);
+
+        let bettor = Address::generate(&env);
+        token_admin_client.mint(&bettor, &(wager * 5));
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 5), &expiry);
+        token.approve(&player2, &contract_id, &(wager * 5), &expiry);
+        token.approve(&bettor, &contract_id, &(wager * 5), &expiry);
+
+        let game_code = String::from_str(&env, "DEPREC-WIND-DOWN");
+        client.create_match(&game_code, &player1, &token.address, &wager);
+        client.join_match(&game_code, &player2);
+
+        client.deprecate_asset(&coordinator, &token.address);
+        assert!(client.is_asset_deprecated(&token.address));
+
+        // New match, side bet, and tournament creation must be rejected
+        let new_code = String::from_str(&env, "DEPREC-NEW");
+        assert!(client
+            .try_create_match(&new_code, &player1, &token.address, &wager)
+            .is_err());
+        assert!(client
+            .try_place_side_bet(&game_code, &bettor, &player1, &token.address, &wager)
+            .is_err());
+        let tourney_id = String::from_str(&env, "T-DEPREC");
+        assert!(client
+            .try_create_tournament(&tourney_id, &wager, &4, &2, &2_000_000, &token.address)
+            .is_err());
+
+        // Existing funded match settles cleanly
+        let p1_before = token.balance(&player1);
+        client.resolve_match(&game_code, &Some(player1.clone()));
+        assert_eq!(token.balance(&player1), p1_before + wager * 2);
+
+        // Reactivation restores deposits
+        client.reactivate_asset(&coordinator, &token.address);
+        assert!(!client.is_asset_deprecated(&token.address));
+        client.create_match(&new_code, &player1, &token.address, &wager);
+    }
+
+    #[test]
+    fn test_rematch_chaining_accept_swap_and_cancel_refund() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, _token_admin, contract_id, _coordinator, player1, player2) =
+            setup_env(&env, wager);
+
+        let outsider = Address::generate(&env);
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 5), &expiry);
+        token.approve(&player2, &contract_id, &(wager * 5), &expiry);
+
+        let game1 = String::from_str(&env, "REMATCH-G1");
+        client.create_match(&game1, &player1, &token.address, &wager);
+        client.join_match(&game1, &player2);
+        client.resolve_match(&game1, &Some(player1.clone()));
+
+        // Propose rematch from player1 -> player2 is opponent
+        let game2 = String::from_str(&env, "REMATCH-G2");
+        client.propose_rematch(&player1, &game1, &game2, &wager);
+        assert!(client.get_rematch_proposal(&game2).is_some());
+        assert_eq!(token.balance(&contract_id), wager);
+        let locked_after_propose: i128 = env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .get(&DataKey::TotalLockedBalance(token.address.clone()))
+                .unwrap_or(0)
+        });
+        assert_eq!(locked_after_propose, wager);
+
+        // Outsider cannot accept
+        assert!(client.try_accept_rematch(&outsider, &game2).is_err());
+
+        // Opponent accepts -> active match with swapped colors
+        client.accept_rematch(&player2, &game2);
+        assert!(client.get_rematch_proposal(&game2).is_none());
+        assert_eq!(token.balance(&contract_id), wager * 2);
+        let locked_after_accept: i128 = env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .get(&DataKey::TotalLockedBalance(token.address.clone()))
+                .unwrap_or(0)
+        });
+        assert_eq!(locked_after_accept, wager * 2);
+
+        let m2 = client.get_match(&game2);
+        assert_eq!(m2.status, MatchStatus::Active);
+        assert_eq!(m2.player1, player2);
+        assert_eq!(m2.player2, Some(player1.clone()));
+
+        // Settle G2, propose G3, let expire, pause contract, and verify refund still works
+        client.resolve_match(&game2, &Some(player2.clone()));
+        let game3 = String::from_str(&env, "REMATCH-G3");
+        client.propose_rematch(&player1, &game2, &game3, &wager);
+        let p1_after_propose = token.balance(&player1);
+
+        env.ledger()
+            .set_timestamp(1_000_000 + REMATCH_PROPOSAL_TTL_SECS + 1);
+        assert!(client.try_accept_rematch(&player2, &game3).is_err());
+
+        client.pause();
+        client.cancel_rematch_proposal(&outsider, &game3);
+        assert_eq!(token.balance(&player1), p1_after_propose + wager);
+        assert_eq!(token.balance(&contract_id), 0);
+        let locked_after_cancel: i128 = env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .get(&DataKey::TotalLockedBalance(token.address.clone()))
+                .unwrap_or(0)
+        });
+        assert_eq!(locked_after_cancel, 0);
+    }
+}

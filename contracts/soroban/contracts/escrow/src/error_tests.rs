@@ -33,11 +33,11 @@ fn escrow_error_codes_are_stable_and_unique() {
     assert_eq!(EscrowErrorExt::UnpauseNotRequested as u32, 59);
     assert_eq!(EscrowErrorExt::SelfMatchNotAllowed as u32, 60);
     assert_eq!(EscrowErrorExt::InvalidAddress as u32, 61);
-    assert_eq!(EscrowErrorExt::InvalidGameCode as u32, 73);
-    assert_eq!(EscrowErrorExt::SelfReferralNotAllowed as u32, 74);
-    assert_eq!(EscrowErrorExt::ReferrerAlreadyRegistered as u32, 75);
-    assert_eq!(EscrowErrorExt::ReferralShareTooHigh as u32, 76);
-    assert_eq!(EscrowErrorExt::NoReferralFeesToClaim as u32, 77);
+    assert_eq!(EscrowErrorExt::InvalidGameCode as u32, 81);
+    assert_eq!(EscrowErrorExt::SelfReferralNotAllowed as u32, 82);
+    assert_eq!(EscrowErrorExt::ReferrerAlreadyRegistered as u32, 83);
+    assert_eq!(EscrowErrorExt::ReferralShareTooHigh as u32, 84);
+    assert_eq!(EscrowErrorExt::NoReferralFeesToClaim as u32, 85);
 }
 
 #[test]
