@@ -1071,3 +1071,122 @@ mod cancellation_stake_conservation_tests {
         }
     }
 }
+
+/// Unit tests for multi-stage dispute resolution window (Issue #797).
+#[cfg(test)]
+mod dispute_window_tests {
+    use super::*;
+    use soroban_sdk::testutils::Ledger;
+    use soroban_sdk::token::{Client as TokenClient, StellarAssetClient as TokenAdminClient};
+    use soroban_sdk::Vec as SorobanVec;
+
+    fn setup_active_match<'a>(
+        env: &'a Env,
+        wager_amount: i128,
+    ) -> (
+        ChessterEscrowClient<'a>,
+        TokenClient<'a>,
+        Address,
+        Address,
+        Address,
+        Address,
+        String,
+    ) {
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000_000);
+        env.ledger().set_sequence_number(100);
+
+        let coordinator = Address::generate(env);
+        let player1 = Address::generate(env);
+        let player2 = Address::generate(env);
+        let token_admin = Address::generate(env);
+        let asset = env.register_stellar_asset_contract_v2(token_admin);
+        let token = TokenClient::new(env, &asset.address());
+        let token_admin_client = TokenAdminClient::new(env, &asset.address());
+        token_admin_client.mint(&player1, &wager_amount);
+        token_admin_client.mint(&player2, &wager_amount);
+
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(env, &contract_id);
+        client.init(&coordinator, &0);
+        client.add_whitelisted_token(&token.address);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &wager_amount, &expiry);
+        token.approve(&player2, &contract_id, &wager_amount, &expiry);
+
+        let game_code = String::from_str(env, "DISPUTE-WIN-1");
+        client.create_match(&game_code, &player1, &token.address, &wager_amount);
+        client.join_match(&game_code, &player2);
+
+        (
+            client,
+            token,
+            contract_id,
+            coordinator,
+            player1,
+            player2,
+            game_code,
+        )
+    }
+
+    #[test]
+    fn test_propose_and_finalize_after_dispute_window() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, contract_id, _coordinator, player1, _player2, game_code) =
+            setup_active_match(&env, wager);
+
+        client.propose_match_resolution(&game_code, &Some(player1.clone()));
+        let proposed = client.get_match(&game_code);
+        assert_eq!(proposed.status, MatchStatus::PendingSettlement);
+        assert_eq!(proposed.proposed_winner, Some(player1.clone()));
+        assert_eq!(
+            proposed.challenge_until_ledger,
+            100 + DISPUTE_WINDOW_LEDGERS
+        );
+
+        // Finalization before the challenge ledger window elapses must fail
+        env.ledger()
+            .set_sequence_number(100 + DISPUTE_WINDOW_LEDGERS - 1);
+        let early = client.try_finalize_match(&game_code);
+        assert!(early.is_err());
+
+        // Finalization once challenge_until_ledger is reached must succeed
+        env.ledger()
+            .set_sequence_number(100 + DISPUTE_WINDOW_LEDGERS);
+        client.finalize_match(&game_code);
+
+        let finalized = client.get_match(&game_code);
+        assert_eq!(finalized.status, MatchStatus::Resolved);
+        assert_eq!(finalized.winner, Some(player1.clone()));
+        assert_eq!(token.balance(&player1), wager * 2);
+        assert_eq!(token.balance(&contract_id), 0);
+    }
+
+    #[test]
+    fn test_arbiter_dispute_freezes_pending_settlement() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, contract_id, coordinator, player1, _player2, game_code) =
+            setup_active_match(&env, wager);
+
+        let arbiter = Address::generate(&env);
+        let arbiters = SorobanVec::from_array(&env, [arbiter.clone()]);
+        client.set_arbiters(&coordinator, &arbiters, &1);
+
+        client.propose_match_resolution(&game_code, &Some(player1.clone()));
+        client.dispute_match(&arbiter, &game_code);
+
+        let disputed = client.get_match(&game_code);
+        assert_eq!(disputed.status, MatchStatus::Disputed);
+        assert_eq!(token.balance(&contract_id), wager * 2);
+
+        // Even after challenge window elapses, disputed match cannot be finalized
+        env.ledger()
+            .set_sequence_number(100 + DISPUTE_WINDOW_LEDGERS + 10);
+        let finalize_res = client.try_finalize_match(&game_code);
+        assert!(finalize_res.is_err());
+        assert_eq!(token.balance(&contract_id), wager * 2);
+    }
+}

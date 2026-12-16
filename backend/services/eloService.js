@@ -3,6 +3,7 @@ const { executeWithRetry, OptimisticLockError } = require("../database/transacti
 
 const DEFAULT_K_FACTOR = 20;
 const MIN_RATING = 400;
+const PROVISIONAL_RD_THRESHOLD = 110;
 const GLICKO2_SCALE = 173.7178;
 const GLICKO2_TAU = 0.5;
 const GLICKO2_EPSILON = 0.000001;
@@ -53,11 +54,49 @@ class EloService {
 		const prePeriodDeviation = Math.sqrt(Math.pow(phi, 2) + Math.pow(newVolatility, 2) * Math.max(0, periodSeconds / (14 * 24 * 60 * 60)));
 		const newPhi = 1 / Math.sqrt(1 / Math.pow(prePeriodDeviation, 2) + 1 / variance);
 		const newMu = mu + Math.pow(newPhi, 2) * g * (actualScore - expected);
+		const newRd = Math.round(GLICKO2_SCALE * newPhi * 100) / 100;
 		return {
 			rating: Math.max(MIN_RATING, Math.round(1500 + GLICKO2_SCALE * newMu)),
-			ratingDeviation: Math.round(GLICKO2_SCALE * newPhi * 100) / 100,
+			ratingDeviation: newRd,
 			volatility: Math.round(newVolatility * 1000000) / 1000000,
 			expectedScore: expected,
+			variance,
+			isProvisional: newRd > PROVISIONAL_RD_THRESHOLD,
+		};
+	}
+
+	/**
+	 * Determine whether a player (or RD value) is provisional (RD > 110).
+	 * @param {number|object} playerOrRd
+	 * @returns {boolean}
+	 */
+	isProvisional(playerOrRd) {
+		const rd = typeof playerOrRd === "number"
+			? playerOrRd
+			: Number(playerOrRd?.ratingDeviation ?? playerOrRd?.rating_deviation ?? playerOrRd?.rd ?? 350);
+		return Number.isFinite(rd) ? rd > PROVISIONAL_RD_THRESHOLD : true;
+	}
+
+	/**
+	 * Calculate updated ratings and rating deviations for both players in a match.
+	 * @param {object} playerA
+	 * @param {object} playerB
+	 * @param {number|"white"|"black"|"draw"} outcome - 1 for A win, 0.5 for draw, 0 for B win
+	 * @param {number} [periodSeconds=0]
+	 * @returns {{ playerA: object, playerB: object }}
+	 */
+	calculateNewRatings(playerA, playerB, outcome, periodSeconds = 0) {
+		const scoreA = typeof outcome === "number"
+			? outcome
+			: outcome === "white" || outcome === "playerA"
+				? 1
+				: outcome === "black" || outcome === "playerB"
+					? 0
+					: 0.5;
+		const scoreB = 1 - scoreA;
+		return {
+			playerA: this.calculateGlicko2Rating(playerA, playerB, scoreA, periodSeconds),
+			playerB: this.calculateGlicko2Rating(playerB, playerA, scoreB, periodSeconds),
 		};
 	}
 

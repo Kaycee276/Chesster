@@ -35,6 +35,8 @@ export default function GameSettings({ hideFloating = false }: { hideFloating?: 
   const [localOpen, setLocalOpen] = useState(false);
   const soundPack = useThemeStore((s) => s.soundPack);
   const setSoundPack = useThemeStore((s) => s.setSoundPack);
+  const spatialAudioEnabled = useThemeStore((s) => s.spatialAudioEnabled);
+  const setSpatialAudioEnabled = useThemeStore((s) => s.setSpatialAudioEnabled);
   const dialogRef = useRef<HTMLDivElement>(null);
 
   const open = isSettingsOpen || localOpen;
@@ -207,6 +209,31 @@ export default function GameSettings({ hideFloating = false }: { hideFloating?: 
               >
                 <Play size={14} aria-hidden="true" /> Test sound
               </button>
+            </div>
+
+            <div className="flex flex-col gap-3 border-t border-(--border) pt-3">
+              <div className="flex items-center justify-between">
+                <div className="flex flex-col gap-1">
+                  <label className="text-sm font-semibold">Spatial 3D Audio</label>
+                  <p className="text-xs text-(--text-tertiary)">Stereo pan move sounds across board files</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSpatialAudioEnabled(!spatialAudioEnabled)}
+                  className={`relative flex h-6 w-11 rounded-full transition-colors ${
+                    spatialAudioEnabled ? "bg-(--accent-primary)" : "bg-(--bg-tertiary)"
+                  }`}
+                  role="switch"
+                  aria-checked={spatialAudioEnabled}
+                  aria-label="Toggle spatial 3D audio"
+                >
+                  <div
+                    className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow-md transition-transform ${
+                      spatialAudioEnabled ? "translate-x-5" : "translate-x-0.5"
+                    }`}
+                  />
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-col gap-3 border-t border-(--border) pt-3">

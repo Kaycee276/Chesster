@@ -23,10 +23,10 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           echo "Unauthorized assignment detected by @${ACTOR_LOGIN} on issue #${ISSUE_NUMBER} (assignee: @${ASSIGNEE_LOGIN})."
-          
+
           # Remove the unauthorized assignee
           gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --remove-assignee "$ASSIGNEE_LOGIN"
-          
+
           # Post explanatory maintainer comment
           COMMENT_BODY="⚠️ @${ASSIGNEE_LOGIN} Self-assignment is not permitted in Chesster. Issues can only be assigned directly by @Kaycee276.
 

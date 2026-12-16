@@ -134,6 +134,8 @@ interface ThemeState {
 	setMoveHighlightColor: (color: MoveHighlightColor) => void;
 	soundPack: SoundPack;
 	setSoundPack: (pack: SoundPack) => void;
+	spatialAudioEnabled: boolean;
+	setSpatialAudioEnabled: (enabled: boolean) => void;
 	isThemePickerOpen: boolean;
 	setBoardTheme: (key: BoardThemeKey) => void;
 	setPieceSet: (key: PieceSetKey) => void;
@@ -158,6 +160,8 @@ export const useThemeStore = create<ThemeState>()(
 				saveLegacySoundPack(pack);
 				set({ soundPack: pack });
 			},
+			spatialAudioEnabled: true,
+			setSpatialAudioEnabled: (enabled) => set({ spatialAudioEnabled: Boolean(enabled) }),
 			isThemePickerOpen: false,
 			setBoardTheme: (key) => {
 				applyBoardTheme(key);
@@ -185,6 +189,8 @@ export const useThemeStore = create<ThemeState>()(
 						? saved.colorMode : currentState.colorMode,
 					moveHighlightColor: normalizeMoveHighlightColor(saved.moveHighlightColor),
 					soundPack: isSoundPack(saved.soundPack) ? saved.soundPack : currentState.soundPack,
+					spatialAudioEnabled: typeof saved.spatialAudioEnabled === "boolean"
+						? saved.spatialAudioEnabled : currentState.spatialAudioEnabled,
 				};
 			},
 			partialize: (state) => ({
@@ -193,6 +199,7 @@ export const useThemeStore = create<ThemeState>()(
 				colorMode: state.colorMode,
 				moveHighlightColor: state.moveHighlightColor,
 				soundPack: state.soundPack,
+				spatialAudioEnabled: state.spatialAudioEnabled,
 			}),
 		},
 	),
