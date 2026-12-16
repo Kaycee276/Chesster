@@ -1,0 +1,112 @@
+name: Soroban Contracts Provenance & Reproducibility
+
+on:
+  pull_request:
+    branches: ["dev"]
+    paths:
+      - "contracts/soroban/**"
+      - ".github/workflows/contracts-provenance.yml"
+  push:
+    branches: ["dev", "master"]
+    tags: ["v*"]
+    paths:
+      - "contracts/soroban/**"
+      - ".github/workflows/contracts-provenance.yml"
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  reproducible-build:
+    name: Verify Deterministic WASM Build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout First Build Directory (build-a)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: build-a
+
+      - name: Checkout Second Build Directory (build-b)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: build-b
+
+      - name: Install Pinned Rust Toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.88.0"
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - name: Cache Cargo Dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: ./build-a/contracts/soroban
+
+      - name: Install Stellar CLI
+        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2.87.21
+        with:
+          tool: stellar-cli
+
+      - name: Build Reproducible WASM (build-a)
+        working-directory: build-a/contracts/soroban
+        run: ./scripts/build-reproducible.sh
+
+      - name: Build Reproducible WASM (build-b)
+        working-directory: build-b/contracts/soroban
+        run: ./scripts/build-reproducible.sh
+
+      - name: Verify Bit-for-Bit Reproducibility
+        run: |
+          HASH_A=$(awk '{print $1}' build-a/contracts/soroban/target/wasm32-unknown-unknown/release/escrow.wasm.sha256)
+          HASH_B=$(awk '{print $1}' build-b/contracts/soroban/target/wasm32-unknown-unknown/release/escrow.wasm.sha256)
+          echo "Raw WASM build-a: $HASH_A"
+          echo "Raw WASM build-b: $HASH_B"
+          if [ "$HASH_A" != "$HASH_B" ]; then
+            echo "Error: Non-deterministic raw WASM build detected!" >&2
+            exit 1
+          fi
+
+          if [ -f build-a/contracts/soroban/target/wasm32-unknown-unknown/release/escrow.optimized.wasm.sha256 ]; then
+            OPT_A=$(awk '{print $1}' build-a/contracts/soroban/target/wasm32-unknown-unknown/release/escrow.optimized.wasm.sha256)
+            OPT_B=$(awk '{print $1}' build-b/contracts/soroban/target/wasm32-unknown-unknown/release/escrow.optimized.wasm.sha256)
+            echo "Optimized WASM build-a: $OPT_A"
+            echo "Optimized WASM build-b: $OPT_B"
+            if [ "$OPT_A" != "$OPT_B" ]; then
+              echo "Error: Non-deterministic optimized WASM build detected!" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Stage Release Artifacts
+        run: |
+          mkdir -p artifacts
+          cp build-a/contracts/soroban/target/wasm32-unknown-unknown/release/escrow.wasm artifacts/
+          cp build-a/contracts/soroban/target/wasm32-unknown-unknown/release/escrow.wasm.sha256 artifacts/
+          if [ -f build-a/contracts/soroban/target/wasm32-unknown-unknown/release/escrow.optimized.wasm ]; then
+            cp build-a/contracts/soroban/target/wasm32-unknown-unknown/release/escrow.optimized.wasm artifacts/
+            cp build-a/contracts/soroban/target/wasm32-unknown-unknown/release/escrow.optimized.wasm.sha256 artifacts/
+          fi
+
+      - name: Upload WASM & Checksum Manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: soroban-escrow-wasm
+          path: artifacts/*
+
+      - name: Attest Build Provenance
+        if: ${{ github.event_name != 'pull_request' }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/escrow.wasm
+            artifacts/escrow.wasm.sha256
+            artifacts/escrow.optimized.wasm
+            artifacts/escrow.optimized.wasm.sha256

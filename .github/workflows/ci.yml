@@ -152,6 +152,40 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
 
+  dead-code-check:
+    name: Dead Code & Unused Dependencies (Knip)
+    needs: changes
+    if: ${{ needs.changes.outputs.frontend == 'true' || needs.changes.outputs.backend == 'true' || github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+          cache-dependency-path: "**/pnpm-lock.yaml"
+
+      - name: Install Root, Backend & Frontend Dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir backend install --frozen-lockfile
+          pnpm --dir frontend install --frozen-lockfile
+
+      - name: Run Knip Dead-Code & Dependency Check
+        run: pnpm run lint:dead-code
+
+      - name: Report Unused Exports (Advisory)
+        if: github.event_name == 'pull_request'
+        run: pnpm exec knip --exports || echo "::notice::Knip detected unused exports in workspace"
+
   contracts-ci:
     name: Soroban Contracts CI & Coverage
     needs: changes
