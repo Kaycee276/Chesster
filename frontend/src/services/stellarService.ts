@@ -1,4 +1,4 @@
-import { rpc, TransactionBuilder, Networks, Contract, nativeToScVal, Transaction } from "@stellar/stellar-sdk";
+import { rpc, TransactionBuilder, Networks, Contract, nativeToScVal, scValToNative, Transaction, Account, Keypair, xdr } from "@stellar/stellar-sdk";
 import { signTransactionWithWalletKit } from "./walletKit";
 import { useToastStore } from "../store/toastStore";
 
@@ -327,3 +327,207 @@ export async function depositXLM(fnName: "create_match" | "join_match", gameCode
         throw error;
     }
 }
+
+// ── Spectator side betting (Issue #896) ─────────────────────────────────────
+
+/** 1 XLM / SAC unit = 10,000,000 stroops. */
+export const STROOPS_PER_UNIT = 10_000_000n;
+
+/** Mirrors the contract's `SideBetOutcome` enum. */
+export type SideBetOutcome = "open" | "white_won" | "black_won" | "refund";
+
+const OUTCOME_BY_INDEX: SideBetOutcome[] = ["open", "white_won", "black_won", "refund"];
+
+export interface SidePoolSnapshot {
+  /** Total stroops staked on White. */
+  whitePool: bigint;
+  /** Total stroops staked on Black. */
+  blackPool: bigint;
+  /** True once the coordinator closed betting (or the match is no longer live). */
+  bettingClosed: boolean;
+  /** Settlement state of the pool. */
+  outcome: SideBetOutcome;
+  /** Protocol fee charged on the losing pool, in basis points. */
+  feeBps: number;
+}
+
+/** The caller's unclaimed stake on each side of a match. */
+export interface SideBetStake {
+  white: bigint;
+  black: bigint;
+}
+
+function toBigInt(value: unknown): bigint {
+  if (typeof value === "bigint") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return BigInt(Math.trunc(value));
+  if (typeof value === "string" && /^-?\d+$/.test(value)) return BigInt(value);
+  return 0n;
+}
+
+function parseOutcome(value: unknown): SideBetOutcome {
+  if (typeof value === "number") return OUTCOME_BY_INDEX[value] ?? "open";
+  if (Array.isArray(value) && typeof value[0] === "string") return parseOutcome(value[0]);
+  const name = String(value ?? "").toLowerCase();
+  if (name.includes("white")) return "white_won";
+  if (name.includes("black")) return "black_won";
+  if (name.includes("refund")) return "refund";
+  return "open";
+}
+
+/** Converts a human amount ("1.5") to stroops, rejecting non-positive input. */
+export function toStroops(amount: string): bigint {
+  const trimmed = amount.trim();
+  if (!/^\d+(\.\d{1,7})?$/.test(trimmed)) throw new Error("Enter a valid amount (up to 7 decimals)");
+  const [whole, fraction = ""] = trimmed.split(".");
+  const stroops = BigInt(whole) * STROOPS_PER_UNIT + BigInt(fraction.padEnd(7, "0"));
+  if (stroops <= 0n) throw new Error("Amount must be greater than zero");
+  return stroops;
+}
+
+/** Formats stroops as a human amount with up to 7 decimals. */
+export function formatStroops(stroops: bigint): string {
+  const negative = stroops < 0n;
+  const abs = negative ? -stroops : stroops;
+  const whole = abs / STROOPS_PER_UNIT;
+  const fraction = (abs % STROOPS_PER_UNIT).toString().padStart(7, "0").replace(/0+$/, "");
+  return `${negative ? "-" : ""}${whole}${fraction ? `.${fraction}` : ""}`;
+}
+
+/**
+ * Implied decimal payout multiplier for backing one side, before fees:
+ * total pool / side pool. Returns null when nobody backed that side yet.
+ */
+export function impliedMultiplier(sidePool: bigint, otherPool: bigint): number | null {
+  if (sidePool <= 0n) return null;
+  return Number(sidePool + otherPool) / Number(sidePool);
+}
+
+/** Simulates a read-only contract call and returns its decoded native value. */
+async function simulateEscrowRead(method: string, args: xdr.ScVal[], sourceAddress?: string): Promise<unknown> {
+  const escrowAddress = getEscrowAddress();
+  if (!escrowAddress) throw new Error("Escrow contract address not configured");
+  // Simulation never submits, so any well-formed source account works.
+  const source = new Account(sourceAddress || Keypair.random().publicKey(), "0");
+  const tx = new TransactionBuilder(source, { fee: "100", networkPassphrase: NETWORK_PASSPHRASE })
+    .addOperation(new Contract(escrowAddress).call(method, ...args))
+    .setTimeout(30)
+    .build();
+  const sim = await server.simulateTransaction(tx);
+  if (rpc.Api.isSimulationError(sim)) throw new Error(sim.error);
+  const retval = (sim as rpc.Api.SimulateTransactionSuccessResponse).result?.retval;
+  return retval ? scValToNative(retval) : null;
+}
+
+/**
+ * Reads a match's live side-bet pool. Uses the current `SideBetLedger`
+ * (totals + outcome) and falls back to `get_side_pool` for legacy pools
+ * created before the ledger upgrade.
+ */
+export async function getSidePool(gameCode: string): Promise<SidePoolSnapshot> {
+  const codeArg = nativeToScVal(gameCode, { type: "string" });
+  const [ledger, summary] = await Promise.all([
+    simulateEscrowRead("get_side_bet_ledger", [codeArg]).catch(() => null),
+    simulateEscrowRead("get_match_side_bet_summary", [codeArg]).catch(() => null),
+  ]);
+
+  const l = (ledger ?? null) as Record<string, unknown> | null;
+  const s = (summary ?? null) as Record<string, unknown> | null;
+  if (l || s) {
+    return {
+      whitePool: toBigInt(l?.total_white_bets ?? s?.total_white_bets),
+      blackPool: toBigInt(l?.total_black_bets ?? s?.total_black_bets),
+      bettingClosed: Boolean(l?.betting_closed ?? s?.betting_closed),
+      outcome: parseOutcome(l?.outcome),
+      feeBps: Number(s?.fee_bps ?? 0),
+    };
+  }
+
+  const legacy = (await simulateEscrowRead("get_side_pool", [codeArg])) as Record<string, unknown> | null;
+  return {
+    whitePool: toBigInt(legacy?.total_player1_side_staked),
+    blackPool: toBigInt(legacy?.total_player2_side_staked),
+    bettingClosed: false,
+    outcome: "open",
+    feeBps: 0,
+  };
+}
+
+/** Reads the caller's unclaimed stake on each side of a match. */
+export async function getSideBetStake(gameCode: string, bettor: string): Promise<SideBetStake> {
+  assertValidPublicKey(bettor);
+  // `PlayerColor` is an integer contract enum: White = 0, Black = 1.
+  const read = (color: 0 | 1) =>
+    simulateEscrowRead(
+      "get_side_bet_stake",
+      [
+        nativeToScVal(gameCode, { type: "string" }),
+        nativeToScVal(bettor, { type: "address" }),
+        xdr.ScVal.scvU32(color),
+      ],
+      bettor,
+    ).catch(() => 0n);
+  const [white, black] = await Promise.all([read(0), read(1)]);
+  return { white: toBigInt(white), black: toBigInt(black) };
+}
+
+async function buildPreparedEscrowTx(publicKey: string, method: string, args: xdr.ScVal[]): Promise<Transaction> {
+  const escrowAddress = getEscrowAddress();
+  if (!escrowAddress) throw new Error("Escrow contract address not configured");
+  const account = await server.getAccount(publicKey);
+  const tx = new TransactionBuilder(account, { fee: "10000", networkPassphrase: NETWORK_PASSPHRASE })
+    .addOperation(new Contract(escrowAddress).call(method, ...args))
+    .setTimeout(30)
+    .build();
+  return server.prepareTransaction(tx);
+}
+
+/** Builds (and simulates/prepares) a `place_side_bet` transaction for wallet signing. */
+export async function buildPlaceSideBetTx(params: {
+  gameCode: string;
+  bettor: string;
+  chosenPlayer: string;
+  token: string;
+  amountStroops: bigint;
+}): Promise<Transaction> {
+  assertValidPublicKey(params.bettor);
+  if (params.amountStroops <= 0n) throw new Error("Amount must be greater than zero");
+  return buildPreparedEscrowTx(params.bettor, "place_side_bet", [
+    nativeToScVal(params.gameCode, { type: "string" }),
+    nativeToScVal(params.bettor, { type: "address" }),
+    nativeToScVal(params.chosenPlayer, { type: "address" }),
+    nativeToScVal(params.token, { type: "address" }),
+    nativeToScVal(params.amountStroops, { type: "i128" }),
+  ]);
+}
+
+/** Builds a `claim_side_bet` transaction (pays winnings, or refunds on a refund outcome). */
+export async function buildClaimSideBetTx(gameCode: string, bettor: string): Promise<Transaction> {
+  assertValidPublicKey(bettor);
+  return buildPreparedEscrowTx(bettor, "claim_side_bet", [
+    nativeToScVal(gameCode, { type: "string" }),
+    nativeToScVal(bettor, { type: "address" }),
+  ]);
+}
+
+/** Signs a prepared transaction with the connected wallet, submits it and waits for the result. */
+export async function signAndSubmitEscrowTx(prepared: Transaction, publicKey: string): Promise<string> {
+  const signedXdr = await signTransactionWithWalletKit(prepared.toXDR(), publicKey, NETWORK_PASSPHRASE);
+  const sendResponse = await server.sendTransaction(
+    TransactionBuilder.fromXDR(signedXdr, NETWORK_PASSPHRASE) as unknown as Transaction,
+  );
+  if (sendResponse.status !== "PENDING") {
+    throw new Error(`Transaction failed: ${sendResponse.status}`);
+  }
+  let txResponse = await server.getTransaction(sendResponse.hash);
+  for (let attempt = 0; txResponse.status === "NOT_FOUND" && attempt < 30; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    txResponse = await server.getTransaction(sendResponse.hash);
+  }
+  if (txResponse.status !== "SUCCESS") {
+    throw new Error(`Transaction failed: ${txResponse.status}`);
+  }
+  return sendResponse.hash;
+}
+
+/** Default native XLM Stellar Asset Contract on testnet, used when a match has no token set. */
+export const NATIVE_TOKEN_CONTRACT = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";

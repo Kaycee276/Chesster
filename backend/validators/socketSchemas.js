@@ -41,6 +41,25 @@ const MakeMoveSchema = z.object({
   message: "Either move string or from/to coordinates must be provided",
 });
 
+// Premove square: algebraic ("e4") or engine [row, col] with row 0 = rank 8.
+const PremoveSquareSchema = z.union([
+  z.string().regex(/^[a-h][1-8]$/, "Square must be algebraic, e.g. e4"),
+  z.tuple([z.number().int().min(0).max(7), z.number().int().min(0).max(7)]),
+]);
+
+// Server-authoritative premove registration (Issue #890)
+const RegisterPremoveSchema = z.object({
+  gameCode: z.string().min(1).max(100),
+  from: PremoveSquareSchema,
+  to: PremoveSquareSchema,
+  promotion: z.enum(["q", "r", "b", "n", "Q", "R", "B", "N"]).optional().nullable(),
+}).strict();
+
+// Explicit premove cancellation (Issue #890)
+const CancelPremoveSchema = z.object({
+  gameCode: z.string().min(1).max(100),
+}).strict();
+
 // Chat message payload with 500-character cap
 const SendChatSchema = z.object({
   gameCode: z.string().min(1).max(100).optional(),
@@ -175,6 +194,9 @@ function validateSocketPayload(schema, handler) {
 
 module.exports = {
   MakeMoveSchema,
+  PremoveSquareSchema,
+  RegisterPremoveSchema,
+  CancelPremoveSchema,
   FocusLossEventSchema,
   FocusTelemetrySchema,
   MAX_FOCUS_LOSS_EVENTS,

@@ -9,6 +9,8 @@ import { socketService, type SpectatorPresence, type SpectatorReaction } from ".
 import SpectatorListModal from "../components/SpectatorListModal";
 import type { GameState } from "../types/game";
 import { useDelayedBroadcast, type SpectatorTimerSync } from "../hooks/useDelayedBroadcast";
+import { useSpectatorAnnouncements } from "../hooks/useBoardAnnouncements";
+import SideBetPanel from "../components/SideBetPanel";
 
 type Orientation = "white" | "black";
 
@@ -166,6 +168,9 @@ export default function SpectatorPage() {
   // The viewer is always watching, so the count never drops below one.
   const spectatorCount = Math.max(spectators.length, 1);
   const [reactions, setReactions] = useState<SpectatorReaction[]>([]);
+  // Screen-reader narration of released moves, checks and results (Issue #894).
+  const latestMoveText = moveHistory.length > 0 ? moveHistory[moveHistory.length - 1].text : null;
+  const announcement = useSpectatorAnnouncements(delayedGame, latestMoveText);
 
   const fen = useMemo(() => gameLoaded ? toEngineFen(board, turn) : null, [board, turn, gameLoaded]);
   const { evaluation: engineEvaluation, status: engineStatus } =
@@ -291,6 +296,9 @@ export default function SpectatorPage() {
 
   return (
     <div className="min-h-screen bg-(--bg) flex flex-col">
+      <div className="sr-only" aria-live="polite" aria-atomic="true" data-testid="spectator-move-announcer">
+        {announcement}
+      </div>
       {/* Header */}
       <div className="shrink-0 flex items-center justify-between px-4 py-3 bg-(--bg-secondary) border-b border-(--border)">
         <div className="flex items-center gap-2">
@@ -378,6 +386,16 @@ export default function SpectatorPage() {
             {gameCode && <ReactionFloatingBar gameCode={gameCode} />}
           </div>
         </div>
+
+        {gameCode && delayedGame && Boolean(delayedGame.wager_amount) && (
+          <SideBetPanel
+            gameCode={gameCode}
+            whiteAddress={delayedGame.player_white_address}
+            blackAddress={delayedGame.player_black_address}
+            tokenAddress={delayedGame.token_address}
+            gameStatus={delayedGame.status}
+          />
+        )}
 
         {/* Move list */}
         <div className="hidden md:flex flex-col w-48 bg-(--bg-secondary) border border-(--border) rounded-xl p-3 gap-2 h-full max-h-[80vh]">

@@ -268,6 +268,29 @@ model EscrowSettlementLedger {
   @@map("escrow_settlement_ledger")
 }
 
+/// Durable fallback for the Soroban event indexer ledger cursor (Issue #889).
+model SorobanIndexerCursor {
+  id           String   @id @db.VarChar(64)
+  last_ledger  Int      @default(0)
+  paging_token String?
+  updated_at   DateTime @default(now()) @db.Timestamptz(6)
+
+  @@map("soroban_indexer_cursor")
+}
+
+/// Contract events already applied by the indexer; guarantees idempotency (Issue #889).
+model SorobanIndexedEvent {
+  event_id     String   @id @db.VarChar(128)
+  event_type   String   @db.VarChar(48)
+  match_id     String?  @db.VarChar(64)
+  ledger       Int
+  tx_hash      String?
+  processed_at DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([match_id], map: "idx_soroban_indexed_events_match")
+  @@map("soroban_indexed_events")
+}
+
 model PlayerFlag {
   id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   player_address String    @db.VarChar(255)
