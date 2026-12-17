@@ -80,3 +80,71 @@ describe("offline bot play", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Storage unavailable");
   });
 });
+
+describe("offline bot play as Black and resignation (Issue #893)", () => {
+  it("lets the human choose Black, flips the board, and asks Stockfish for the opening move", async () => {
+    const view = mount();
+    fireEvent.click(screen.getByRole("radio", { name: "Play Black" }));
+
+    expect(screen.getByRole("radio", { name: "Play Black" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("status")).toHaveTextContent(/Stockfish is thinking/i);
+    // Stockfish is asked to evaluate the start position on turn 1.
+    expect(evaluate).toHaveBeenLastCalledWith(new Chess().fen(), expect.objectContaining({ depth: 8 }));
+
+    // Board is flipped: the first cell is h1 and the last is a8.
+    const cells = screen.getAllByRole("gridcell");
+    expect(cells[0]).toHaveAttribute("data-square", "h1");
+    expect(cells[63]).toHaveAttribute("data-square", "a8");
+
+    const start = new Chess();
+    evaluate.mockReturnValue({
+      status: "ready",
+      evaluation: { fen: start.fen(), final: true, bestMove: "e2e4" },
+      variations: [],
+    });
+    await act(async () => { view.rerender(<MemoryRouter><OfflineBotGame /></MemoryRouter>); });
+    expect(screen.getByRole("status")).toHaveTextContent(/Stockfish played e4/i);
+    evaluate.mockReturnValue({ status: "ready", evaluation: null, variations: [] });
+
+    // The human (Black) can now move a black piece, but not a white one.
+    fireEvent.click(screen.getByRole("gridcell", { name: /White Pawn on d2/i }));
+    expect(screen.getByRole("gridcell", { name: /White Pawn on d2/i })).toHaveAttribute("aria-selected", "false");
+    fireEvent.click(screen.getByRole("gridcell", { name: /Black Pawn on e7/i }));
+    fireEvent.click(screen.getByRole("gridcell", { name: /e5, empty, legal destination/i }));
+    expect(screen.getByRole("gridcell", { name: /Black Pawn on e5/i })).toBeInTheDocument();
+  });
+
+  it("flips arrow-key navigation when playing Black", () => {
+    mount();
+    fireEvent.click(screen.getByRole("radio", { name: "Play Black" }));
+    const e7 = screen.getByRole("gridcell", { name: /Black Pawn on e7/i });
+    e7.focus();
+    fireEvent.keyDown(e7, { key: "ArrowUp" });
+    expect(screen.getByRole("gridcell", { name: /e6, empty/i })).toHaveFocus();
+  });
+
+  it("records a resignation as a loss and saves the resigned result as White", async () => {
+    mount();
+    fireEvent.click(screen.getByRole("gridcell", { name: /White Pawn on e2/i }));
+    fireEvent.click(screen.getByRole("gridcell", { name: /e4, empty, legal destination/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Resign" }));
+
+    expect(screen.getByRole("status")).toHaveTextContent(/You resigned\. Stockfish wins \(0-1\)/);
+    expect(screen.getByRole("button", { name: "Resign" })).toBeDisabled();
+
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Save replay" })); });
+    expect(saveGame).toHaveBeenCalledWith(expect.objectContaining({
+      whitePlayer: "You", blackPlayer: "Stockfish", result: "0-1", pgn: expect.stringContaining("White resigned"),
+    }));
+  });
+
+  it("saves a Black resignation as 1-0 with Stockfish as White", async () => {
+    mount();
+    fireEvent.click(screen.getByRole("radio", { name: "Play Black" }));
+    fireEvent.click(screen.getByRole("button", { name: "Resign" }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Save replay" })); });
+    expect(saveGame).toHaveBeenCalledWith(expect.objectContaining({
+      whitePlayer: "Stockfish", blackPlayer: "You", result: "1-0",
+    }));
+  });
+});

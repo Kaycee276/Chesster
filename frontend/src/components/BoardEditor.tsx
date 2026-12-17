@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
-import { Eraser, RotateCcw, Trash2, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Eraser, RotateCcw, Trash2, X } from "lucide-react";
 import {
   buildFen,
   parseFen,
   validateFenPosition,
   type ParsedFen,
 } from "../utils/chessUtils";
+import { POSITION_PRESETS, START_FEN } from "../utils/boardPresets";
 
-const START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
 const PIECE_SYMBOLS: Record<string, string> = {
   K: "♔",
@@ -207,15 +207,23 @@ export function BoardEditor({ initialFen, onApply, onClose }: BoardEditorProps) 
     setSelectedPiece(null);
   };
 
-  const handleReset = () => {
-    const start = parseFen(START_FEN);
-    setBoard(start.board.map((row) => [...row]));
-    setTurn(start.turn);
-    setCastling(castlingFromString(start.castling));
-    setEnPassant(start.enPassant);
-    setHalfmoveClock(start.halfmoveClock);
+  const loadPosition = (positionFen: string) => {
+    const position = parseFen(positionFen);
+    setBoard(position.board.map((row) => [...row]));
+    setTurn(position.turn);
+    // Replace castling rights wholesale so a preset never inherits stale rights.
+    setCastling(castlingFromString(position.castling === "-" ? "" : position.castling));
+    setEnPassant(position.enPassant === "-" ? "" : position.enPassant);
+    setHalfmoveClock(position.halfmoveClock);
     setSelectedPiece(null);
   };
+
+  const handleReset = () => loadPosition(START_FEN);
+
+  // Placement, side to move and castling identify a preset position.
+  const positionKey = (value: string) => value.trim().split(/\s+/).slice(0, 3).join(" ");
+  const activePresetId =
+    POSITION_PRESETS.find((preset) => positionKey(preset.fen) === positionKey(fen))?.id ?? null;
 
   const toggleCastling = (right: keyof CastlingRights) => {
     setCastling((prev) => ({ ...prev, [right]: !prev[right] }));
@@ -273,6 +281,34 @@ export function BoardEditor({ initialFen, onApply, onClose }: BoardEditorProps) 
           >
             <X size={18} />
           </button>
+        </div>
+
+        <div className="mb-3">
+          <p
+            id="board-editor-presets-label"
+            className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-(--text-tertiary)"
+          >
+            Presets
+          </p>
+          <div role="group" aria-labelledby="board-editor-presets-label" className="flex flex-wrap gap-1.5">
+            {POSITION_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                data-testid={`editor-preset-${preset.id}`}
+                onClick={() => loadPosition(preset.fen)}
+                aria-pressed={activePresetId === preset.id}
+                title={preset.description}
+                className={`rounded-full border px-3 py-1 text-[11px] font-semibold transition-colors ${
+                  activePresetId === preset.id
+                    ? "border-(--accent-primary) bg-(--accent-primary)/20"
+                    : "border-(--border) bg-(--bg) hover:border-(--accent-primary)/60"
+                }`}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="flex flex-col gap-4 md:flex-row">
@@ -481,11 +517,25 @@ export function BoardEditor({ initialFen, onApply, onClose }: BoardEditorProps) 
             </div>
 
             {validation.valid ? (
-              <p className="text-[11px] font-semibold text-green-500">Position is valid</p>
-            ) : (
-              <p role="alert" className="text-[11px] font-semibold text-red-400">
-                {validation.error}
+              <p
+                role="status"
+                className="flex items-center gap-1.5 text-[11px] font-semibold text-green-500"
+              >
+                <CheckCircle2 size={13} aria-hidden="true" /> Position is valid
               </p>
+            ) : (
+              <div
+                role="alert"
+                id="board-editor-validation-error"
+                data-testid="board-editor-validation-banner"
+                className="flex items-start gap-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-[11px] font-semibold text-red-400"
+              >
+                <AlertTriangle size={14} className="mt-px shrink-0" aria-hidden="true" />
+                <span>
+                  <span className="sr-only">Illegal position: </span>
+                  {validation.error}
+                </span>
+              </div>
             )}
           </div>
         </div>
@@ -517,8 +567,12 @@ export function BoardEditor({ initialFen, onApply, onClose }: BoardEditorProps) 
             </button>
             <button
               type="button"
-              onClick={() => onApply(fen)}
+              onClick={() => {
+                if (validation.valid) onApply(fen);
+              }}
               disabled={!validation.valid}
+              aria-describedby={validation.valid ? undefined : "board-editor-validation-error"}
+              title={validation.valid ? undefined : validation.error}
               className="rounded-lg bg-(--accent-dark) px-4 py-1.5 text-xs font-bold text-white transition-colors hover:bg-(--accent-primary) disabled:cursor-not-allowed disabled:opacity-40"
             >
               Apply Position

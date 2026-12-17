@@ -90,6 +90,23 @@ export function getPieceSvgDataUri(key: string, code: string): string {
 	return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(markup)}`;
 }
 
+const PIECE_NAMES: Record<string, string> = { k: "king", q: "queen", r: "rook", b: "bishop", n: "knight", p: "pawn" };
+
+/** Accessible name for a piece code, e.g. "White knight" for "N". Empty for unknown codes. */
+export function getPieceAltText(code: string): string {
+	const name = PIECE_NAMES[code.toLowerCase()];
+	if (!name) return "";
+	return `${code === code.toUpperCase() ? "White" : "Black"} ${name}`;
+}
+
+/**
+ * SVG asset URL for a piece in the given theme (Issue #891). Alias of
+ * getPieceSvgDataUri so board renderers share one asset source.
+ */
+export function getPieceAssetUrl(key: string, code: string): string {
+	return getPieceSvgDataUri(key, code);
+}
+
 /**
  * Returns the 2x2 preview glyphs for a piece set. Results are memoized per set,
  * so repeatedly rendering the theme picker does not rebuild the grid.
