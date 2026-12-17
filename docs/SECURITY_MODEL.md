@@ -406,3 +406,7 @@ can decide whether to address them; none of them is changed by this document.
 
 Values are defined at the top of `contracts/soroban/contracts/escrow/src/lib.rs`.
 When a constant changes, update this table in the same pull request.
+# Release software bills of materials
+
+Release tags publish CycloneDX 1.5 JSON SBOMs for the frontend, backend, and Soroban contracts. Download the three `sbom-*.cdx.json` files and `sbom-SHA256SUMS.txt` from the GitHub Release, then verify them with `sha256sum -c sbom-SHA256SUMS.txt`. Workflow-dispatch runs retain the same files as a `release-sboms` artifact.
+
