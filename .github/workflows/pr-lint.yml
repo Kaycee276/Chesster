@@ -14,6 +14,10 @@ on:
     paths:
       - ".github/workflows/**"
       - ".yamllint.yml"
+      - "**/*.md"
+      - "docs/**"
+      - "backend/docs/**"
+      - "scripts/check-markdown-links.mjs"
 
 permissions:
   pull-requests: read
@@ -69,3 +73,29 @@ jobs:
         run: |
           pip install yamllint
           yamllint -c .yamllint.yml .github/workflows/
+
+  docs-lint:
+    name: Check Documentation Formatting and Links
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: pnpm
+
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check Markdown Formatting
+        run: pnpm exec prettier --check "**/*.md"
+
+      - name: Validate Relative Markdown Links
+        run: node scripts/check-markdown-links.mjs

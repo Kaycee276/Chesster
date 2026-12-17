@@ -10,5 +10,13 @@ module.exports = {
     '!**/database/**',
     '!jest.config.js'
   ],
-  coverageReporters: ['text', 'lcov', 'clover']
+  coverageReporters: ['text', 'lcov', 'clover', 'json-summary'],
+  coverageThreshold: {
+    global: {
+      statements: 20,
+      branches: 10,
+      functions: 15,
+      lines: 20
+    }
+  }
 };
