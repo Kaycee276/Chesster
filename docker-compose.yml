@@ -19,6 +19,21 @@ services:
       timeout: 5s
       retries: 5
 
+  redis:
+    image: redis:7-alpine
+    container_name: chesster-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   backend:
     build:
       context: ./backend
@@ -30,6 +45,7 @@ services:
       NODE_ENV: development
       CORS_ORIGIN: "http://localhost:3090"
       DATABASE_URL: "postgresql://chesster_user:chesster_password@postgres:5432/chesster_db"
+      REDIS_URL: "redis://redis:6379"
     ports:
       - "3001:3001"
     healthcheck:
@@ -50,6 +66,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
 
   frontend:
     build:
@@ -69,4 +87,6 @@ services:
 
 volumes:
   postgres_data:
+    driver: local
+  redis_data:
     driver: local
