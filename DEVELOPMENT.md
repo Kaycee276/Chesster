@@ -243,27 +243,34 @@ You can generate a token at [GitHub Settings → Developer settings → Personal
 ### Usage
 
 ```bash
-# Check default branches (master, dev)
+# Check default branches (dev, main)
 npm run verify:branch-protection
 
 # Check specific branches
-npm run verify:branch-protection -- --branch master,main,dev
+npm run verify:branch-protection -- --branches dev,main
+
+# Emit the structured audit report as JSON
+npm run verify:branch-protection -- --branches dev,main --json
 
 # Override repository (if not auto-detected from git remote)
 npm run verify:branch-protection -- --repo owner/repo
 
 # Combine flags
-npm run verify:branch-protection -- --branch master,dev --repo owner/repo
+npm run verify:branch-protection -- --branches dev,main --repo owner/repo
 ```
 
 ### What It Checks
 
 | Check | Description |
 | --- | --- |
-| **PR reviews required** | Verifies at least 1 approving review is required |
+| **Protection configured** | Verifies classic branch protection or an active repository ruleset covers the branch |
+| **PR reviews required** | Verifies at least 1 approving review for `dev` and 2 for `main` |
+| **Conversation resolution** | Verifies required review thread resolution for `main` |
 | **Status checks required** | Verifies CI status checks are configured |
+| **Status checks match workflows** | Cross-checks required contexts against job ids/names in `.github/workflows/*.yml` |
 | **Branch up-to-date** | Verifies branch must be up to date before merging |
-| **Admin enforcement** | Reports whether admin bypass is disabled (informational) |
+| **Force pushes disabled** | Verifies force pushes are not allowed |
+| **Admin enforcement** | Verifies admin bypass is disabled |
 
 ### Example Output
 
