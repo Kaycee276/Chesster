@@ -121,13 +121,22 @@ function moveRecordToReplayed(m: MoveRecord, index: number): ReplayedMove {
   };
 }
 
-export default function AnalysisPage() {
+interface AnalysisPageProps {
+  initialFen?: string | null;
+  initialGameCode?: string | null;
+}
+
+export default function AnalysisPage({ initialFen = null, initialGameCode = null }: AnalysisPageProps = {}) {
   const navigate = useNavigate();
   const { addToast } = useToastStore();
 
   const [tree, setTree] = useState<VariationTree>(() => createRootNode());
   const [activeNodeId, setActiveNodeId] = useState(ROOT_NODE_ID);
   const [headers, setHeaders] = useState<Record<string, string>>({});
+  const [moves, setMoves] = useState<ReplayedMove[]>([]);
+  const [headers, setHeaders] = useState<Record<string, string>>((): Record<string, string> =>
+    initialFen ? { Event: "Puzzle review" } : {}
+  );
   const [result, setResult] = useState("*");
   const [isPlaying, setIsPlaying] = useState(false);
   const [selectedSquare, setSelectedSquare] = useState<[number, number] | null>(null);
@@ -144,9 +153,17 @@ export default function AnalysisPage() {
     board: string[][];
     turn: "white" | "black";
     fen: string;
-  } | null>(null);
+  } | null>(() => {
+    if (!initialFen) return null;
+    try {
+      const parsed = parseFen(initialFen);
+      return { board: parsed.board, turn: parsed.turn, fen: initialFen };
+    } catch {
+      return null;
+    }
+  });
   const [pgnInput, setPgnInput] = useState("");
-  const [matchIdInput, setMatchIdInput] = useState("");
+  const [matchIdInput, setMatchIdInput] = useState(initialGameCode ?? "");
   const [loadingMatch, setLoadingMatch] = useState(false);
 
   // ── PGN drag-and-drop upload (#318) ──────────────────────────────
@@ -633,8 +650,8 @@ export default function AnalysisPage() {
   }, [readFileAsGames]);
 
   // ── Match ID loader ─────────────────────────────────────────────────────
-  const handleLoadMatch = async () => {
-    const code = matchIdInput.trim();
+  const loadMatchByCode = useCallback(async (rawCode: string) => {
+    const code = rawCode.trim();
     if (!code) return;
     setLoadingMatch(true);
     try {
@@ -654,13 +671,25 @@ export default function AnalysisPage() {
       setActiveNodeId(ROOT_NODE_ID);
       setSelectedSquare(null);
       setCustomStart(null);
+      setMatchIdInput(code);
       addToast(`Loaded ${records.length} moves from match ${code}`, "success");
     } catch {
       addToast("Failed to load that match", "error");
     } finally {
       setLoadingMatch(false);
     }
-  };
+  }, [addToast]);
+
+  useEffect(() => {
+    if (!initialGameCode) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (active) void loadMatchByCode(initialGameCode);
+    });
+    return () => {
+      active = false;
+    };
+  }, [initialGameCode, loadMatchByCode]);
 
   const mainlineIndexByNodeId = useMemo(
     () => new Map(mainlineNodes.map((node, index) => [node.id, index])),
@@ -812,12 +841,12 @@ export default function AnalysisPage() {
             <input
               value={matchIdInput}
               onChange={(e) => setMatchIdInput(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleLoadMatch()}
+              onKeyDown={(e) => e.key === "Enter" && void loadMatchByCode(matchIdInput)}
               placeholder="Match"
               className="w-16 xs:w-20 sm:w-24 bg-(--bg) border border-(--border) rounded-lg px-2 py-1.5 text-xs focus:outline-none focus:border-(--accent-primary)/60"
             />
             <button
-              onClick={handleLoadMatch}
+              onClick={() => void loadMatchByCode(matchIdInput)}
               disabled={loadingMatch || !matchIdInput.trim()}
               className="px-2 sm:px-2.5 py-1.5 rounded-lg bg-(--bg) border border-(--border) hover:border-(--accent-primary)/60 disabled:opacity-40 text-xs font-semibold transition-colors"
             >

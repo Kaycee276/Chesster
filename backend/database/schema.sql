@@ -145,3 +145,83 @@ CREATE POLICY "Allow all operations on users" ON users FOR ALL USING (true);
 -- Migration: undo/takeback request support (feat #54)
 ALTER TABLE games ADD COLUMN IF NOT EXISTS undo_request VARCHAR(10);
 ALTER TABLE games ADD COLUMN IF NOT EXISTS undo_request_at TIMESTAMP WITH TIME ZONE;
+
+-- Migration 037: player achievement definitions and unlocks
+CREATE TABLE IF NOT EXISTS achievement_definitions (
+  key VARCHAR(64) PRIMARY KEY,
+  title VARCHAR(120) NOT NULL,
+  description TEXT NOT NULL,
+  category VARCHAR(32) NOT NULL,
+  tier VARCHAR(20) NOT NULL,
+  xp_reward INTEGER NOT NULL DEFAULT 0 CHECK (xp_reward >= 0),
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS player_achievements (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  wallet_address VARCHAR(255) NOT NULL,
+  achievement_key VARCHAR(64) NOT NULL REFERENCES achievement_definitions(key) ON DELETE RESTRICT,
+  source_game_id UUID REFERENCES games(id) ON DELETE SET NULL,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  unlocked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (wallet_address, achievement_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_player_achievements_wallet_unlocked
+  ON player_achievements (wallet_address, unlocked_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_player_achievements_achievement_key
+  ON player_achievements (achievement_key);
+
+CREATE INDEX IF NOT EXISTS idx_player_achievements_source_game
+  ON player_achievements (source_game_id)
+  WHERE source_game_id IS NOT NULL;
+
+-- Migration 036: hot operational partial indexes
+-- Guarded so this base schema remains runnable before later migrations add the
+-- referenced tables and columns; re-running it after migrations is idempotent.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'games'
+      AND column_name = 'deleted_at'
+  ) THEN
+    CREATE INDEX IF NOT EXISTS idx_games_open_lobbies
+      ON games (created_at DESC)
+      WHERE status = 'waiting' AND deleted_at IS NULL;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'games'
+      AND column_name = 'escrow_refund_status'
+  ) THEN
+    CREATE INDEX IF NOT EXISTS idx_games_pending_escrow_refund
+      ON games (updated_at ASC)
+      WHERE escrow_refund_status IN ('none', 'failed') AND wager_amount > 0;
+  END IF;
+
+  IF to_regclass('public.player_flags') IS NOT NULL THEN
+    CREATE INDEX IF NOT EXISTS idx_player_flags_pending_review
+      ON player_flags (anomaly_score DESC, created_at ASC)
+      WHERE status = 'pending';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'webhook_dead_letter_queue'
+      AND column_name = 'next_retry_at'
+  ) THEN
+    CREATE INDEX IF NOT EXISTS idx_webhook_dlq_pending_retry
+      ON webhook_dead_letter_queue (next_retry_at ASC)
+      WHERE status = 'pending';
+  END IF;
+END $$;

@@ -69,6 +69,10 @@ pub const MAX_GAME_CODE_LEN: u32 = 32;
 pub const MAX_REFERRAL_SHARE_BPS: u32 = 2_000;
 /// Maximum number of token addresses swept in a single `sweep_protocol_fees` call (Issue #827).
 pub const MAX_SWEEP_TOKENS: u32 = 10;
+/// Duration (in seconds) of a player's daily wager volume cap window (Issue #878).
+pub const DAILY_WAGER_CAP_WINDOW_SECS: u64 = 86_400;
+/// Cooldown (in seconds) before a daily wager cap increase or removal takes effect (Issue #878).
+pub const DAILY_WAGER_CAP_COOLDOWN_SECS: u64 = 86_400;
 
 /// Errors returned by the Chesster Escrow smart contract.
 #[contracterror]
@@ -395,6 +399,16 @@ pub struct PlayerTierInfo {
     pub expires_at: u64,
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlayerDailyCap {
+    pub cap_amount: i128,
+    pub spent_today: i128,
+    pub window_start: u64,
+    pub pending_cap: Option<i128>,
+    pub pending_effective_at: u64,
+}
+
 /// Aggregate spectator side pool for a match (Issue #459). Individual stakes live under
 /// `DataKey::SideBetStake` so that placing, settling and claiming never iterate over bettors.
 #[contracttype]
@@ -449,6 +463,14 @@ pub struct SideBetClaimedEvent {
     pub payout: i128,
     /// Rounding remainder sent to the treasury by the final winning claim.
     pub treasury_remainder: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SideBetRefundedEvent {
+    pub game_code: String,
+    pub bettor: Address,
+    pub amount: i128,
 }
 
 /// Legacy spectator side bet pool for a match (Issue #35). No new bets are recorded here;
@@ -1345,6 +1367,8 @@ pub enum DataKey {
     AccruedProtocolFees(Address),
     /// Authorized treasury collector allowed to sweep accrued protocol fees (Issue #827).
     TreasuryCollector,
+    /// Opt-in daily wager volume cap record for a player (Issue #878).
+    PlayerDailyCap(Address),
 }
 
 /// Default TTL in seconds for an on-chain rematch proposal (10 minutes, Issue #826).
@@ -3965,6 +3989,102 @@ impl ChessterEscrow {
         Ok(())
     }
 
+    pub fn set_player_daily_cap(env: Env, player: Address, max_daily_wager: i128) {
+        player.require_auth();
+        if max_daily_wager < 0 {
+            panic_with_error!(&env, EscrowError::InvalidWager);
+        }
+
+        let now = env.ledger().timestamp();
+        let key = DataKey::PlayerDailyCap(player);
+        let existing: Option<PlayerDailyCap> = env.storage().persistent().get(&key);
+
+        let Some(mut record) = existing else {
+            if max_daily_wager == 0 {
+                return;
+            }
+            let record = PlayerDailyCap {
+                cap_amount: max_daily_wager,
+                spent_today: 0,
+                window_start: now,
+                pending_cap: None,
+                pending_effective_at: 0,
+            };
+            env.storage().persistent().set(&key, &record);
+            Self::bump_entry_ttl(&env, &key);
+            return;
+        };
+
+        Self::apply_player_daily_cap_state(&mut record, now);
+        let is_removal = record.cap_amount > 0 && max_daily_wager == 0;
+        let is_increase = record.cap_amount > 0 && max_daily_wager > record.cap_amount;
+        if is_removal || is_increase {
+            record.pending_cap = Some(max_daily_wager);
+            record.pending_effective_at = now.saturating_add(DAILY_WAGER_CAP_COOLDOWN_SECS);
+        } else {
+            record.cap_amount = max_daily_wager;
+            record.pending_cap = None;
+            record.pending_effective_at = 0;
+        }
+        env.storage().persistent().set(&key, &record);
+        Self::bump_entry_ttl(&env, &key);
+    }
+
+    pub fn get_player_daily_cap(env: Env, player: Address) -> Option<PlayerDailyCap> {
+        let key = DataKey::PlayerDailyCap(player);
+        let mut record: PlayerDailyCap = env.storage().persistent().get(&key)?;
+        if Self::apply_player_daily_cap_state(&mut record, env.ledger().timestamp()) {
+            env.storage().persistent().set(&key, &record);
+            Self::bump_entry_ttl(&env, &key);
+        }
+        Some(record)
+    }
+
+    fn apply_player_daily_cap_state(record: &mut PlayerDailyCap, now: u64) -> bool {
+        let mut changed = false;
+
+        if record.pending_effective_at > 0 && now >= record.pending_effective_at {
+            if let Some(pending_cap) = record.pending_cap {
+                record.cap_amount = pending_cap;
+            }
+            record.pending_cap = None;
+            record.pending_effective_at = 0;
+            changed = true;
+        }
+
+        if record.window_start == 0 {
+            record.window_start = now;
+            changed = true;
+        } else if now
+            >= record
+                .window_start
+                .saturating_add(DAILY_WAGER_CAP_WINDOW_SECS)
+        {
+            record.spent_today = 0;
+            record.window_start = now;
+            changed = true;
+        }
+
+        changed
+    }
+
+    fn enforce_player_daily_cap(env: &Env, player: &Address, amount: i128) {
+        let key = DataKey::PlayerDailyCap(player.clone());
+        let Some(mut record) = env.storage().persistent().get::<_, PlayerDailyCap>(&key) else {
+            return;
+        };
+
+        Self::apply_player_daily_cap_state(&mut record, env.ledger().timestamp());
+        let next_spent = checked_add(env, record.spent_today, amount);
+        if record.cap_amount > 0 && next_spent > record.cap_amount {
+            panic_with_error!(env, EscrowError::WagerAboveMaximum);
+        }
+
+        record.spent_today = next_spent;
+        env.storage().persistent().set(&key, &record);
+        Self::bump_entry_ttl(env, &key);
+    }
+
     fn create_match_internal(
         env: Env,
         game_code: String,
@@ -3994,6 +4114,7 @@ impl ChessterEscrow {
             panic_with_error!(&env, EscrowError::MatchAlreadyExists);
         }
         Self::validate_wager_amount(&env, &token, amount);
+        Self::enforce_player_daily_cap(&env, &player1, amount);
 
         let player1_key = (Symbol::new(&env, "act_m"), player1.clone());
         let active_matches: Vec<String> = env
@@ -4122,6 +4243,8 @@ impl ChessterEscrow {
         if active_matches.len() >= 5 {
             panic_with_error!(&env, EscrowError::MaxActiveMatchesReached);
         }
+
+        Self::enforce_player_daily_cap(&env, &player2, m.wager_amount);
 
         Self::deposit_wager(&env, &m.token, &player2, m.wager_amount);
         env.events().publish(
@@ -4399,12 +4522,22 @@ impl ChessterEscrow {
         env.events().publish(
             (symbol_short!("side_clm"), game_code.clone()),
             SideBetClaimedEvent {
-                game_code,
-                bettor,
+                game_code: game_code.clone(),
+                bettor: bettor.clone(),
                 payout,
                 treasury_remainder,
             },
         );
+        if ledger.outcome == SideBetOutcome::Refund {
+            env.events().publish(
+                (symbol_short!("side_ref"), game_code.clone()),
+                SideBetRefundedEvent {
+                    game_code,
+                    bettor,
+                    amount: payout,
+                },
+            );
+        }
         payout
     }
 

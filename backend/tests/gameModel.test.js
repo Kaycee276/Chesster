@@ -71,7 +71,9 @@ jest.mock("../services/chessEngine", () => {
     isKingInCheck: jest.fn().mockReturnValue(false),
     isCheckmate: jest.fn().mockReturnValue(false),
     isStalemate: jest.fn().mockReturnValue(false),
-    evaluateVariantVictory: jest.fn().mockReturnValue({ isOver: false, winner: null, endReason: null }),
+    evaluateVariantVictory: jest
+      .fn()
+      .mockReturnValue({ isOver: false, winner: null, endReason: null }),
     getPositionKey: jest.fn().mockReturnValue("position-key"),
     checkDrawConditions: jest
       .fn()

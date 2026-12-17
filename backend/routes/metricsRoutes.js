@@ -38,6 +38,16 @@ const escrowSettlements = new client.Counter({
   labelNames: ["status"],
   registers: [register],
 });
+const socketFloodDisconnects = new client.Counter({
+  name: "chesster_socket_flood_disconnects_total",
+  help: "Socket.IO connections force-disconnected by event flood protection",
+  registers: [register],
+});
+const socketEventsThrottled = new client.Counter({
+  name: "chesster_socket_events_throttled_total",
+  help: "Socket.IO events dropped by event flood protection",
+  registers: [register],
+});
 const redisPingLatencyMs = new client.Gauge({
   name: "chesster_redis_ping_latency_ms",
   help: "Redis PING round-trip latency in milliseconds",
@@ -135,6 +145,14 @@ function recordEscrowSettlement(status) {
   if (["success", "failure"].includes(status)) escrowSettlements.inc({ status });
 }
 
+function recordSocketFloodDisconnect() {
+  socketFloodDisconnects.inc();
+}
+
+function recordSocketEventThrottled() {
+  socketEventsThrottled.inc();
+}
+
 function observeMatchmakingWait(durationInSeconds) {
   if (typeof durationInSeconds === "number" && !isNaN(durationInSeconds)) {
     matchmakingWaitHistogram.observe(Math.max(0, durationInSeconds));
@@ -226,6 +244,10 @@ router.markGameConnected = markGameConnected;
 router.markGameDisconnected = markGameDisconnected;
 router.observeMoveLatency = observeMoveLatency;
 router.recordEscrowSettlement = recordEscrowSettlement;
+router.socketFloodDisconnects = socketFloodDisconnects;
+router.socketEventsThrottled = socketEventsThrottled;
+router.recordSocketFloodDisconnect = recordSocketFloodDisconnect;
+router.recordSocketEventThrottled = recordSocketEventThrottled;
 router.collectRedisMetrics = collectRedisMetrics;
 
 // Issue #659 exports

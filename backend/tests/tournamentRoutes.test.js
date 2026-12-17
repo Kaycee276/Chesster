@@ -4,6 +4,7 @@ const { Keypair } = require("@stellar/stellar-sdk");
 
 jest.mock("../models/tournamentModel", () => ({
 	listTournaments: jest.fn(),
+	createTournament: jest.fn(),
 	getTournamentById: jest.fn(),
 	getParticipants: jest.fn(),
 	getBracketMatches: jest.fn(),
@@ -187,6 +188,109 @@ describe("tournament REST API", () => {
 			const response = await request(app).get(`/api/tournaments/${TOURNAMENT_ID}/bracket`);
 
 			expect(response.status).toBe(404);
+		});
+	});
+
+	describe("POST /api/tournaments", () => {
+		const futureStart = () => new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
+		test("creates a tournament with a computed prize pool", async () => {
+			tournamentModel.createTournament.mockResolvedValue({
+				id: TOURNAMENT_ID,
+				name: "Friday Blitz",
+				title: "Friday Blitz",
+				max_players: 8,
+				entry_fee: 10,
+				prize_pool: 80,
+				status: "open",
+			});
+
+			const startsAt = futureStart();
+			const response = await request(app).post("/api/tournaments").send({
+				name: "Friday Blitz",
+				format: "knockout",
+				maxPlayers: 8,
+				entryFee: 10,
+				timeControlPreset: "5+0",
+				startsAt,
+			});
+
+			expect(response.status).toBe(201);
+			expect(response.body.success).toBe(true);
+			expect(response.body.tournament).toMatchObject({
+				id: TOURNAMENT_ID,
+				prize_pool: 80,
+				format: "knockout",
+				time_control_preset: "5+0",
+			});
+			expect(tournamentModel.createTournament).toHaveBeenCalledWith(
+				expect.objectContaining({
+					name: "Friday Blitz",
+					maxPlayers: 8,
+					entryFee: 10,
+					prizePool: 80,
+					startsAt,
+					status: "open",
+				}),
+			);
+		});
+
+		test("rejects a start time less than ten minutes away", async () => {
+			const response = await request(app).post("/api/tournaments").send({
+				name: "Too Soon",
+				format: "swiss",
+				maxPlayers: 8,
+				entryFee: 0,
+				timeControlPreset: "3+0",
+				startsAt: new Date(Date.now() + 60 * 1000).toISOString(),
+			});
+
+			expect(response.status).toBe(400);
+			expect(response.body.error).toMatch(/10 minutes/i);
+			expect(tournamentModel.createTournament).not.toHaveBeenCalled();
+		});
+
+		test("rejects non-power-of-two knockout capacities", async () => {
+			const response = await request(app).post("/api/tournaments").send({
+				name: "Bad Bracket",
+				format: "knockout",
+				maxPlayers: 6,
+				entryFee: 0,
+				timeControlPreset: "10+0",
+				startsAt: futureStart(),
+			});
+
+			expect(response.status).toBe(400);
+			expect(response.body.error).toMatch(/4, 8, 16, or 32/);
+			expect(tournamentModel.createTournament).not.toHaveBeenCalled();
+		});
+
+		test("rejects a negative entry fee", async () => {
+			const response = await request(app).post("/api/tournaments").send({
+				name: "Negative Buy In",
+				format: "swiss",
+				maxPlayers: 8,
+				entryFee: -1,
+				timeControlPreset: "15+10",
+				startsAt: futureStart(),
+			});
+
+			expect(response.status).toBe(400);
+			expect(tournamentModel.createTournament).not.toHaveBeenCalled();
+		});
+
+		test("rejects a whitespace-only name after trimming", async () => {
+			const response = await request(app).post("/api/tournaments").send({
+				name: "   ",
+				format: "swiss",
+				maxPlayers: 8,
+				entryFee: 0,
+				timeControlPreset: "5+0",
+				startsAt: futureStart(),
+			});
+
+			expect(response.status).toBe(400);
+			expect(tournamentModel.createTournament).not.toHaveBeenCalled();
 		});
 	});
 

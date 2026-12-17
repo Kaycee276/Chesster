@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect } from "react";
-import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate, useLocation, useParams, useSearchParams } from "react-router-dom";
 import GameLobby from "./components/GameLobby";
 import GamePage from "./pages/GamePage";
 import SpectatorPage from "./pages/SpectatorPage";
@@ -25,10 +25,25 @@ import { useWalletStore } from "./store/walletStore";
 import { useThemeStore, applyColorMode } from "./store/themeStore";
 
 const OfflineBotGame = lazy(() => import("./components/OfflineBotGame"));
+const StudiesPage = lazy(() => import("./pages/StudiesPage"));
+const StudyViewerPage = lazy(() => import("./pages/StudyViewerPage"));
 
 function PrivateRoute({ element }: { element: React.ReactNode }) {
 	const { isConnected } = useWalletStore();
 	return isConnected ? element : <Navigate to="/" replace />;
+}
+
+function AnalysisRoute() {
+	const { gameCode } = useParams<{ gameCode?: string }>();
+	const [searchParams] = useSearchParams();
+	const fen = searchParams.get("fen");
+	return (
+		<AnalysisPage
+			key={`${gameCode ?? ""}:${fen ?? ""}`}
+			initialGameCode={gameCode ?? null}
+			initialFen={fen}
+		/>
+	);
 }
 
 function OfflineRouteBoundary({ children }: { children: React.ReactNode }) {
@@ -94,8 +109,25 @@ const App = () => {
 							<OfflineBotGame />
 						</Suspense>
 					} />
-					<Route path="/analysis" element={<AnalysisPage />} />
+					<Route path="/analysis" element={<AnalysisRoute />} />
+					<Route path="/analysis/:gameCode" element={<AnalysisRoute />} />
 					<Route path="/leaderboard" element={<LeaderboardPage />} />
+					<Route
+						path="/studies"
+						element={
+							<Suspense fallback={<p role="status">Loading studies…</p>}>
+								<StudiesPage />
+							</Suspense>
+						}
+					/>
+					<Route
+						path="/studies/:studyId"
+						element={
+							<Suspense fallback={<p role="status">Loading study…</p>}>
+								<StudyViewerPage />
+							</Suspense>
+						}
+					/>
 					<Route path="/status" element={<StatusPage />} />
 					<Route path="/overlay/:code" element={<OverlayPage />} />
 					<Route path="/overlay/game/:gameCode" element={<OverlayPage />} />

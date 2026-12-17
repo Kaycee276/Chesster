@@ -57,7 +57,7 @@ const {
   canSpectatorSendMessage,
 } = require("./services/chatService");
 const { JWT_SECRET } = require("./middleware/authMiddleware");
-const { createSocketRateLimiter } = require("./middleware/socketRateLimiter");
+const { createSocketRateLimiter, createSocketEventGuard } = require("./middleware/socketRateLimiter");
 const {
   csrfProtection,
   generateSignedToken,
@@ -101,7 +101,7 @@ try {
 } catch (e) {
   createAdapter = null;
 }
-const { getPubSubClients } = require("./config/redis");
+const { getPubSubClients, getRedisClient } = require("./config/redis");
 
 const { pubClient, subClient } = getPubSubClients();
 if (createAdapter && pubClient && subClient) {
@@ -116,6 +116,13 @@ const socketHandshakeLimiter = createSocketRateLimiter({
   max: 30,
 });
 io.engine.use(socketHandshakeLimiter);
+
+// Sliding-window per-wallet/per-IP event flood protection (Issue #861).
+const socketEventGuard = createSocketEventGuard({
+  redis: getRedisClient,
+  onFloodDisconnect: metricsRoutes.recordSocketFloodDisconnect,
+  onEventThrottled: metricsRoutes.recordSocketEventThrottled,
+});
 
 const PORT = process.env.PORT || 3001;
 
@@ -301,6 +308,7 @@ function broadcastSpectatorCount(gameCode) {
 }
 
 io.on("connection", (socket) => {
+  socket.use(socketEventGuard.forSocket(socket));
   metricsRoutes.setConnectedClients(io.engine.clientsCount);
 
   // Public open-challenges lobby feed. Clients receive challenge_created,

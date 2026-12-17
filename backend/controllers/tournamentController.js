@@ -38,6 +38,76 @@ class TournamentController {
 		}
 	}
 
+	/** POST /api/tournaments */
+	async createTournament(req, res, next) {
+		try {
+			const body = req.validated?.body || req.body;
+			const startsAtMs = Date.parse(body.startsAt);
+			if (!Number.isFinite(startsAtMs)) {
+				return res.status(400).json({
+					success: false,
+					error: "startsAt must be a valid ISO-8601 date",
+				});
+			}
+
+			const minimumStartMs = Date.now() + 10 * 60 * 1000;
+			if (startsAtMs < minimumStartMs) {
+				return res.status(400).json({
+					success: false,
+					error: "startsAt must be at least 10 minutes in the future",
+				});
+			}
+
+			const format = body.format;
+			const maxPlayers = Number(body.maxPlayers);
+			if (format === "knockout" && ![4, 8, 16, 32].includes(maxPlayers)) {
+				return res.status(400).json({
+					success: false,
+					error: "maxPlayers must be one of 4, 8, 16, or 32 for knockout tournaments",
+				});
+			}
+			if (format === "swiss" && (!Number.isInteger(maxPlayers) || maxPlayers < 4 || maxPlayers > 64)) {
+				return res.status(400).json({
+					success: false,
+					error: "maxPlayers must be an integer between 4 and 64 for Swiss tournaments",
+				});
+			}
+
+			const entryFee = Number(body.entryFee ?? 0);
+			const name = String(body.name || "").trim();
+			if (name.length < 3 || name.length > 120) {
+				return res.status(400).json({
+					success: false,
+					error: "name must be between 3 and 120 characters",
+				});
+			}
+			const coordinatorAddress =
+				req.user?.walletAddress || req.user?.address || body.coordinatorAddress || body.walletAddress || null;
+
+			const tournament = await tournamentModel.createTournament({
+				name,
+				title: name,
+				format,
+				timeControlPreset: body.timeControlPreset,
+				maxPlayers,
+				entryFee,
+				prizePool: entryFee * maxPlayers,
+				startsAt: new Date(startsAtMs).toISOString(),
+				coordinatorAddress,
+				status: "open",
+			});
+
+			const created = {
+				...tournament,
+				format,
+				time_control_preset: body.timeControlPreset,
+			};
+			return res.status(201).json({ success: true, tournament: created, data: created });
+		} catch (error) {
+			next(error);
+		}
+	}
+
 	/** GET /api/tournaments/:id */
 	async getTournamentById(req, res, next) {
 		try {

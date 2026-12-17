@@ -1,5 +1,4 @@
 //! Tests for `resolve_tournament_payout`: atomic multi-recipient tournament settlement.
-#![cfg(test)]
 
 use crate::{ChessterEscrow, ChessterEscrowClient, EscrowError, EscrowErrorExt, PayoutRecipient};
 use soroban_sdk::token::{Client as TokenClient, StellarAssetClient as TokenAdminClient};

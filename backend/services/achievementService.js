@@ -156,10 +156,8 @@ class AchievementService {
 			const row = {
 				wallet_address: walletAddress,
 				achievement_key: item.key,
-				title: item.title,
-				category: item.category,
-				tier: item.tier,
-				xp_reward: item.xpReward,
+				source_game_id: payload.gameId || payload.sourceGameId || payload.game_id || null,
+				metadata: { event_type: eventType },
 				unlocked_at: new Date().toISOString(),
 			};
 
@@ -174,11 +172,18 @@ class AchievementService {
 
 			if (error) throw error;
 			if (data) {
-				newlyUnlocked.push(data);
+				const unlocked = {
+					...data,
+					title: item.title,
+					category: item.category,
+					tier: item.tier,
+					xp_reward: item.xpReward,
+				};
+				newlyUnlocked.push(unlocked);
 				if (this.io && typeof this.io.to === "function") {
 					this.io.to(`user:${walletAddress}`).emit("achievement:unlocked", {
 						walletAddress,
-						achievement: data,
+						achievement: unlocked,
 					});
 				}
 			}
@@ -195,7 +200,17 @@ class AchievementService {
 			.order("unlocked_at", { ascending: false });
 		if (error) throw error;
 
-		const unlocked = data || [];
+		const unlocked = (data || []).map((row) => {
+			const definition = ACHIEVEMENT_CATALOG.find((item) => item.key === row.achievement_key);
+			if (!definition) return row;
+			return {
+				...row,
+				title: row.title || definition.title,
+				category: row.category || definition.category,
+				tier: row.tier || definition.tier,
+				xp_reward: row.xp_reward ?? definition.xpReward,
+			};
+		});
 		const totalAvailable = ACHIEVEMENT_CATALOG.length;
 		const completionPercentage =
 			totalAvailable > 0 ? Math.round((unlocked.length / totalAvailable) * 1000) / 10 : 0;

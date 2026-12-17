@@ -16,9 +16,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-# WASM Budget Limit in Bytes (160 KB = 163840 bytes)
+# WASM Budget Limit in Bytes (168 KB = 172032 bytes)
+# Raised from 160 KB to accommodate the player daily wager cap and side-bet
+# refund event added for issues #877 and #878.
 # Can be overridden via environment variable, must be positive integer
-MAX_WASM_BYTES="${MAX_WASM_BYTES:-163840}"
+MAX_WASM_BYTES="${MAX_WASM_BYTES:-172032}"
 
 # Validate MAX_WASM_BYTES is a positive integer
 if ! [[ "$MAX_WASM_BYTES" =~ ^[0-9]+$ ]] || [ "$MAX_WASM_BYTES" -le 0 ]; then
