@@ -386,6 +386,213 @@ function clearMoveTimingState(gameCode) {
 	if (gameCode) moveTimingState.delete(gameCode);
 }
 
+/**
+ * Server-authoritative premove queue (Issue #890).
+ *
+ * A player may queue one conditional move while it is the opponent's turn.
+ * The queue lives in Redis (`game:${gameCode}:premove:${color}`) so every
+ * node behind the Socket.IO adapter sees it, with an in-memory fallback for
+ * single-node deployments and tests. The instant the opponent's move commits,
+ * `tryExecutePremove` re-validates the queued move against the new board and
+ * either plays it in the same server tick (no client round-trip) or discards
+ * it without touching game state.
+ */
+const PREMOVE_TTL_SECONDS = 60 * 60;
+const PREMOVE_CANCELLED = "premove_cancelled";
+
+/** gameCode:color -> premove (fallback store when Redis is unavailable) */
+const memoryPremoves = new Map();
+
+function premoveKey(gameCode, color) {
+	return `game:${gameCode}:premove:${color}`;
+}
+
+function resolveRedis(deps) {
+	if (deps && Object.prototype.hasOwnProperty.call(deps, "redis")) return deps.redis || null;
+	try {
+		return require("../config/redis").getRedisClient();
+	} catch (_) {
+		return null;
+	}
+}
+
+const SQUARE_RE = /^[a-h][1-8]$/;
+
+/**
+ * Normalize a square given either as algebraic ("e4") or as [row, col] with
+ * row 0 = rank 8 (the engine's board orientation).
+ * @returns {[number, number]|null}
+ */
+function toBoardSquare(square) {
+	if (typeof square === "string" && SQUARE_RE.test(square)) {
+		return [8 - Number(square[1]), square.charCodeAt(0) - 97];
+	}
+	if (
+		Array.isArray(square) &&
+		square.length === 2 &&
+		square.every((n) => Number.isInteger(n) && n >= 0 && n <= 7)
+	) {
+		return [square[0], square[1]];
+	}
+	return null;
+}
+
+/**
+ * Queue a conditional premove for `color`. Only the player whose turn it is
+ * NOT may queue one; a new registration replaces any previous premove.
+ *
+ * @param {object} deps - { redis? }
+ * @param {string} gameCode
+ * @param {object} game - Current game record (status/current_turn).
+ * @param {"white"|"black"} color - Verified color bound to the socket.
+ * @param {{ from: string|number[], to: string|number[], promotion?: string|null }} move
+ * @param {number} [now=Date.now()]
+ * @returns {Promise<{ ok: boolean, code?: string, premove?: object }>}
+ */
+async function queuePremove(deps, gameCode, game, color, move, now = Date.now()) {
+	if (!gameCode || !game) return { ok: false, code: "game-not-found" };
+	if (!color) return { ok: false, code: "not-a-player" };
+	if (game.status !== "active") return { ok: false, code: "game-not-active" };
+	if (game.current_turn === color) return { ok: false, code: "your-turn" };
+
+	const from = toBoardSquare(move && move.from);
+	const to = toBoardSquare(move && move.to);
+	if (!from || !to || (from[0] === to[0] && from[1] === to[1])) {
+		return { ok: false, code: "invalid-premove" };
+	}
+
+	const premove = {
+		from,
+		to,
+		promotion: move.promotion ? String(move.promotion).toLowerCase() : null,
+		registeredAt: now,
+	};
+
+	const redis = resolveRedis(deps);
+	let stored = false;
+	if (redis && typeof redis.set === "function") {
+		try {
+			await redis.set(premoveKey(gameCode, color), JSON.stringify(premove), "EX", PREMOVE_TTL_SECONDS);
+			stored = true;
+		} catch (_) {
+			stored = false;
+		}
+	}
+	if (!stored) memoryPremoves.set(premoveKey(gameCode, color), premove);
+
+	// Keep the #583 timing gate in sync: a client-flagged premove is only
+	// honoured if it was registered before the opponent's move landed.
+	registerPremove(gameCode, color, now);
+	return { ok: true, premove };
+}
+
+/**
+ * Read the queued premove for a color, if any.
+ * @returns {Promise<object|null>}
+ */
+async function getQueuedPremove(deps, gameCode, color) {
+	if (!gameCode || !color) return null;
+	const key = premoveKey(gameCode, color);
+	const redis = resolveRedis(deps);
+	if (redis && typeof redis.get === "function") {
+		try {
+			const raw = await redis.get(key);
+			if (raw) return JSON.parse(raw);
+		} catch (_) {
+			// fall through to the in-memory store
+		}
+	}
+	return memoryPremoves.get(key) || null;
+}
+
+/**
+ * Remove a queued premove (explicit cancel, execution, or discard).
+ * @returns {Promise<boolean>} true if a premove existed
+ */
+async function cancelPremove(deps, gameCode, color) {
+	if (!gameCode || !color) return false;
+	const key = premoveKey(gameCode, color);
+	let existed = memoryPremoves.delete(key);
+	const redis = resolveRedis(deps);
+	if (redis && typeof redis.del === "function") {
+		try {
+			existed = (await redis.del(key)) > 0 || existed;
+		} catch (_) {
+			// ignore: the TTL expires a stranded key
+		}
+	}
+	const state = moveTimingState.get(gameCode);
+	if (state) state.pendingPremoves.delete(color);
+	return existed;
+}
+
+/** Drop every queued premove for a game (call when it ends). */
+async function clearPremoves(deps, gameCode) {
+	await Promise.all([cancelPremove(deps, gameCode, "white"), cancelPremove(deps, gameCode, "black")]);
+}
+
+/**
+ * Validate and, if still legal, play the queued premove for `color` on the
+ * board produced by the opponent's move. The premove is always consumed: a
+ * legal one is executed, an illegal one (e.g. it leaves the king in check, or
+ * the piece was captured) is discarded and game state is left untouched.
+ *
+ * @param {object} deps - { gameModel, chessEngine, redis? }
+ * @param {string} gameCode
+ * @param {"white"|"black"} color - Player now to move.
+ * @param {object} [queued] - Premove already read via getQueuedPremove.
+ * @returns {Promise<{ executed: boolean, reason?: string, game?: object, premove?: object }>}
+ */
+async function tryExecutePremove(deps, gameCode, color, queued) {
+	const { gameModel, chessEngine } = deps;
+	const premove = queued || (await getQueuedPremove(deps, gameCode, color));
+	if (!premove) return { executed: false, reason: "no-premove" };
+
+	// Consume first so a concurrent commit cannot replay the same premove.
+	await cancelPremove(deps, gameCode, color);
+
+	let game;
+	try {
+		game = await gameModel.getGame(gameCode);
+	} catch (_) {
+		return { executed: false, reason: "game-not-found", premove };
+	}
+	if (!game || game.status !== "active") return { executed: false, reason: "game-not-active", premove };
+	if (game.current_turn !== color) return { executed: false, reason: "not-your-turn", premove };
+
+	const board = game.board_state;
+	const piece = Array.isArray(board) ? board[premove.from[0]]?.[premove.from[1]] : null;
+	const ownsPiece =
+		piece &&
+		piece !== "." &&
+		(color === "white" ? piece === piece.toUpperCase() : piece === piece.toLowerCase());
+	if (!ownsPiece) return { executed: false, reason: "illegal-premove", premove };
+
+	if (chessEngine && typeof chessEngine.isValidVariantMove === "function") {
+		const validation = chessEngine.isValidVariantMove(
+			board,
+			premove.from,
+			premove.to,
+			color,
+			game.variant || game.game_type,
+			game.last_move
+		);
+		if (!validation || !validation.valid) return { executed: false, reason: "illegal-premove", premove };
+	}
+
+	// Auto-queen a premoved promotion when the client did not specify a piece.
+	const isPromotion =
+		piece.toLowerCase() === "p" && (premove.to[0] === 0 || premove.to[0] === 7);
+	const promotion = isPromotion ? premove.promotion || "q" : premove.promotion || null;
+
+	try {
+		const updated = await gameModel.makeMove(gameCode, premove.from, premove.to, promotion);
+		return { executed: true, game: updated, premove };
+	} catch (err) {
+		return { executed: false, reason: "illegal-premove", premove, error: err.message };
+	}
+}
+
 module.exports = {
 	verifySocketToken,
 	resolvePlayerColor,
@@ -405,4 +612,13 @@ module.exports = {
 	checkMoveTiming,
 	recordMoveCompleted,
 	clearMoveTimingState,
+	PREMOVE_TTL_SECONDS,
+	PREMOVE_CANCELLED,
+	premoveKey,
+	toBoardSquare,
+	queuePremove,
+	getQueuedPremove,
+	cancelPremove,
+	clearPremoves,
+	tryExecutePremove,
 };
