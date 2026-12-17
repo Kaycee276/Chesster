@@ -2127,3 +2127,371 @@ mod kelvin_escrow_feature_tests {
         );
     }
 }
+
+/// Focused tests for assigned escrow features: multisig treasury withdrawals (#880)
+/// and timelocked WASM upgrades (#879).
+#[cfg(test)]
+mod treasury_and_upgrade_tests {
+    use super::*;
+    use soroban_sdk::testutils::{Events, Ledger};
+    use soroban_sdk::token::{Client as TokenClient, StellarAssetClient as TokenAdminClient};
+    use soroban_sdk::xdr::{Limits, ScEnvMetaEntry, ScEnvMetaEntryInterfaceVersion, WriteXdr};
+    use soroban_sdk::{Address, Bytes, BytesN, Env, String, Symbol, TryFromVal};
+
+    fn contract_error(code: u32) -> soroban_sdk::Error {
+        soroban_sdk::Error::from_contract_error(code)
+    }
+
+    fn setup_contract<'a>(
+        env: &'a Env,
+    ) -> (
+        ChessterEscrowClient<'a>,
+        TokenClient<'a>,
+        TokenAdminClient<'a>,
+        Address,
+        Address,
+        Address,
+        Address,
+    ) {
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000_000);
+        env.ledger().set_sequence_number(100);
+
+        let coordinator = Address::generate(env);
+        let signer2 = Address::generate(env);
+        let recipient = Address::generate(env);
+        let token_admin = Address::generate(env);
+        let asset = env.register_stellar_asset_contract_v2(token_admin);
+        let token = TokenClient::new(env, &asset.address());
+        let admin = TokenAdminClient::new(env, &asset.address());
+
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(env, &contract_id);
+        client.init(&coordinator, &500);
+        client.add_admin_signer(&signer2);
+        client.add_whitelisted_token(&token.address);
+
+        (
+            client,
+            token,
+            admin,
+            contract_id,
+            coordinator,
+            signer2,
+            recipient,
+        )
+    }
+
+    #[test]
+    fn test_treasury_multisig_threshold_and_escrow_isolation() {
+        let env = Env::default();
+        let (client, token, admin, contract_id, coordinator, signer2, recipient) =
+            setup_contract(&env);
+        let signer3 = Address::generate(&env);
+        let outsider = Address::generate(&env);
+        let p1 = Address::generate(&env);
+        let p2 = Address::generate(&env);
+        client.add_admin_signer(&signer3);
+
+        admin.mint(&contract_id, &1_000);
+        admin.mint(&p1, &200);
+        admin.mint(&p2, &200);
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&p1, &contract_id, &100, &expiry);
+        token.approve(&p2, &contract_id, &100, &expiry);
+        let game = String::from_str(&env, "TREAS-GAME");
+        client.create_match(&game, &p1, &token.address, &100);
+        client.join_match(&game, &p2);
+
+        assert_eq!(token.balance(&contract_id), 1_200);
+        assert_eq!(client.get_escrowed_balance(&token.address), 200);
+
+        assert_eq!(
+            client
+                .try_propose_treasury_withdrawal(&coordinator, &token.address, &1_001, &recipient)
+                .unwrap_err(),
+            Ok(contract_error(EscrowError::InsufficientFunds as u32))
+        );
+
+        let proposal_id =
+            client.propose_treasury_withdrawal(&coordinator, &token.address, &1_000, &recipient);
+        assert_eq!(proposal_id, 1);
+        let stored = client
+            .get_treasury_withdrawal_proposal(&proposal_id)
+            .unwrap();
+        assert_eq!(stored.id, proposal_id);
+        assert_eq!(stored.token, token.address);
+        assert_eq!(stored.amount, 1_000);
+        assert_eq!(stored.recipient, recipient);
+        assert_eq!(stored.approvals.len(), 1);
+        assert!(!stored.executed);
+        assert_eq!(client.get_treasury_threshold(), 2);
+
+        assert_eq!(
+            client
+                .try_approve_treasury_withdrawal(&outsider, &proposal_id)
+                .unwrap_err(),
+            Ok(contract_error(EscrowError::UnauthorizedSigner as u32))
+        );
+        assert_eq!(
+            client
+                .try_approve_treasury_withdrawal(&coordinator, &proposal_id)
+                .unwrap_err(),
+            Ok(contract_error(EscrowError::AlreadyApproved as u32))
+        );
+        assert_eq!(
+            client
+                .try_execute_treasury_withdrawal(&proposal_id)
+                .unwrap_err(),
+            Ok(contract_error(
+                EscrowErrorExt::TreasuryThresholdNotMet as u32
+            ))
+        );
+
+        assert_eq!(
+            client.approve_treasury_withdrawal(&signer2, &proposal_id),
+            2
+        );
+        assert_eq!(
+            client
+                .try_approve_treasury_withdrawal(&signer2, &proposal_id)
+                .unwrap_err(),
+            Ok(contract_error(EscrowError::AlreadyApproved as u32))
+        );
+        client.execute_treasury_withdrawal(&proposal_id);
+        let events = env.events().all();
+
+        assert_eq!(token.balance(&recipient), 1_000);
+        assert_eq!(token.balance(&contract_id), 200);
+        assert_eq!(token.balance(&p1), 100);
+        assert_eq!(token.balance(&p2), 100);
+        assert_eq!(client.get_escrowed_balance(&token.address), 200);
+        assert_eq!(
+            client
+                .try_propose_treasury_withdrawal(&coordinator, &token.address, &1, &recipient)
+                .unwrap_err(),
+            Ok(contract_error(EscrowError::InsufficientFunds as u32))
+        );
+        assert_eq!(
+            client
+                .try_execute_treasury_withdrawal(&proposal_id)
+                .unwrap_err(),
+            Ok(contract_error(
+                EscrowErrorExt::TreasuryProposalAlreadyExecuted as u32
+            ))
+        );
+
+        let emitted = events.iter().any(|(contract, topics, data)| {
+            contract == contract_id
+                && topics
+                    .get(0)
+                    .and_then(|value| Symbol::try_from_val(&env, &value).ok())
+                    == Some(symbol_short!("treasury"))
+                && topics
+                    .get(1)
+                    .and_then(|value| Symbol::try_from_val(&env, &value).ok())
+                    == Some(symbol_short!("withdrawn"))
+                && TreasuryWithdrawnEvent::try_from_val(&env, &data)
+                    .map(|event| {
+                        event.proposal_id == proposal_id
+                            && event.amount == 1_000
+                            && event.recipient == recipient
+                    })
+                    .unwrap_or(false)
+        });
+        assert!(emitted, "TreasuryWithdrawnEvent was not emitted");
+
+        client.resolve_match(&game, &None);
+        assert_eq!(token.balance(&p1), 200);
+        assert_eq!(token.balance(&p2), 200);
+        assert_eq!(token.balance(&contract_id), 0);
+    }
+
+    #[test]
+    fn test_treasury_withdrawal_epoch_limit_and_accrued_fee_accounting() {
+        let env = Env::default();
+        let (client, token, admin, contract_id, coordinator, signer2, recipient) =
+            setup_contract(&env);
+        client.set_treasury_collector(&coordinator, &coordinator);
+
+        let p1 = Address::generate(&env);
+        let p2 = Address::generate(&env);
+        admin.mint(&p1, &10_000);
+        admin.mint(&p2, &10_000);
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&p1, &contract_id, &10_000, &expiry);
+        token.approve(&p2, &contract_id, &10_000, &expiry);
+        let game = String::from_str(&env, "EPOCH-GAME");
+        client.create_match(&game, &p1, &token.address, &10_000);
+        client.join_match(&game, &p2);
+        client.resolve_match(&game, &Some(p1.clone()));
+
+        assert_eq!(client.get_accrued_protocol_fees(&token.address), 1_000);
+        assert_eq!(token.balance(&contract_id), 1_000);
+
+        env.ledger().set_timestamp(1_000_000);
+        client.set_treasury_epoch_limit(&coordinator, &token.address, &600, &3_600);
+        let limit = client.get_treasury_epoch_limit(&token.address).unwrap();
+        assert_eq!(limit.max_amount, 600);
+        assert_eq!(limit.epoch_duration_seconds, 3_600);
+
+        assert_eq!(
+            client
+                .try_propose_treasury_withdrawal(&coordinator, &token.address, &601, &recipient)
+                .unwrap_err(),
+            Ok(contract_error(
+                EscrowErrorExt::TreasuryEpochLimitExceeded as u32
+            ))
+        );
+
+        let first_id =
+            client.propose_treasury_withdrawal(&coordinator, &token.address, &600, &recipient);
+        client.approve_treasury_withdrawal(&signer2, &first_id);
+        client.execute_treasury_withdrawal(&first_id);
+        assert_eq!(token.balance(&recipient), 600);
+        assert_eq!(client.get_accrued_protocol_fees(&token.address), 400);
+        assert_eq!(
+            client
+                .get_treasury_epoch_usage(&token.address)
+                .amount_withdrawn,
+            600
+        );
+
+        assert_eq!(
+            client
+                .try_propose_treasury_withdrawal(&coordinator, &token.address, &1, &recipient)
+                .unwrap_err(),
+            Ok(contract_error(
+                EscrowErrorExt::TreasuryEpochLimitExceeded as u32
+            ))
+        );
+
+        env.ledger().set_timestamp(1_000_000 + 3_600);
+        let second_id =
+            client.propose_treasury_withdrawal(&coordinator, &token.address, &400, &recipient);
+        client.approve_treasury_withdrawal(&signer2, &second_id);
+        client.execute_treasury_withdrawal(&second_id);
+        assert_eq!(token.balance(&recipient), 1_000);
+        assert_eq!(client.get_accrued_protocol_fees(&token.address), 0);
+        assert_eq!(
+            client
+                .get_treasury_epoch_usage(&token.address)
+                .amount_withdrawn,
+            400
+        );
+    }
+
+    #[test]
+    fn test_timelocked_upgrade_authorization_timelock_and_cancellation() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000_000);
+        let coordinator = Address::generate(&env);
+        let signer2 = Address::generate(&env);
+        let outsider = Address::generate(&env);
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(&env, &contract_id);
+        client.init(&coordinator, &500);
+        client.add_admin_signer(&signer2);
+
+        let hash = BytesN::from_array(&env, &[7u8; 32]);
+        assert_eq!(
+            client.try_propose_upgrade(&outsider, &hash).unwrap_err(),
+            Ok(contract_error(EscrowError::UnauthorizedSigner as u32))
+        );
+
+        client.propose_upgrade(&coordinator, &hash);
+        let pending = client.get_pending_upgrade().unwrap();
+        assert_eq!(pending.new_wasm_hash, hash);
+        assert_eq!(pending.proposed_at, 1_000_000);
+        assert_eq!(pending.execute_after, 1_000_000 + TIMELOCK_DELAY_SECONDS);
+
+        let other_hash = BytesN::from_array(&env, &[8u8; 32]);
+        assert_eq!(
+            client
+                .try_propose_upgrade(&signer2, &other_hash)
+                .unwrap_err(),
+            Ok(contract_error(EscrowErrorExt::UpgradeAlreadyPending as u32))
+        );
+
+        env.ledger()
+            .set_timestamp(1_000_000 + TIMELOCK_DELAY_SECONDS - 1);
+        assert_eq!(
+            client.try_execute_upgrade(&signer2).unwrap_err(),
+            Ok(contract_error(EscrowErrorExt::TimelockNotExpired as u32))
+        );
+        assert_eq!(
+            client.try_cancel_upgrade(&outsider).unwrap_err(),
+            Ok(contract_error(EscrowError::UnauthorizedSigner as u32))
+        );
+
+        client.cancel_upgrade(&signer2);
+        assert!(client.get_pending_upgrade().is_none());
+        assert_eq!(
+            client.try_execute_upgrade(&coordinator).unwrap_err(),
+            Ok(contract_error(EscrowErrorExt::NoPendingUpgrade as u32))
+        );
+    }
+
+    #[test]
+    fn test_timelocked_upgrade_executes_after_delay() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(2_000_000);
+        let coordinator = Address::generate(&env);
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(&env, &contract_id);
+        client.init(&coordinator, &500);
+
+        let meta = ScEnvMetaEntry::ScEnvMetaKindInterfaceVersion(ScEnvMetaEntryInterfaceVersion {
+            protocol: env.ledger().protocol_version(),
+            pre_release: 0,
+        })
+        .to_xdr(Limits::none())
+        .unwrap();
+        let section_name = b"contractenvmetav0";
+        let mut payload = Bytes::new(&env);
+        payload.push_back(section_name.len() as u8);
+        payload.extend_from_slice(section_name);
+        payload.extend_from_slice(meta.as_slice());
+
+        let mut wasm_bytes =
+            Bytes::from_array(&env, &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+        wasm_bytes.push_back(0x00);
+        let mut remaining = payload.len();
+        loop {
+            let mut byte = (remaining & 0x7f) as u8;
+            remaining >>= 7;
+            if remaining != 0 {
+                byte |= 0x80;
+            }
+            wasm_bytes.push_back(byte);
+            if remaining == 0 {
+                break;
+            }
+        }
+        wasm_bytes.append(&payload);
+        let minimal_wasm = wasm_bytes;
+        let hash = env.deployer().upload_contract_wasm(minimal_wasm);
+        client.propose_upgrade(&coordinator, &hash);
+        env.ledger()
+            .set_timestamp(2_000_000 + TIMELOCK_DELAY_SECONDS);
+        client.execute_upgrade(&coordinator);
+
+        let events = env.events().all();
+        let emitted = events.iter().any(|(_, topics, data)| {
+            topics
+                .get(0)
+                .and_then(|value| Symbol::try_from_val(&env, &value).ok())
+                == Some(symbol_short!("upgrade"))
+                && topics
+                    .get(1)
+                    .and_then(|value| Symbol::try_from_val(&env, &value).ok())
+                    == Some(symbol_short!("executed"))
+                && UpgradeExecutedEvent::try_from_val(&env, &data)
+                    .map(|event| event.admin == coordinator && event.new_wasm_hash == hash)
+                    .unwrap_or(false)
+        });
+        assert!(emitted, "UpgradeExecutedEvent was not emitted");
+    }
+}

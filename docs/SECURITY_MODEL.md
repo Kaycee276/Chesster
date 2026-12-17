@@ -9,7 +9,9 @@ It describes the code as it exists in this repository. Where the implementation
 differs from what a reader might assume, this document says so (see
 [Known gaps and observations](#known-gaps-and-observations)). For general component
 and lifecycle diagrams see [ARCHITECTURE.md](ARCHITECTURE.md); for storage layout and
-the error catalog see [SOROBAN_INTEGRATION.md](SOROBAN_INTEGRATION.md).
+the error catalog see [SOROBAN_INTEGRATION.md](SOROBAN_INTEGRATION.md); for player
+facing chess rules, tournament tiebreaks, and fair play telemetry see
+[GAME_RULES_AND_FAIR_PLAY.md](GAME_RULES_AND_FAIR_PLAY.md).
 
 ## Contents
 
