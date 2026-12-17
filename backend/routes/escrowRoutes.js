@@ -86,6 +86,35 @@ function receiptResponse(receipt = {}) {
   };
 }
 
+const STELLAR_PUBKEY_RE = /^G[A-Z2-7]{55}$/;
+
+const resolveEscrowSchema = z.object({
+  gameCode: z
+    .string({ required_error: "gameCode is required" })
+    .trim()
+    .min(1, "gameCode is required")
+    .max(32, "gameCode must be at most 32 characters")
+    .regex(/^[A-Za-z0-9_-]+$/, "gameCode contains invalid characters"),
+  winner: z
+    .union([
+      z.literal("draw"),
+      z.literal(""),
+      z.null(),
+      z.string().regex(STELLAR_PUBKEY_RE, "winner must be a valid Stellar public key"),
+    ])
+    .optional(),
+});
+
+function validateResolveRequest(req, res, next) {
+  const parsed = resolveEscrowSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json(validationErrorBody(parsed.error));
+  }
+
+  req.body = parsed.data;
+  return next();
+}
+
 /**
  * Health check
  */
@@ -242,12 +271,9 @@ router.post("/resolve", (req, res, next) => {
     return next();
   }
   return verifyCoordinatorSignature()(req, res, next);
-}, async (req, res, next) => {
+}, validateResolveRequest, async (req, res, next) => {
   try {
     const { gameCode, winner } = req.body;
-    if (!gameCode) {
-      return res.status(400).json({ error: "gameCode required" });
-    }
 
     let resolveAddress = winner;
     if (winner === "draw" || winner === null || winner === "") {
@@ -331,6 +357,8 @@ router.post("/refund", escrowMutationLimiter, verifyRequestSignature(), async (r
     return next(err);
   }
 });
+
+router.resolveEscrowSchema = resolveEscrowSchema;
 
 module.exports = router;
 

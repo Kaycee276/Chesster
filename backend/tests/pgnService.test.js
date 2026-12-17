@@ -1,4 +1,4 @@
-const { parsePgnStream, tokenizeMoveText, importPgn, STR_TAGS, getSevenTagRoster, formatSevenTagRoster, validateSevenTagRoster, generateGamePGN, escapePgnTag, validateAndFormat } = require("../services/pgnService");
+const { parsePgnStream, tokenizeMoveText, importPgn, STR_TAGS, getSevenTagRoster, formatSevenTagRoster, validateSevenTagRoster, generateGamePGN, escapePgnTag, validateAndFormat, formatTimeControlTag, formatVariantTag, formatTerminationTag, buildSupplementalPgnTags, formatPgnHeaders } = require("../services/pgnService");
 
 async function collect(input) {
 	const games = [];
@@ -322,5 +322,128 @@ describe("Seven Tag Roster", () => {
       expect(summary.games[0].error.message).toMatch(/Roster|result/);
     }
     expect(persistBatch).not.toHaveBeenCalled();
+  });
+});
+
+describe("Supplemental PGN headers", () => {
+  const baseGame = {
+    event: "Rated Match",
+    site: "Chesster",
+    date: "2026.11.19",
+    round: "1",
+    white: "Alice",
+    black: "Bob",
+    result: "1-0",
+    status: "finished",
+    end_reason: "resignation",
+    time_control_seconds: 600,
+    time_increment_seconds: 0,
+  };
+
+  test("formats TimeControl as base+increment seconds and falls back to a dash", () => {
+    expect(formatTimeControlTag(600, 0)).toBe("600+0");
+    expect(formatTimeControlTag(180, 5)).toBe("180+5");
+    expect(formatTimeControlTag("300", "2")).toBe("300+2");
+    expect(formatTimeControlTag(0, 5)).toBe("-");
+    expect(formatTimeControlTag(undefined, 0)).toBe("-");
+  });
+
+  test("normalizes non-standard variant names and omits standard chess", () => {
+    expect(formatVariantTag("chess960")).toBe("Chess960");
+    expect(formatVariantTag("Chess960")).toBe("Chess960");
+    expect(formatVariantTag("king_of_the_hill")).toBe("King of the Hill");
+    expect(formatVariantTag("three_check")).toBe("Three-check");
+    expect(formatVariantTag("fog_of_war")).toBe("Fog of War");
+    expect(formatVariantTag("standard")).toBeNull();
+    expect(formatVariantTag("")).toBeNull();
+    expect(formatVariantTag(null)).toBeNull();
+  });
+
+  test("maps end reasons to PGN Termination values", () => {
+    expect(formatTerminationTag({ status: "finished", end_reason: "resignation" })).toBe("normal");
+    expect(formatTerminationTag({ status: "finished", end_reason: "time" })).toBe("time forfeit");
+    expect(formatTerminationTag({ status: "finished", end_reason: "disconnect" })).toBe("abandoned");
+    expect(formatTerminationTag({ status: "active" })).toBe("unterminated");
+  });
+
+  test("builds Elo, clock and termination tags for a standard game", () => {
+    const tags = Object.fromEntries(
+      buildSupplementalPgnTags(
+        { ...baseGame, white_elo: 1500, black_elo: 1400 },
+        { ratings: { white: 1510, black: 1390 } }
+      )
+    );
+
+    expect(tags).toEqual({
+      WhiteElo: "1510",
+      BlackElo: "1390",
+      TimeControl: "600+0",
+      Termination: "normal",
+    });
+    expect(tags).not.toHaveProperty("Variant");
+  });
+
+  test("reads ratings from nested player records and emits a Variant tag for Chess960", () => {
+    const pgn = formatPgnHeaders(
+      {
+        ...baseGame,
+        variant: "chess960",
+        time_control_seconds: 180,
+        time_increment_seconds: 2,
+        end_reason: "time",
+        whitePlayer: { elo_rating: 1600 },
+        blackPlayer: { elo_rating: 1420 },
+      },
+      { annotator: "Chesster" }
+    );
+
+    expect(pgn).toContain('[WhiteElo "1600"]');
+    expect(pgn).toContain('[BlackElo "1420"]');
+    expect(pgn).toContain('[TimeControl "180+2"]');
+    expect(pgn).toContain('[Variant "Chess960"]');
+    expect(pgn).toContain('[Termination "time forfeit"]');
+    expect(validateSevenTagRoster(pgn).isValid).toBe(true);
+  });
+
+  test("generateGamePGN includes supplemented headers and escapes Variant values", async () => {
+    const variant = 'Custom "Variant" \\ 1';
+    const pgn = generateGamePGN(
+      {
+        ...baseGame,
+        variant,
+        time_control_seconds: 600,
+        time_increment_seconds: 5,
+      },
+      [],
+      { ratings: { white: 1200, black: "1300" } }
+    );
+
+    expect(pgn).toContain('[WhiteElo "1200"]');
+    expect(pgn).toContain('[BlackElo "1300"]');
+    expect(pgn).toContain('[TimeControl "600+5"]');
+    expect(pgn).toContain('[Variant "Custom \\"Variant\\" \\\\ 1"]');
+    expect(validateSevenTagRoster(pgn).isValid).toBe(true);
+
+    const [parsed] = await collect(pgn);
+    expect(parsed.headers.Variant).toBe(variant);
+    expect(parsed.headers.TimeControl).toBe("600+5");
+    expect(parsed.headers.WhiteElo).toBe("1200");
+    expect(parsed.headers.BlackElo).toBe("1300");
+  });
+
+  test("chessEngine.generateRichPgn uses the same supplemental headers", () => {
+    const chessEngine = require("../services/chessEngine");
+    const pgn = chessEngine.generateRichPgn([], {
+      ...baseGame,
+      variant: "chess960",
+      ratings: { white: 1450, black: 1500 },
+      timeControl: "300+3",
+    });
+
+    expect(pgn).toContain('[WhiteElo "1450"]');
+    expect(pgn).toContain('[BlackElo "1500"]');
+    expect(pgn).toContain('[TimeControl "300+3"]');
+    expect(pgn).toContain('[Variant "Chess960"]');
+    expect(pgn).toContain('[Termination "normal"]');
   });
 });
