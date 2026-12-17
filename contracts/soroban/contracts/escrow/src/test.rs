@@ -90,6 +90,31 @@ fn test_create_and_join_match() {
     approve(&env, &token, &player2, &contract_id, 1000);
     client.create_match(&game_code, &player1, &token.address, &100);
 
+    let created_topics: Vec<Val> = (
+        Symbol::new(&env, "v1"),
+        symbol_short!("created"),
+        game_code.clone(),
+    )
+        .into_val(&env);
+    let created_events: alloc::vec::Vec<_> = env
+        .events()
+        .all()
+        .iter()
+        .filter(|(id, topics, _)| id == &contract_id && topics == &created_topics)
+        .collect();
+    assert_eq!(created_events.len(), 1);
+    let created = MatchCreatedEvent::try_from_val(&env, &created_events[0].2).unwrap();
+    assert_eq!(
+        created,
+        MatchCreatedEvent {
+            game_code: game_code.clone(),
+            player1: player1.clone(),
+            token: token.address.clone(),
+            wager_amount: 100,
+            max_duration_seconds: MATCH_EXPIRATION_SECS,
+        }
+    );
+
     assert_eq!(token.balance(&player1), 900);
     assert_eq!(token.balance(&contract_id), 100);
 
@@ -106,8 +131,12 @@ fn test_create_and_join_match() {
     env.ledger().set_timestamp(1234);
     client.join_match(&game_code, &player2);
 
-    let expected_topics: Vec<Val> =
-        (Symbol::new(&env, "match_joined"), match_data.nonce).into_val(&env);
+    let expected_topics: Vec<Val> = (
+        Symbol::new(&env, "v1"),
+        symbol_short!("joined"),
+        game_code.clone(),
+    )
+        .into_val(&env);
     let joined_events: alloc::vec::Vec<_> = env
         .events()
         .all()
@@ -119,6 +148,7 @@ fn test_create_and_join_match() {
     assert_eq!(
         event,
         MatchJoinedEvent {
+            game_code: game_code.clone(),
             match_id: match_data.nonce,
             token: token.address.clone(),
             player_black: player2.clone(),
@@ -3288,6 +3318,48 @@ fn test_reentrancy_guard_allows_normal_flow() {
     approve(&env, &token, &p1, &contract_id, 1000);
     client.create_match(&gc2, &p1, &token.address, &100);
     client.cancel_pending_match(&gc2, &p1);
+}
+
+#[test]
+fn test_reentrancy_guard_released_after_create_and_join() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let coordinator = Address::generate(&env);
+    let p1 = Address::generate(&env);
+    let p2 = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let (token, token_admin_client) = create_token_contract(&env, &token_admin);
+    token_admin_client.mint(&p1, &1000);
+    token_admin_client.mint(&p2, &1000);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500);
+    client.add_whitelisted_token(&token.address);
+
+    let lock_key = symbol_short!("reentr");
+    let gc = String::from_str(&env, "RAII_GAME");
+    approve(&env, &token, &p1, &contract_id, 1000);
+    approve(&env, &token, &p2, &contract_id, 1000);
+    client.create_match(&gc, &p1, &token.address, &100);
+    env.as_contract(&contract_id, || {
+        assert_eq!(
+            env.storage().instance().get::<_, bool>(&lock_key),
+            Some(false)
+        );
+    });
+
+    client.join_match(&gc, &p2);
+    env.as_contract(&contract_id, || {
+        assert_eq!(
+            env.storage().instance().get::<_, bool>(&lock_key),
+            Some(false)
+        );
+    });
+
+    // The guard's Drop released the lock, so another guarded entrypoint succeeds.
+    let gc2 = String::from_str(&env, "RAII_GAME2");
+    approve(&env, &token, &p1, &contract_id, 1000);
+    client.create_match(&gc2, &p1, &token.address, &100);
 }
 
 #[test]
