@@ -1313,6 +1313,122 @@ async function enqueueEscrowRetry(item, customRedis = null) {
 	}
 }
 
+
+// ── Soroban contract event decoding (Issue #889) ────────────────────────────
+//
+// The escrow contract publishes lifecycle events with a few topic layouts:
+//   (v1, escrow, settled, match_id)  data: (winner, payout, fee)
+//   (v1, resolved, game_code)        data: MatchResolvedEvent
+//   (resolved, game_code)            data: MatchResolvedEvent
+//   (v1, timeout, game_code)         data: MatchTimeoutClaimedEvent
+//   (escrow, disputed)               data: (game_code, arbiter)
+//   (tourn, cancel)                  data: TournamentCancelledEvent
+// The decoder normalizes them into one shape the indexer can reconcile.
+
+const ESCROW_EVENT_TYPES = Object.freeze({
+	MATCH_SETTLED: "MatchSettled",
+	MATCH_TIMEOUT_CLAIMED: "MatchTimeoutClaimed",
+	DISPUTE_RAISED: "DisputeRaised",
+	TOURNAMENT_CANCELLED: "TournamentCancelled",
+});
+
+/** Decode a single ScVal (xdr object or base64 string) to a native JS value. */
+function decodeScVal(value) {
+	if (value === null || value === undefined) return null;
+	try {
+		const scVal = typeof value === "string" ? xdr.ScVal.fromXDR(value, "base64") : value;
+		return scValToNative(scVal);
+	} catch (_) {
+		return null;
+	}
+}
+
+function stringifyNative(value) {
+	if (value === null || value === undefined) return null;
+	if (typeof value === "bigint") return value.toString();
+	if (Buffer.isBuffer(value)) return value.toString("utf8");
+	return String(value);
+}
+
+function classifyEscrowTopics(symbols) {
+	const has = (name) => symbols.includes(name);
+	if (has("disputed")) return ESCROW_EVENT_TYPES.DISPUTE_RAISED;
+	if (has("tourn") && has("cancel")) return ESCROW_EVENT_TYPES.TOURNAMENT_CANCELLED;
+	if (has("timeout")) return ESCROW_EVENT_TYPES.MATCH_TIMEOUT_CLAIMED;
+	if (has("settled") || has("resolved")) return ESCROW_EVENT_TYPES.MATCH_SETTLED;
+	return null;
+}
+
+/**
+ * Normalize an RPC `getEvents` contract event into a reconcilable record.
+ * Returns null for events the indexer does not track.
+ *
+ * @param {object} event - Raw event from rpc.Server#getEvents().events
+ * @returns {{ id: string, type: string, matchId: string|null, tournamentId: string|null,
+ *   winner: string|null, ledger: number, txHash: string|null, pagingToken: string|null,
+ *   topics: any[], data: any }|null}
+ */
+function decodeEscrowEvent(event) {
+	if (!event || event.type === "diagnostic") return null;
+	const rawTopics = event.topic || event.topics || [];
+	const topics = rawTopics.map(decodeScVal);
+	const symbols = topics.filter((t) => typeof t === "string");
+	const type = classifyEscrowTopics(symbols);
+	if (!type) return null;
+
+	const data = decodeScVal(event.value);
+	// The identifier is the topic that is not a known event symbol: a string
+	// game code or a numeric match nonce.
+	const knownSymbols = new Set(["v1", "escrow", "settled", "resolved", "timeout", "disputed", "tourn", "cancel"]);
+	const topicId = topics.find(
+		(t) => (typeof t === "string" && !knownSymbols.has(t)) || typeof t === "bigint" || typeof t === "number"
+	);
+
+	let matchId = null;
+	let tournamentId = null;
+	let winner = null;
+
+	if (type === ESCROW_EVENT_TYPES.TOURNAMENT_CANCELLED) {
+		tournamentId = stringifyNative(data && typeof data === "object" ? data.tournament_id : topicId);
+	} else if (type === ESCROW_EVENT_TYPES.DISPUTE_RAISED) {
+		matchId = stringifyNative(Array.isArray(data) ? data[0] : data?.game_code ?? topicId);
+	} else {
+		if (data && typeof data === "object" && !Array.isArray(data)) {
+			matchId = stringifyNative(data.game_code ?? topicId);
+			winner = stringifyNative(data.winner ?? data.claimant ?? null);
+		} else {
+			matchId = stringifyNative(topicId);
+			if (Array.isArray(data)) winner = stringifyNative(data[0]);
+		}
+	}
+
+	return {
+		id: String(event.id || `${event.ledger}-${event.txHash || ""}-${symbols.join(".")}`),
+		type,
+		matchId,
+		tournamentId,
+		winner,
+		ledger: Number(event.ledger) || 0,
+		txHash: event.txHash || null,
+		pagingToken: event.pagingToken || event.id || null,
+		topics,
+		data,
+	};
+}
+
+/** Target Game.escrow_status for each decoded event type. */
+function escrowStatusForEvent(type) {
+	switch (type) {
+		case ESCROW_EVENT_TYPES.MATCH_SETTLED:
+		case ESCROW_EVENT_TYPES.MATCH_TIMEOUT_CLAIMED:
+			return "settled";
+		case ESCROW_EVENT_TYPES.DISPUTE_RAISED:
+			return "disputed";
+		default:
+			return null;
+	}
+}
+
 module.exports = {
 	init,
 	refundTournamentBuyIn,
@@ -1351,4 +1467,10 @@ module.exports = {
 	MatchNotActiveError,
 	ON_CHAIN_STATUS,
 	SETTLEMENT_LOCK_TTL_SECONDS,
+	ESCROW_EVENT_TYPES,
+	decodeScVal,
+	decodeEscrowEvent,
+	escrowStatusForEvent,
+	getEscrowContractAddress: () => ESCROW_ADDRESS,
+	getRpcUrl: () => RPC_URL,
 };

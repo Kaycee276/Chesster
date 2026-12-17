@@ -45,6 +45,12 @@ const {
   checkMoveTiming,
   recordMoveCompleted,
   clearMoveTimingState,
+  queuePremove,
+  cancelPremove,
+  clearPremoves,
+  getQueuedPremove,
+  tryExecutePremove,
+  PREMOVE_CANCELLED,
 } = require("./socket/moveAuthority");
 const gameController = require("./controllers/gameController");
 const { createRateLimiter } = require("./middleware/rateLimiter");
@@ -74,6 +80,8 @@ const {
   RequestRematchSchema,
   SendChatSchema,
   SpectatorMessageSchema,
+  RegisterPremoveSchema,
+  CancelPremoveSchema,
 } = require("./validators/socketSchemas");
 const swaggerUi = require("swagger-ui-express");
 const YAML = require("js-yaml");
@@ -307,6 +315,53 @@ function broadcastSpectatorCount(gameCode) {
   io.to(`spectator_chat:${gameCode}`).emit("spectator_count_update", { count, list: spectatorList });
 }
 
+const premoveDeps = { gameModel, chessEngine };
+// Bound the premove chain: each side holds at most one premove, so two
+// consecutive executions is the most that can legitimately happen.
+const MAX_PREMOVE_CHAIN = 2;
+
+/**
+ * Finalize a committed move (snapshot cache, timing, clocks, broadcast), then
+ * play the next player's queued premove in the same server tick if it is
+ * still legal on the new board, or discard it and emit `premove_cancelled`
+ * (Issue #890). Illegal premoves never touch game state.
+ */
+async function commitMoveAndRunPremoves(gameCode, moverColor, updated, depth = 0) {
+  // Invalidate the reconcile/reconnect snapshot cache so a client that
+  // reconciles immediately after this move sees it (Issue #434).
+  gameController.invalidateGameStateSnapshot(gameCode);
+  recordMoveCompleted(gameCode, moverColor);
+
+  let clock = null;
+  if (updated.status === "active") {
+    clock = timerService.applyMove(gameCode, moverColor);
+  } else {
+    clearMoveTimingState(gameCode);
+    await clearPremoves(premoveDeps, gameCode);
+    timerService.clearTimer(gameCode);
+    timerService.clearClock(gameCode);
+  }
+
+  broadcastGameUpdate(gameCode, { ...updated, clock });
+
+  if (updated.status !== "active" || depth >= MAX_PREMOVE_CHAIN) return;
+
+  const nextTurnColor = updated.current_turn || (moverColor === "white" ? "black" : "white");
+  const queued = await getQueuedPremove(premoveDeps, gameCode, nextTurnColor);
+  if (!queued) return;
+
+  const result = await tryExecutePremove(premoveDeps, gameCode, nextTurnColor, queued);
+  if (!result.executed) {
+    io.to(gameCode).emit(PREMOVE_CANCELLED, {
+      gameCode,
+      color: nextTurnColor,
+      reason: result.reason || "illegal-premove",
+    });
+    return;
+  }
+  await commitMoveAndRunPremoves(gameCode, nextTurnColor, result.game, depth + 1);
+}
+
 io.on("connection", (socket) => {
   socket.use(socketEventGuard.forSocket(socket));
   metricsRoutes.setConnectedClients(io.engine.clientsCount);
@@ -432,6 +487,42 @@ io.on("connection", (socket) => {
     registerPremove(gameCode, boundColor);
   });
 
+  // Server-authoritative premove queue (Issue #890): the move itself is stored
+  // server-side and played the instant the opponent's move commits, so bullet
+  // and blitz players do not lose clock time to a network round-trip.
+  socket.on(
+    "register_premove",
+    validateSocketPayload(RegisterPremoveSchema, async ({ gameCode, from, to, promotion }, ack) => {
+      const boundColor = socket.data.playerColor;
+      if (!boundColor || socket.data.gameCode !== gameCode) {
+        if (typeof ack === "function") ack({ ok: false, code: "not-a-player" });
+        return;
+      }
+      try {
+        const game = await gameModel.getGame(gameCode);
+        const result = await queuePremove(premoveDeps, gameCode, game, boundColor, { from, to, promotion });
+        if (typeof ack === "function") ack(result.ok ? { ok: true } : { ok: false, code: result.code });
+        if (result.ok) socket.emit("premove_registered", { gameCode, color: boundColor, from, to });
+      } catch (err) {
+        if (typeof ack === "function") ack({ ok: false, code: "premove-failed" });
+      }
+    })
+  );
+
+  socket.on(
+    "cancel_premove",
+    validateSocketPayload(CancelPremoveSchema, async ({ gameCode }, ack) => {
+      const boundColor = socket.data.playerColor;
+      if (!boundColor || socket.data.gameCode !== gameCode) {
+        if (typeof ack === "function") ack({ ok: false, code: "not-a-player" });
+        return;
+      }
+      const existed = await cancelPremove(premoveDeps, gameCode, boundColor);
+      socket.emit(PREMOVE_CANCELLED, { gameCode, color: boundColor, reason: "cancelled" });
+      if (typeof ack === "function") ack({ ok: true, cancelled: existed });
+    })
+  );
+
   socket.on("make-move", async ({ gameCode, from, to, promotion, premove } = {}) => {
     const moveStartedAt = Date.now();
     if (!gameCode) return;
@@ -470,24 +561,11 @@ io.on("connection", (socket) => {
       }
 
       const moverColor = game.current_turn;
+      // A manual move supersedes any premove this player still had queued.
+      await cancelPremove(premoveDeps, gameCode, moverColor);
       const updated = await gameModel.makeMove(gameCode, from, to, promotion);
       metricsRoutes.observeMoveLatency(moveStartedAt);
-      // Invalidate the reconcile/reconnect snapshot cache so a client that
-      // reconciles immediately after this move sees it, not a stale snapshot
-      // (Issue #434).
-      gameController.invalidateGameStateSnapshot(gameCode);
-      recordMoveCompleted(gameCode, moverColor);
-
-      let clock = null;
-      if (updated.status !== "active") clearMoveTimingState(gameCode);
-      if (updated.status === "active") {
-        clock = timerService.applyMove(gameCode, moverColor);
-      } else {
-        timerService.clearTimer(gameCode);
-        timerService.clearClock(gameCode);
-      }
-
-      broadcastGameUpdate(gameCode, { ...updated, clock });
+      await commitMoveAndRunPremoves(gameCode, moverColor, updated);
     } catch (err) {
       socket.emit("move-rejected", { gameCode, reason: "invalid-move", message: err.message });
     }
@@ -899,16 +977,28 @@ app.set("io", io);
 timerService.init(io);
 sessionService.setIo(io);
 const botService = require("./services/botService");
+const { createSorobanEventIndexerFromEnv } = require("./workers/sorobanEventIndexer");
+let sorobanEventIndexer = null;
 if (require.main === module) {
   for (const signal of ["SIGTERM", "SIGINT"]) {
     process.on(signal, async () => {
       try {
+        // Stop polling Soroban RPC and let an in-flight page finish (Issue #889).
+        if (sorobanEventIndexer) await sorobanEventIndexer.stop();
         // Terminate bot workers and kill their Stockfish processes so none are orphaned.
         await botService.shutdown();
       } finally {
         process.exit(0);
       }
     });
+  }
+  // Reconcile escrow state changed directly on-chain (disputes, timeout
+  // claims, emergency refunds) back into PostgreSQL (Issue #889).
+  try {
+    sorobanEventIndexer = createSorobanEventIndexerFromEnv();
+    if (sorobanEventIndexer) sorobanEventIndexer.start();
+  } catch (error) {
+    logger.error("Soroban event indexer failed to start", { error: error.message });
   }
   eventConsumer
     .start()
