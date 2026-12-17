@@ -1612,6 +1612,18 @@ pub struct PlatformMetrics {
     pub total_rake_collected: i128,
 }
 
+/// Consolidated read-only administrative settings for RPC health checks.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminConfigSnapshot {
+    pub admin: Address,
+    pub coordinator: Address,
+    pub protocol_fee_bps: u32,
+    pub side_bet_fee_bps: u32,
+    pub is_paused: bool,
+    pub match_timeout_secs: u64,
+}
+
 /// Chesster Escrow Smart Contract instance.
 #[contract]
 pub struct ChessterEscrow;
@@ -1655,6 +1667,27 @@ impl ChessterEscrow {
             },
         );
         Self::bump_entry_ttl(&env, &DataKey::Metrics);
+    }
+
+    /// Returns the semantic version embedded from the escrow crate manifest.
+    pub fn get_contract_version(env: Env) -> String {
+        String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+
+    /// Returns all administrative settings commonly needed by off-chain probes.
+    pub fn get_admin_config(env: Env) -> Result<AdminConfigSnapshot, EscrowError> {
+        if !env.storage().instance().has(&DataKey::Initialized) {
+            return Err(EscrowError::NotInitialized);
+        }
+        let coordinator = Self::get_coordinator(env.clone());
+        Ok(AdminConfigSnapshot {
+            admin: coordinator.clone(),
+            coordinator,
+            protocol_fee_bps: Self::get_fee_bps(env.clone()),
+            side_bet_fee_bps: Self::get_side_bet_fee_bps(env.clone()),
+            is_paused: Self::is_paused(env.clone()),
+            match_timeout_secs: Self::get_match_timeout(env),
+        })
     }
 
     /// Sets the coordinator's Ed25519 public key for signature verification.
