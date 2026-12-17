@@ -1076,9 +1076,10 @@ mod cancellation_stake_conservation_tests {
 #[cfg(test)]
 mod dispute_window_tests {
     use super::*;
-    use soroban_sdk::testutils::Ledger;
+    use soroban_sdk::testutils::{Events, Ledger};
     use soroban_sdk::token::{Client as TokenClient, StellarAssetClient as TokenAdminClient};
     use soroban_sdk::Vec as SorobanVec;
+    use soroban_sdk::{symbol_short, IntoVal, Symbol, TryFromVal, Val};
 
     fn setup_active_match<'a>(
         env: &'a Env,
@@ -1188,6 +1189,42 @@ mod dispute_window_tests {
         let finalize_res = client.try_finalize_match(&game_code);
         assert!(finalize_res.is_err());
         assert_eq!(token.balance(&contract_id), wager * 2);
+    }
+
+    #[test]
+    fn test_raise_dispute_emits_typed_event() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, _token, contract_id, _coordinator, player1, _player2, game_code) =
+            setup_active_match(&env, wager);
+
+        client.raise_dispute(&game_code, &player1);
+
+        let expected_topics: SorobanVec<Val> = soroban_sdk::vec![
+            &env,
+            Symbol::new(&env, "v1").into_val(&env),
+            symbol_short!("dispute").into_val(&env),
+            game_code.clone().into_val(&env),
+        ];
+        let expected_payload = DisputeRaisedEvent {
+            game_code: game_code.clone(),
+            raised_by: player1.clone(),
+            created_at: 1_000_000,
+            release_at: 1_000_000 + DISPUTE_TIMELOCK_SECS,
+        };
+
+        let events = env.events().all();
+        let found = events.iter().any(|event| {
+            event.0 == contract_id
+                && event.1 == expected_topics
+                && DisputeRaisedEvent::try_from_val(&env, &event.2).ok()
+                    == Some(expected_payload.clone())
+        });
+
+        assert!(
+            found,
+            "expected v1 dispute event with DisputeRaisedEvent payload"
+        );
     }
 
     #[test]

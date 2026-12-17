@@ -613,3 +613,49 @@ model WebhookDeadLetterQueue {
   @@index([event_type], map: "idx_webhook_dlq_event_type")
   @@map("webhook_dead_letter_queue")
 }
+
+// ---------------------------------------------------------------------------
+// 8. Chess Studies
+// ---------------------------------------------------------------------------
+
+model ChessStudy {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  slug          String   @unique @default(dbgenerated("('study-'::text || replace(gen_random_uuid()::text, '-'::text, ''::text))")) @db.VarChar(160)
+  owner_wallet  String   @db.VarChar(255)
+  title         String   @db.VarChar(160)
+  description   String   @default("") @db.Text
+  visibility    String   @default("private") @db.VarChar(16)
+  tags          String[] @default([])
+  chapter_count Int      @default(0)
+  views_count   Int      @default(0)
+  created_at    DateTime @default(now()) @db.Timestamptz(6)
+  updated_at    DateTime @default(now()) @db.Timestamptz(6)
+
+  chapters StudyChapter[]
+
+  @@index([owner_wallet], map: "idx_chess_studies_owner_wallet")
+  @@index([visibility, updated_at(sort: Desc)], map: "idx_chess_studies_visibility_updated_at")
+  @@index([tags(ops: ArrayOps)], type: Gin, map: "idx_chess_studies_tags_gin")
+  @@map("chess_studies")
+}
+
+model StudyChapter {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  study_id    String   @db.Uuid
+  position    Int
+  title       String   @db.VarChar(160)
+  initial_fen String   @default("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1") @db.Text
+  orientation String   @default("white") @db.VarChar(10)
+  move_tree   Json     @default("{}") @db.JsonB
+  annotations Json     @default("{}") @db.JsonB
+  pgn         String   @default("") @db.Text
+  notes       String   @default("") @db.Text
+  created_at  DateTime @default(now()) @db.Timestamptz(6)
+  updated_at  DateTime @default(now()) @db.Timestamptz(6)
+
+  study ChessStudy @relation(fields: [study_id], references: [id], onDelete: Cascade)
+
+  @@unique([study_id, position])
+  @@index([study_id], map: "idx_study_chapters_study_id")
+  @@map("study_chapters")
+}

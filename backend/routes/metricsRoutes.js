@@ -48,6 +48,12 @@ const socketEventsThrottled = new client.Counter({
   help: "Socket.IO events dropped by event flood protection",
   registers: [register],
 });
+const geoComplianceBlocks = new client.Counter({
+  name: "chesster_geo_compliance_blocks_total",
+  help: "Geo compliance blocks for wagered requests by country and reason",
+  labelNames: ["country", "reason"],
+  registers: [register],
+});
 const redisPingLatencyMs = new client.Gauge({
   name: "chesster_redis_ping_latency_ms",
   help: "Redis PING round-trip latency in milliseconds",
@@ -153,6 +159,12 @@ function recordSocketEventThrottled() {
   socketEventsThrottled.inc();
 }
 
+function recordGeoComplianceBlock(country, reason) {
+  const countryLabel = String(country || "UNKNOWN").trim().toUpperCase() || "UNKNOWN";
+  const reasonLabel = String(reason || "unknown").trim().toLowerCase() || "unknown";
+  geoComplianceBlocks.inc({ country: countryLabel, reason: reasonLabel });
+}
+
 function observeMatchmakingWait(durationInSeconds) {
   if (typeof durationInSeconds === "number" && !isNaN(durationInSeconds)) {
     matchmakingWaitHistogram.observe(Math.max(0, durationInSeconds));
@@ -235,6 +247,7 @@ router.activeGames = activeGames;
 router.activeTournaments = activeTournaments;
 router.moveLatency = moveLatency;
 router.escrowSettlements = escrowSettlements;
+router.geoComplianceBlocks = geoComplianceBlocks;
 router.redisPingLatencyMs = redisPingLatencyMs;
 router.redisConnectedClients = redisConnectedClients;
 router.redisUsedMemoryBytes = redisUsedMemoryBytes;
@@ -248,6 +261,7 @@ router.socketFloodDisconnects = socketFloodDisconnects;
 router.socketEventsThrottled = socketEventsThrottled;
 router.recordSocketFloodDisconnect = recordSocketFloodDisconnect;
 router.recordSocketEventThrottled = recordSocketEventThrottled;
+router.recordGeoComplianceBlock = recordGeoComplianceBlock;
 router.collectRedisMetrics = collectRedisMetrics;
 
 // Issue #659 exports

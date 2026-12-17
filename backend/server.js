@@ -211,6 +211,7 @@ app.use("/api/endgame", endgameRoutes);
 app.use("/api/studies", studyRoutes);
 app.use("/api", achievementRoutes);
 app.use(metricsRoutes);
+app.use("/api", metricsRoutes);
 
 // Root endpoint
 app.get("/", (req, res) => {

@@ -40,16 +40,31 @@ function isTransientError(err) {
 
 let poolInstance = null;
 
+function resolveSslConfig(connectionString) {
+  const sslMode = String(process.env.DATABASE_SSL || process.env.PGSSLMODE || "")
+    .trim()
+    .toLowerCase();
+
+  if (["disable", "disabled", "false", "0", "off", "no"].includes(sslMode)) return false;
+  if (["require", "required", "true", "1", "on", "yes"].includes(sslMode)) {
+    return { rejectUnauthorized: false };
+  }
+  if (["verify-ca", "verify-full"].includes(sslMode)) {
+    return { rejectUnauthorized: true };
+  }
+
+  return process.env.NODE_ENV === "production" ||
+    (connectionString && !connectionString.includes("localhost"))
+    ? { rejectUnauthorized: false }
+    : false;
+}
+
 function getPool() {
   if (!poolInstance) {
     const connectionString = process.env.DATABASE_URL;
     poolInstance = new Pool({
       connectionString,
-      ssl:
-        process.env.NODE_ENV === "production" ||
-        (connectionString && !connectionString.includes("localhost"))
-          ? { rejectUnauthorized: false }
-          : false,
+      ssl: resolveSslConfig(connectionString),
       max: parseInt(process.env.PG_MAX_POOL_SIZE || "20", 10),
       idleTimeoutMillis: parseInt(process.env.PG_IDLE_TIMEOUT_MS || "10000", 10),
       connectionTimeoutMillis: parseInt(process.env.PG_CONN_TIMEOUT_MS || "5000", 10),
@@ -396,6 +411,7 @@ const db = {
     return { __raw: sql };
   },
   getPool,
+  resolveSslConfig,
   queryWithRetry,
   isTransientError,
   TRANSIENT_ERROR_CODES,

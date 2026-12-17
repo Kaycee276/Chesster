@@ -118,7 +118,7 @@ class StudyService {
 			.from("study_chapters")
 			.select("*")
 			.eq("study_id", studyId)
-			.order("order_index", { ascending: true });
+			.order("position", { ascending: true });
 		if (error) throw error;
 
 		return { ...study, chapters: chapters || [] };
@@ -174,7 +174,7 @@ class StudyService {
 			.from("study_chapters")
 			.select("*")
 			.eq("study_id", studyId)
-			.order("order_index", { ascending: true });
+			.order("position", { ascending: true });
 		if (error) throw error;
 		return data || [];
 	}
@@ -187,6 +187,11 @@ class StudyService {
 		if (existing.length >= MAX_CHAPTERS_PER_STUDY) {
 			throw makeError(`Study cannot exceed ${MAX_CHAPTERS_PER_STUDY} chapters`, 400);
 		}
+		const nextPosition =
+			existing.reduce(
+				(maxPosition, chapter) => Math.max(maxPosition, Number(chapter.position) || 0),
+				-1,
+			) + 1;
 
 		const initialFen = chapterInput.initialFen || chapterInput.initial_fen || DEFAULT_FEN;
 		if (!chessEngine.isValidFenStructure(initialFen)) {
@@ -201,7 +206,7 @@ class StudyService {
 			notes: sanitizeStudyText(chapterInput.notes || ""),
 			orientation: chapterInput.orientation === "black" ? "black" : "white",
 			annotations: chapterInput.annotations || {},
-			order_index: existing.length,
+			position: nextPosition,
 			created_at: new Date().toISOString(),
 			updated_at: new Date().toISOString(),
 		};
@@ -255,10 +260,26 @@ class StudyService {
 			throw makeError("orderedIds array is required", 400);
 		}
 
+		const existing = await this._listChapters(studyId);
+		const temporaryOffset =
+			existing.reduce(
+				(maxPosition, chapter) => Math.max(maxPosition, Number(chapter.position) || 0),
+				-1,
+			) + 1;
+
 		for (let i = 0; i < orderedIds.length; i++) {
 			const { error } = await this.db
 				.from("study_chapters")
-				.update({ order_index: i, updated_at: new Date().toISOString() })
+				.update({ position: temporaryOffset + i, updated_at: new Date().toISOString() })
+				.eq("id", orderedIds[i])
+				.eq("study_id", studyId);
+			if (error) throw error;
+		}
+
+		for (let i = 0; i < orderedIds.length; i++) {
+			const { error } = await this.db
+				.from("study_chapters")
+				.update({ position: i, updated_at: new Date().toISOString() })
 				.eq("id", orderedIds[i])
 				.eq("study_id", studyId);
 			if (error) throw error;
