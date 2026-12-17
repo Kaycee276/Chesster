@@ -9,6 +9,9 @@ This document outlines the local development setup, CI verification checks, and 
 For the complete local Soroban Testnet, Friendbot, contract deployment, and
 Freighter walkthrough, see [`docs/STELLAR_TESTNET_SETUP.md`](docs/STELLAR_TESTNET_SETUP.md).
 
+For zero-faucet development with a local Stellar Quickstart network, see
+[`docs/LOCALNET_TESTING_GUIDE.md`](docs/LOCALNET_TESTING_GUIDE.md).
+
 ### 1. Node.js Version
 
 This project requires **Node.js 20.18.0** or higher. The `.nvmrc` file at the repository root specifies the exact version used in CI.

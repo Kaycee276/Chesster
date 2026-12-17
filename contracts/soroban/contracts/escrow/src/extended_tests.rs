@@ -1386,8 +1386,9 @@ mod dispute_window_tests {
 #[cfg(test)]
 mod kelvin_escrow_feature_tests {
     use super::*;
-    use soroban_sdk::testutils::Ledger;
+    use soroban_sdk::testutils::{Events, Ledger};
     use soroban_sdk::token::{Client as TokenClient, StellarAssetClient as TokenAdminClient};
+    use soroban_sdk::TryFromVal;
 
     fn setup_env<'a>(
         env: &'a Env,
@@ -1747,5 +1748,265 @@ mod kelvin_escrow_feature_tests {
         assert_eq!(client.get_accrued_protocol_fees(&token_b.address), 0);
         assert_eq!(token_a.balance(&contract_id), 0);
         assert_eq!(token_b.balance(&contract_id), 0);
+    }
+
+    #[test]
+    fn test_side_bet_refunds_return_full_principal_without_fee_and_emit_event() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, token_admin_client, contract_id, _coordinator, player1, player2) =
+            setup_env(&env, wager);
+
+        let bettor = Address::generate(&env);
+        let white_stake = 1_500_000i128;
+        let black_stake = 750_000i128;
+        let total_stake = white_stake + black_stake;
+        let initial_bettor_balance = total_stake * 3;
+        token_admin_client.mint(&bettor, &initial_bettor_balance);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 5), &expiry);
+        token.approve(&player2, &contract_id, &(wager * 5), &expiry);
+        token.approve(&bettor, &contract_id, &initial_bettor_balance, &expiry);
+
+        let draw_game = String::from_str(&env, "DRAW-REFUND");
+        let cancel_game = String::from_str(&env, "CANCEL-REFUND");
+        let refund_game = String::from_str(&env, "TIMEOUT-REFUND");
+        let games = [draw_game.clone(), cancel_game.clone(), refund_game.clone()];
+
+        for game_code in games.iter() {
+            client.create_match(game_code, &player1, &token.address, &wager);
+            client.join_match(game_code, &player2);
+            client.place_side_bet(game_code, &bettor, &player1, &token.address, &white_stake);
+            client.place_side_bet(game_code, &bettor, &player2, &token.address, &black_stake);
+        }
+
+        client.resolve_match(&draw_game, &None);
+        client.request_cancellation(&cancel_game, &player1);
+        client.request_cancellation(&cancel_game, &player2);
+        let now = env.ledger().timestamp();
+        env.ledger().set_timestamp(now + MATCH_EXPIRATION_SECS + 1);
+        client.claim_refund(&refund_game, &player1);
+
+        let mut balance_after_stakes = token.balance(&bettor);
+        for game_code in games.iter() {
+            let ledger = client.get_side_bet_ledger(game_code).unwrap();
+            assert_eq!(ledger.outcome, SideBetOutcome::Refund);
+            assert_eq!(ledger.fee_collected, 0);
+
+            let balance_before_claim = token.balance(&bettor);
+            let payout = client.claim_side_bet(game_code, &bettor);
+            let claim_events = env.events().all();
+            let balance_after_claim = token.balance(&bettor);
+            assert_eq!(payout, total_stake);
+            assert_eq!(balance_after_claim, balance_before_claim + total_stake);
+            assert_eq!(balance_after_claim, balance_after_stakes + total_stake);
+
+            let refunded_event = claim_events.iter().any(|(_, topics, data)| {
+                let topic = topics
+                    .get(0)
+                    .and_then(|value| Symbol::try_from_val(&env, &value).ok());
+                topic == Some(symbol_short!("side_ref"))
+                    && SideBetRefundedEvent::try_from_val(&env, &data)
+                        .map(|event| {
+                            event.game_code == game_code.clone()
+                                && event.bettor == bettor
+                                && event.amount == total_stake
+                        })
+                        .unwrap_or(false)
+            });
+            assert!(refunded_event, "SideBetRefundedEvent was not emitted");
+
+            assert_eq!(
+                client.try_claim_side_bet(game_code, &bettor).unwrap_err(),
+                Ok(soroban_sdk::Error::from_contract_error(
+                    EscrowError::SideBetNotFound as u32
+                ))
+            );
+            balance_after_stakes += total_stake;
+        }
+
+        assert_eq!(token.balance(&bettor), initial_bettor_balance);
+        assert_eq!(token.balance(&contract_id), 0);
+    }
+
+    #[test]
+    fn test_player_daily_cap_enforced_on_create_and_join() {
+        let env = Env::default();
+        let wager = 1_000_000i128;
+        let (client, token, token_admin_client, contract_id, _coordinator, player1, player2) =
+            setup_env(&env, wager);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 10), &expiry);
+        token.approve(&player2, &contract_id, &(wager * 10), &expiry);
+
+        client.set_player_daily_cap(&player1, &(wager * 2));
+        let first = String::from_str(&env, "CAP-CREATE-1");
+        let second = String::from_str(&env, "CAP-CREATE-2");
+        let blocked = String::from_str(&env, "CAP-CREATE-3");
+        client.create_match(&first, &player1, &token.address, &wager);
+        client.create_match(&second, &player1, &token.address, &wager);
+        assert_eq!(
+            client
+                .try_create_match(&blocked, &player1, &token.address, &wager)
+                .unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::WagerAboveMaximum as u32
+            ))
+        );
+        assert_eq!(
+            client.get_player_daily_cap(&player1).unwrap().spent_today,
+            wager * 2
+        );
+
+        let third_player = Address::generate(&env);
+        token_admin_client.mint(&third_player, &(wager * 2));
+        token.approve(&third_player, &contract_id, &(wager * 2), &expiry);
+        client.set_player_daily_cap(&player2, &wager);
+
+        let join_first = String::from_str(&env, "CAP-JOIN-1");
+        let join_second = String::from_str(&env, "CAP-JOIN-2");
+        client.create_match(&join_first, &third_player, &token.address, &wager);
+        client.join_match(&join_first, &player2);
+
+        client.create_match(&join_second, &third_player, &token.address, &wager);
+        assert_eq!(
+            client.try_join_match(&join_second, &player2).unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::WagerAboveMaximum as u32
+            ))
+        );
+
+        assert_eq!(
+            client.try_set_player_daily_cap(&player2, &-1).unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::InvalidWager as u32
+            ))
+        );
+    }
+
+    #[test]
+    fn test_player_daily_cap_resets_after_24_hours() {
+        let env = Env::default();
+        let wager = 1_000_000i128;
+        let (client, token, _token_admin, contract_id, _coordinator, player1, _player2) =
+            setup_env(&env, wager);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 10), &expiry);
+        client.set_player_daily_cap(&player1, &wager);
+
+        let started_at = env.ledger().timestamp();
+        let first = String::from_str(&env, "CAP-RESET-1");
+        let second = String::from_str(&env, "CAP-RESET-2");
+        client.create_match(&first, &player1, &token.address, &wager);
+        assert_eq!(
+            client
+                .try_create_match(&second, &player1, &token.address, &wager)
+                .unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::WagerAboveMaximum as u32
+            ))
+        );
+
+        env.ledger()
+            .set_timestamp(started_at + DAILY_WAGER_CAP_WINDOW_SECS);
+        client.create_match(&second, &player1, &token.address, &wager);
+
+        let record = client.get_player_daily_cap(&player1).unwrap();
+        assert_eq!(record.spent_today, wager);
+        assert_eq!(
+            record.window_start,
+            started_at + DAILY_WAGER_CAP_WINDOW_SECS
+        );
+    }
+
+    #[test]
+    fn test_player_daily_cap_increase_waits_for_cooldown_and_decrease_is_immediate() {
+        let env = Env::default();
+        let wager = 1_000_000i128;
+        let (client, token, _token_admin, contract_id, _coordinator, player1, _player2) =
+            setup_env(&env, wager);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 10), &expiry);
+
+        client.set_player_daily_cap(&player1, &(wager * 5));
+        client.set_player_daily_cap(&player1, &(wager * 2));
+        let decreased = client.get_player_daily_cap(&player1).unwrap();
+        assert_eq!(decreased.cap_amount, wager * 2);
+        assert_eq!(decreased.pending_cap, None);
+
+        let too_large = String::from_str(&env, "CAP-COOL-TOO-LARGE");
+        assert_eq!(
+            client
+                .try_create_match(&too_large, &player1, &token.address, &(wager * 3))
+                .unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::WagerAboveMaximum as u32
+            ))
+        );
+
+        let increased_at = env.ledger().timestamp();
+        client.set_player_daily_cap(&player1, &(wager * 4));
+        let pending = client.get_player_daily_cap(&player1).unwrap();
+        assert_eq!(pending.cap_amount, wager * 2);
+        assert_eq!(pending.pending_cap, Some(wager * 4));
+        assert_eq!(
+            pending.pending_effective_at,
+            increased_at + DAILY_WAGER_CAP_COOLDOWN_SECS
+        );
+
+        let allowed_after_cooldown = String::from_str(&env, "CAP-COOL-OK");
+        env.ledger()
+            .set_timestamp(increased_at + DAILY_WAGER_CAP_COOLDOWN_SECS - 1);
+        assert_eq!(
+            client
+                .try_create_match(
+                    &allowed_after_cooldown,
+                    &player1,
+                    &token.address,
+                    &(wager * 3)
+                )
+                .unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::WagerAboveMaximum as u32
+            ))
+        );
+
+        env.ledger()
+            .set_timestamp(increased_at + DAILY_WAGER_CAP_COOLDOWN_SECS);
+        client.create_match(
+            &allowed_after_cooldown,
+            &player1,
+            &token.address,
+            &(wager * 3),
+        );
+        let applied = client.get_player_daily_cap(&player1).unwrap();
+        assert_eq!(applied.cap_amount, wager * 4);
+        assert_eq!(applied.pending_cap, None);
+
+        client.set_player_daily_cap(&player1, &0);
+        let pending_removal = client.get_player_daily_cap(&player1).unwrap();
+        assert_eq!(pending_removal.cap_amount, wager * 4);
+        assert_eq!(pending_removal.pending_cap, Some(0));
+
+        let blocked_removal = String::from_str(&env, "CAP-REMOVE-BLOCKED");
+        assert_eq!(
+            client
+                .try_create_match(&blocked_removal, &player1, &token.address, &(wager * 5))
+                .unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::WagerAboveMaximum as u32
+            ))
+        );
+
+        env.ledger()
+            .set_timestamp(pending_removal.pending_effective_at);
+        let removed = client.get_player_daily_cap(&player1).unwrap();
+        assert_eq!(removed.cap_amount, 0);
+        assert_eq!(removed.pending_cap, None);
+        client.create_match(&blocked_removal, &player1, &token.address, &(wager * 5));
     }
 }
