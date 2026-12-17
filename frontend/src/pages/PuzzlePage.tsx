@@ -1,11 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
 import { type Puzzle, puzzleApi } from "../api/puzzleApi";
 import { useToastStore } from "../store/toastStore";
-import { Loader2, RotateCcw, Lightbulb, Home, Flame, Check, Trophy, X } from "lucide-react";
+import { Loader2, RotateCcw, Lightbulb, Home, Flame, Check, Trophy, X, RefreshCw, Play, Timer } from "lucide-react";
 import { useGameStore } from "../store/gameStore";
 import { soundService } from "../services/soundService";
 import { usePuzzleStreak } from "../hooks/usePuzzleStreak";
+import {
+  type PuzzleRushFinishReason,
+  type PuzzleRushResult,
+  type PuzzleRushVariant,
+  usePuzzleRush,
+} from "../hooks/usePuzzleRush";
+import PromotionModal from "../components/PromotionModal";
+import { BOARD_THEMES, useThemeStore, type PieceSetKey } from "../store/themeStore";
+import { getPieceGlyph, getPieceSvgDataUri } from "../services/pieceThemeService";
+import { getSquareAriaLabel, PIECE_NAMES, squareName } from "../utils/boardA11y";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 
 interface PuzzleMove {
   from: [number, number];
@@ -13,20 +24,7 @@ interface PuzzleMove {
   promotion?: string;
 }
 
-const PIECE_SYMBOLS: Record<string, string> = {
-  K: "♔",
-  Q: "♕",
-  R: "♖",
-  B: "♗",
-  N: "♘",
-  P: "♙",
-  k: "♚",
-  q: "♛",
-  r: "♜",
-  b: "♝",
-  n: "♞",
-  p: "♟",
-};
+type PuzzleMode = "daily" | "adaptive" | "rush";
 
 const WHITE_PIECE_STYLE: React.CSSProperties = {
   color: "#ffffff",
@@ -39,6 +37,78 @@ const BLACK_PIECE_STYLE: React.CSSProperties = {
   textShadow: "-1.5px -1.5px 0 #fff, 1.5px -1.5px 0 #fff, -1.5px 1.5px 0 #fff, 1.5px 1.5px 0 #fff",
   WebkitTextStroke: "0.5px #fff",
 };
+
+interface PendingDrag {
+  row: number;
+  col: number;
+  piece: string;
+  pointerId: number;
+  pointerType: string;
+  startX: number;
+  startY: number;
+}
+
+interface DragState {
+  from: [number, number];
+  piece: string;
+  pointerId: number;
+  pointerType: string;
+  x: number;
+  y: number;
+}
+
+function PuzzlePiece({
+  piece,
+  pieceSet,
+  testId,
+  sizePx,
+}: {
+  piece: string;
+  pieceSet: PieceSetKey;
+  testId?: string;
+  sizePx?: number;
+}) {
+  const [assetFailed, setAssetFailed] = useState(false);
+  const svgUri = useMemo(() => getPieceSvgDataUri(pieceSet, piece), [pieceSet, piece]);
+  const glyph = getPieceGlyph(pieceSet, piece);
+  const colorName = piece === piece.toUpperCase() ? "White" : "Black";
+  const label = `${colorName} ${PIECE_NAMES[piece.toLowerCase()] ?? "piece"}`;
+  const defaultSize = sizePx ?? 40;
+
+  if (assetFailed || !svgUri) {
+    return (
+      <span
+        data-testid={testId}
+        data-piece={piece}
+        data-piece-set={pieceSet}
+        data-fallback="true"
+        role="img"
+        aria-label={label}
+        className="leading-none pointer-events-none select-none"
+        style={{
+          fontSize: `${defaultSize * 0.92}px`,
+          ...(piece === piece.toUpperCase() ? WHITE_PIECE_STYLE : BLACK_PIECE_STYLE),
+        }}
+      >
+        {glyph}
+      </span>
+    );
+  }
+
+  return (
+    <img
+      data-testid={testId}
+      data-piece={piece}
+      data-piece-set={pieceSet}
+      src={svgUri}
+      alt={label}
+      draggable={false}
+      onError={() => setAssetFailed(true)}
+      className="pointer-events-none select-none"
+      style={{ width: defaultSize, height: defaultSize }}
+    />
+  );
+}
 
 /**
  * Parse FEN notation and convert to board array (8x8).
@@ -80,20 +150,38 @@ function applyMove(board: string[][], move: PuzzleMove): string[][] {
   return newBoard;
 }
 
+function normalizePromotionPiece(piece: string, promotion: string): string {
+  return piece === piece.toUpperCase() ? promotion.toUpperCase() : promotion.toLowerCase();
+}
+
 function PuzzleBoard({
   board,
   onMove,
   highlightedSquare,
   lastMove,
+  orientation,
+  interactive = true,
 }: {
   board: string[][];
-  onMove: (from: [number, number], to: [number, number]) => void;
+  onMove: (from: [number, number], to: [number, number], promotion?: string) => void;
   highlightedSquare?: [number, number] | null;
   lastMove?: { from: [number, number]; to: [number, number] } | null;
+  orientation: "white" | "black";
+  interactive?: boolean;
 }) {
   const boardWrapperRef = useRef<HTMLDivElement>(null);
+  const boardGridRef = useRef<HTMLDivElement>(null);
   const [boardPx, setBoardPx] = useState(400);
   const [selectedSquare, setSelectedSquare] = useState<[number, number] | null>(null);
+  const [dragState, setDragState] = useState<DragState | null>(null);
+  const [hoveredSquare, setHoveredSquare] = useState<[number, number] | null>(null);
+  const pendingDragRef = useRef<PendingDrag | null>(null);
+  const suppressClickRef = useRef(false);
+  const boardThemeKey = useThemeStore((state) => state.boardTheme);
+  const pieceSet = useThemeStore((state) => state.pieceSet);
+  const boardTheme = BOARD_THEMES.find((theme) => theme.key === boardThemeKey) ?? BOARD_THEMES[0];
+  const hasPointerEvents = typeof window !== "undefined" && "PointerEvent" in window;
+  const dragThresholdPx = 6;
 
   useEffect(() => {
     const el = boardWrapperRef.current;
@@ -108,7 +196,38 @@ function PuzzleBoard({
     return () => obs.disconnect();
   }, []);
 
+  const sameSquare = (first: [number, number] | null, second: [number, number] | null) =>
+    Boolean(first && second && first[0] === second[0] && first[1] === second[1]);
+
+  const squareFromPoint = (clientX: number, clientY: number): [number, number] | null => {
+    const rect = boardGridRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    if (x < 0 || y < 0 || x >= rect.width || y >= rect.height) return null;
+    const displayCol = Math.min(7, Math.floor((x / rect.width) * 8));
+    const displayRow = Math.min(7, Math.floor((y / rect.height) * 8));
+    return orientation === "black"
+      ? [7 - displayRow, 7 - displayCol]
+      : [displayRow, displayCol];
+  };
+
+  const squareFromTarget = (target: EventTarget | null): [number, number] | null => {
+    if (!(target instanceof Element)) return null;
+    const square = target.closest<HTMLElement>("[data-puzzle-row][data-puzzle-col]");
+    if (!square || !boardGridRef.current?.contains(square)) return null;
+    return [Number(square.dataset.puzzleRow), Number(square.dataset.puzzleCol)];
+  };
+
+  const resolveDropSquare = (clientX: number, clientY: number, target: EventTarget | null) =>
+    squareFromPoint(clientX, clientY) ?? squareFromTarget(target);
+
   const handleSquareClick = (row: number, col: number) => {
+    if (!interactive) return;
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return;
+    }
     if (!selectedSquare) {
       if (board[row][col] !== ".") {
         setSelectedSquare([row, col]);
@@ -123,6 +242,122 @@ function PuzzleBoard({
     }
   };
 
+  const handlePointerDown = (event: React.PointerEvent, row: number, col: number) => {
+    if (!interactive || (event.pointerType === "mouse" && event.button !== 0)) return;
+    const piece = board[row][col];
+    if (!piece || piece === ".") return;
+    pendingDragRef.current = {
+      row,
+      col,
+      piece,
+      pointerId: event.pointerId,
+      pointerType: event.pointerType,
+      startX: event.clientX,
+      startY: event.clientY,
+    };
+  };
+
+  const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const pending = pendingDragRef.current;
+    if (pending && pending.pointerId === event.pointerId && !dragState) {
+      const distance = Math.hypot(event.clientX - pending.startX, event.clientY - pending.startY);
+      if (distance >= dragThresholdPx) {
+        event.currentTarget.setPointerCapture?.(event.pointerId);
+        pendingDragRef.current = null;
+        setSelectedSquare([pending.row, pending.col]);
+        setDragState({
+          from: [pending.row, pending.col],
+          piece: pending.piece,
+          pointerId: pending.pointerId,
+          pointerType: pending.pointerType,
+          x: event.clientX,
+          y: event.clientY,
+        });
+        setHoveredSquare(squareFromPoint(event.clientX, event.clientY) ?? squareFromTarget(event.target));
+      }
+      return;
+    }
+
+    if (dragState && dragState.pointerId === event.pointerId) {
+      setDragState((previous) =>
+        previous ? { ...previous, x: event.clientX, y: event.clientY } : previous
+      );
+      const nextSquare = squareFromPoint(event.clientX, event.clientY) ?? squareFromTarget(event.target);
+      setHoveredSquare((previous) => (sameSquare(previous, nextSquare) ? previous : nextSquare));
+    }
+  };
+
+  const handlePointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    const pending = pendingDragRef.current;
+    if (pending?.pointerId === event.pointerId) pendingDragRef.current = null;
+    if (!dragState || dragState.pointerId !== event.pointerId) return;
+
+    const from = dragState.from;
+    const target = resolveDropSquare(event.clientX, event.clientY, event.target);
+    setDragState(null);
+    setHoveredSquare(null);
+    setSelectedSquare(null);
+    suppressClickRef.current = true;
+    window.setTimeout(() => {
+      suppressClickRef.current = false;
+    }, 0);
+    if (!target || sameSquare(from, target)) return;
+    onMove(from, target);
+  };
+
+  const handlePointerCancel = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (pendingDragRef.current?.pointerId === event.pointerId) pendingDragRef.current = null;
+    if (dragState?.pointerId === event.pointerId) {
+      setDragState(null);
+      setHoveredSquare(null);
+    }
+  };
+
+  const handleTouchStart = (event: React.TouchEvent, row: number, col: number) => {
+    if (hasPointerEvents || !interactive) return;
+    const piece = board[row][col];
+    const touch = event.touches[0];
+    if (!piece || piece === "." || !touch) return;
+    event.preventDefault();
+    setSelectedSquare([row, col]);
+    setDragState({
+      from: [row, col],
+      piece,
+      pointerId: -1,
+      pointerType: "touch",
+      x: touch.clientX,
+      y: touch.clientY,
+    });
+    setHoveredSquare(squareFromPoint(touch.clientX, touch.clientY));
+  };
+
+  const handleTouchMove = (event: React.TouchEvent<HTMLDivElement>) => {
+    if (hasPointerEvents || !dragState) return;
+    const touch = event.touches[0];
+    if (!touch) return;
+    event.preventDefault();
+    setDragState((previous) =>
+      previous ? { ...previous, x: touch.clientX, y: touch.clientY } : previous
+    );
+    const nextSquare = squareFromPoint(touch.clientX, touch.clientY) ?? squareFromTarget(event.target);
+    setHoveredSquare((previous) => (sameSquare(previous, nextSquare) ? previous : nextSquare));
+  };
+
+  const handleTouchEnd = (event: React.TouchEvent<HTMLDivElement>) => {
+    if (hasPointerEvents || !dragState) return;
+    event.preventDefault();
+    const from = dragState.from;
+    const touch = event.changedTouches[0];
+    const target = touch
+      ? resolveDropSquare(touch.clientX, touch.clientY, event.target)
+      : squareFromTarget(event.target);
+    setDragState(null);
+    setHoveredSquare(null);
+    setSelectedSquare(null);
+    if (!target || sameSquare(from, target)) return;
+    onMove(from, target);
+  };
+
   const isSelected = (row: number, col: number) =>
     selectedSquare && selectedSquare[0] === row && selectedSquare[1] === col;
 
@@ -134,6 +369,8 @@ function PuzzleBoard({
     ((row === lastMove.from[0] && col === lastMove.from[1]) ||
       (row === lastMove.to[0] && col === lastMove.to[1]));
 
+  const pieceSize = boardPx > 0 ? (boardPx / 8) * 0.82 : 40;
+
   return (
     <div
       ref={boardWrapperRef}
@@ -141,6 +378,9 @@ function PuzzleBoard({
     >
       {boardPx > 0 && (
         <div
+          ref={boardGridRef}
+          data-testid="puzzle-board"
+          data-orientation={orientation}
           className="rounded-sm overflow-hidden shadow-2xl"
           style={
             {
@@ -150,46 +390,100 @@ function PuzzleBoard({
               gridTemplateColumns: "repeat(8, 1fr)",
               gridTemplateRows: "repeat(8, 1fr)",
               "--board-size": `${boardPx}px`,
+              touchAction: "none",
             } as React.CSSProperties
           }
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerCancel}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
         >
-          {board.map((row, rowIndex) =>
-            row.map((piece, colIndex) => {
+          {Array.from({ length: 8 }, (_, displayRowIndex) =>
+            Array.from({ length: 8 }, (_, displayColIndex) => {
+              const rowIndex = orientation === "black" ? 7 - displayRowIndex : displayRowIndex;
+              const colIndex = orientation === "black" ? 7 - displayColIndex : displayColIndex;
+              const piece = board[rowIndex]?.[colIndex] ?? ".";
               const isLight = (rowIndex + colIndex) % 2 === 0;
               const selected = isSelected(rowIndex, colIndex);
               const highlighted = isHighlighted(rowIndex, colIndex);
               const lastMove_ = isLastMoveSquare(rowIndex, colIndex);
+              const dragSource = sameSquare(dragState?.from ?? null, [rowIndex, colIndex]);
+              const dropTarget = sameSquare(hoveredSquare, [rowIndex, colIndex]);
 
               return (
                 <div
                   key={`${rowIndex}-${colIndex}`}
                   data-testid={`puzzle-square-${rowIndex}-${colIndex}`}
-                  className={`relative flex items-center justify-center cursor-pointer transition-[filter] hover:brightness-110 ${
-                    isLight ? "bg-(--sq-light)" : "bg-(--sq-dark)"
-                  } ${selected ? "bg-yellow-400/75" : ""} ${
-                    highlighted ? "ring-4 ring-blue-400 ring-inset" : ""
-                  } ${lastMove_ ? "bg-yellow-300/45" : ""}`}
+                  data-puzzle-row={rowIndex}
+                  data-puzzle-col={colIndex}
+                  data-display-row={displayRowIndex}
+                  data-display-col={displayColIndex}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={getSquareAriaLabel(squareName(rowIndex, colIndex), piece, selected === true)}
+                  className={`relative flex items-center justify-center transition-[filter] hover:brightness-110 ${
+                    interactive && piece !== "." ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
+                  }`}
+                  style={{ backgroundColor: isLight ? boardTheme.light : boardTheme.dark }}
                   onClick={() => handleSquareClick(rowIndex, colIndex)}
-                  onTouchEnd={(e) => {
-                    e.preventDefault();
-                    handleSquareClick(rowIndex, colIndex);
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      handleSquareClick(rowIndex, colIndex);
+                    }
                   }}
+                  onPointerDown={(event) => handlePointerDown(event, rowIndex, colIndex)}
+                  onTouchStart={(event) => handleTouchStart(event, rowIndex, colIndex)}
                 >
-                  {piece !== "." && (
+                  {(selected || lastMove_) && (
                     <span
-                      className="leading-none pointer-events-none"
-                      style={{
-                        fontSize: "calc(var(--board-size) / 8 * 0.72)",
-                        ...(piece === piece.toUpperCase() ? WHITE_PIECE_STYLE : BLACK_PIECE_STYLE),
-                      }}
-                    >
-                      {PIECE_SYMBOLS[piece]}
+                      aria-hidden="true"
+                      className={`absolute inset-0 pointer-events-none ${
+                        selected ? "bg-yellow-400/70" : "bg-yellow-300/45"
+                      }`}
+                    />
+                  )}
+                  {highlighted && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute inset-0 pointer-events-none ring-4 ring-blue-400 ring-inset z-20"
+                    />
+                  )}
+                  {dropTarget && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute inset-0 pointer-events-none ring-2 ring-emerald-400 ring-inset z-20"
+                    />
+                  )}
+                  {piece !== "." && (
+                    <span className="relative z-10 flex items-center justify-center" style={{ opacity: dragSource ? 0.35 : 1 }}>
+                      <PuzzlePiece
+                        piece={piece}
+                        pieceSet={pieceSet}
+                        testId={`puzzle-piece-${rowIndex}-${colIndex}`}
+                        sizePx={pieceSize}
+                      />
                     </span>
                   )}
                 </div>
               );
             })
           )}
+        </div>
+      )}
+      {dragState && boardPx > 0 && (
+        <div
+          data-testid="puzzle-drag-ghost"
+          className="fixed pointer-events-none z-50"
+          style={{
+            left: dragState.x,
+            top: dragState.y,
+            transform: "translate(-50%, -50%) scale(1.08)",
+            filter: "drop-shadow(0 8px 12px rgba(0, 0, 0, 0.45))",
+          }}
+        >
+          <PuzzlePiece piece={dragState.piece} pieceSet={pieceSet} sizePx={pieceSize} />
         </div>
       )}
     </div>
@@ -274,9 +568,591 @@ function Confetti() {
   return null;
 }
 
+const PUZZLE_MODES: Array<{ key: PuzzleMode; label: string }> = [
+  { key: "daily", label: "Daily" },
+  { key: "adaptive", label: "Adaptive" },
+  { key: "rush", label: "Puzzle Rush" },
+];
+
+function PuzzleModeSwitcher({
+  mode,
+  onChange,
+}: {
+  mode: PuzzleMode;
+  onChange: (mode: PuzzleMode) => void;
+}) {
+  return (
+    <div
+      role="group"
+      aria-label="Puzzle mode"
+      className="self-start inline-flex items-center gap-1 rounded-lg border border-(--border) bg-(--bg-secondary) p-1"
+    >
+      {PUZZLE_MODES.map((item) => (
+        <button
+          key={item.key}
+          type="button"
+          aria-pressed={mode === item.key}
+          onClick={() => onChange(item.key)}
+          className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+            mode === item.key
+              ? "bg-(--accent-primary) text-white"
+              : "text-(--text-secondary) hover:bg-(--bg-tertiary) hover:text-(--text)"
+          }`}
+        >
+          {item.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function formatRushTime(ms: number | null): string {
+  if (ms === null) return "∞";
+  const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+function PuzzleRushSummaryModal({
+  history,
+  score,
+  personalBest,
+  isNewBest,
+  finishReason,
+  variant,
+  onPlayAgain,
+  onClose,
+}: {
+  history: PuzzleRushResult[];
+  score: number;
+  personalBest: number;
+  isNewBest: boolean;
+  finishReason: PuzzleRushFinishReason | null;
+  variant: PuzzleRushVariant;
+  onPlayAgain: () => void;
+  onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(dialogRef, true);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose]);
+
+  const reasonLabel =
+    finishReason === "time_expired"
+      ? "Time is up"
+      : finishReason === "three_strikes"
+        ? "Three strikes"
+        : "Run ended";
+  const variantLabel = variant === "blitz_3m" ? "3-Minute Blitz" : "Survival";
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="puzzle-rush-summary-title"
+        className="flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-(--border) bg-(--bg-secondary) shadow-2xl"
+      >
+        <div className="flex items-start justify-between gap-3 border-b border-(--border) p-4">
+          <div>
+            <p className="text-[10px] font-semibold uppercase tracking-widest text-(--text-tertiary)">
+              {variantLabel}
+            </p>
+            <h2 id="puzzle-rush-summary-title" className="text-xl font-bold text-(--text)">
+              Puzzle Rush results
+            </h2>
+            <p className="mt-0.5 text-xs text-(--text-secondary)">{reasonLabel}</p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close results"
+            className="rounded-lg p-1.5 text-(--text-tertiary) transition-colors hover:bg-(--bg-tertiary) hover:text-(--text)"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 p-4">
+          <div className="rounded-xl border border-(--border) bg-(--bg) p-3">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-(--text-tertiary)">
+              Score
+            </p>
+            <p data-testid="rush-summary-score" className="text-2xl font-bold text-(--text)">
+              {score}
+            </p>
+          </div>
+          <div className="rounded-xl border border-(--border) bg-(--bg) p-3">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-(--text-tertiary)">
+              Personal best
+            </p>
+            <p data-testid="rush-summary-best" className="text-2xl font-bold text-amber-400">
+              {personalBest}
+            </p>
+          </div>
+        </div>
+
+        {isNewBest && (
+          <div className="mx-4 mb-3 flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-sm font-semibold text-amber-300">
+            <Trophy size={15} />
+            New personal best!
+          </div>
+        )}
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-2">
+          {history.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-(--border) p-6 text-center text-sm text-(--text-tertiary)">
+              No puzzles attempted this run.
+            </p>
+          ) : (
+            <ul className="flex flex-col gap-1.5" aria-label="Attempted puzzles">
+              {history.map((entry, index) => (
+                <li
+                  key={`${entry.puzzleId}-${index}`}
+                  className="flex items-center gap-3 rounded-xl border border-(--border) bg-(--bg) px-3 py-2 text-xs"
+                >
+                  <span
+                    className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full font-bold ${
+                      entry.solved
+                        ? "bg-green-500/20 text-green-400"
+                        : "bg-red-500/20 text-red-400"
+                    }`}
+                  >
+                    {entry.solved ? "✓" : "✗"}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="font-semibold text-(--text)">
+                      Puzzle {index + 1} · {entry.rating}
+                    </p>
+                    <p className="text-(--text-tertiary)">
+                      {(entry.timeSpentMs / 1000).toFixed(1)}s
+                    </p>
+                  </div>
+                  {!entry.solved && (
+                    <Link
+                      to={`/analysis?fen=${encodeURIComponent(entry.fen)}`}
+                      className="shrink-0 rounded-lg border border-(--border) px-2 py-1 font-semibold text-(--accent-primary) transition-colors hover:border-(--accent-primary)/60 hover:bg-(--bg-tertiary)"
+                    >
+                      Review in Analysis
+                    </Link>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="flex gap-2 border-t border-(--border) p-4">
+          <button
+            type="button"
+            onClick={onPlayAgain}
+            className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-(--accent-primary) px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-(--accent-dark)"
+          >
+            <Play size={14} />
+            Play again
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-(--border) px-4 py-2 text-sm font-semibold text-(--text-secondary) transition-colors hover:bg-(--bg-tertiary) hover:text-(--text)"
+          >
+            Close
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PuzzleRushMode({ onModeChange }: { onModeChange: (mode: PuzzleMode) => void }) {
+  const { addToast } = useToastStore();
+  const rush = usePuzzleRush();
+  const [board, setBoard] = useState<string[][]>([]);
+  const [moveStep, setMoveStep] = useState(0);
+  const [lastMove, setLastMove] = useState<{
+    from: [number, number];
+    to: [number, number];
+  } | null>(null);
+  const [boardFlipped, setBoardFlipped] = useState(false);
+  const [promotionPending, setPromotionPending] = useState<{
+    from: [number, number];
+    to: [number, number];
+  } | null>(null);
+  const [renderedPuzzleId, setRenderedPuzzleId] = useState<string | null>(null);
+  const replyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const currentPuzzle = rush.currentPuzzle;
+  if ((currentPuzzle?.id ?? null) !== renderedPuzzleId) {
+    setRenderedPuzzleId(currentPuzzle?.id ?? null);
+    setBoard(currentPuzzle ? fenToBoard(currentPuzzle.fen) : []);
+    setMoveStep(0);
+    setLastMove(null);
+    setBoardFlipped(false);
+    setPromotionPending(null);
+  }
+
+  const clearReplyTimer = useCallback(() => {
+    if (replyTimerRef.current !== null) clearTimeout(replyTimerRef.current);
+    replyTimerRef.current = null;
+  }, []);
+
+  useEffect(() => () => clearReplyTimer(), [clearReplyTimer, currentPuzzle?.id]);
+  useEffect(() => {
+    if (rush.status !== "running") clearReplyTimer();
+  }, [rush.status, clearReplyTimer]);
+
+  const handleMove = (from: [number, number], to: [number, number], promotion?: string) => {
+    if (!currentPuzzle || rush.status !== "running" || moveStep % 2 !== 0 || promotionPending) return;
+    const expectedMove = currentPuzzle.solution[moveStep];
+    if (!expectedMove) return;
+
+    const moveMatches =
+      expectedMove.from[0] === from[0] &&
+      expectedMove.from[1] === from[1] &&
+      expectedMove.to[0] === to[0] &&
+      expectedMove.to[1] === to[1];
+    if (!moveMatches) {
+      rush.recordIncorrectMove();
+      soundService.playAlert();
+      addToast("Strike! Incorrect move.", "error");
+      return;
+    }
+
+    const movingPiece = board[from[0]]?.[from[1]] ?? ".";
+    const needsPromotion = movingPiece.toLowerCase() === "p" && (to[0] === 0 || to[0] === 7);
+    if (needsPromotion && !promotion) {
+      setPromotionPending({ from, to });
+      return;
+    }
+    if (
+      expectedMove.promotion &&
+      promotion &&
+      expectedMove.promotion.toLowerCase() !== promotion.toLowerCase()
+    ) {
+      rush.recordIncorrectMove();
+      soundService.playAlert();
+      addToast("Strike! Incorrect promotion.", "error");
+      return;
+    }
+
+    const normalizedPromotion = promotion
+      ? normalizePromotionPiece(movingPiece, promotion)
+      : expectedMove.promotion
+        ? normalizePromotionPiece(movingPiece, expectedMove.promotion)
+        : undefined;
+    const nextBoard = applyMove(board, {
+      from,
+      to,
+      ...(normalizedPromotion ? { promotion: normalizedPromotion } : {}),
+    });
+    const nextStep = moveStep + 1;
+    setBoard(nextBoard);
+    setLastMove({ from, to });
+    setMoveStep(nextStep);
+
+    if (nextStep >= currentPuzzle.solution.length) {
+      rush.solveCurrentPuzzle();
+      soundService.brilliant();
+      addToast("Puzzle solved!", "success");
+      return;
+    }
+
+    const opponentMove = currentPuzzle.solution[nextStep];
+    clearReplyTimer();
+    replyTimerRef.current = setTimeout(() => {
+      const opponentPiece = nextBoard[opponentMove.from[0]]?.[opponentMove.from[1]] ?? ".";
+      const opponentPromotion = opponentMove.promotion
+        ? normalizePromotionPiece(opponentPiece, opponentMove.promotion)
+        : undefined;
+      const boardAfterOpponent = applyMove(nextBoard, {
+        ...opponentMove,
+        ...(opponentPromotion ? { promotion: opponentPromotion } : {}),
+      });
+      setBoard(boardAfterOpponent);
+      setLastMove({ from: opponentMove.from, to: opponentMove.to });
+      setMoveStep(nextStep + 1);
+      if (nextStep + 1 >= currentPuzzle.solution.length) {
+        rush.solveCurrentPuzzle();
+        soundService.brilliant();
+        addToast("Puzzle solved!", "success");
+      }
+      replyTimerRef.current = null;
+    }, 300);
+  };
+
+  const handlePromotionSelect = (piece: string) => {
+    if (!promotionPending) return;
+    const pending = promotionPending;
+    setPromotionPending(null);
+    handleMove(pending.from, pending.to, piece);
+  };
+
+  const startRun = () => {
+    clearReplyTimer();
+    rush.start(rush.variant);
+  };
+
+  const playAgain = () => {
+    clearReplyTimer();
+    rush.start(rush.variant);
+  };
+
+  const closeSummary = () => {
+    clearReplyTimer();
+    rush.reset();
+  };
+
+  const boardOrientation: "white" | "black" =
+    currentPuzzle && (currentPuzzle.sideToMove === "black") !== boardFlipped ? "black" : "white";
+  const promotionPiece = promotionPending
+    ? board[promotionPending.from[0]]?.[promotionPending.from[1]] ?? "."
+    : ".";
+  const promotionColor: "white" | "black" =
+    promotionPiece === promotionPiece.toUpperCase() ? "white" : "black";
+  const isUsersTurn = moveStep % 2 === 0;
+
+  return (
+    <div className="h-dvh w-dvw select-none overflow-hidden flex flex-col gap-1 bg-(--bg) p-1">
+      <div className="flex shrink-0 items-center justify-between gap-2">
+        <PuzzleModeSwitcher mode="rush" onChange={onModeChange} />
+        <span className="hidden text-[10px] font-semibold uppercase tracking-widest text-(--text-tertiary) sm:inline">
+          Puzzle Rush
+        </span>
+      </div>
+
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-(--border) bg-(--bg-secondary) px-3 py-2">
+        <div className="flex items-center gap-3">
+          <div>
+            <p className="text-[10px] font-semibold uppercase tracking-widest text-(--text-tertiary)">
+              Score
+            </p>
+            <p className="text-lg font-bold leading-none text-(--text)">
+              <span data-testid="rush-score">{rush.score}</span>
+            </p>
+          </div>
+          <div className="h-7 w-px bg-(--border)" />
+          <div>
+            <p className="text-[10px] font-semibold uppercase tracking-widest text-(--text-tertiary)">
+              Best
+            </p>
+            <p className="text-lg font-bold leading-none text-amber-400">
+              <span data-testid="rush-best">{rush.personalBest}</span>
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <div
+            role="img"
+            aria-label={`Strikes: ${rush.strikes} of 3`}
+            className="flex items-center gap-1 rounded-lg border border-(--border) bg-(--bg) px-2 py-1"
+          >
+            {[0, 1, 2].map((index) => (
+              <span
+                key={index}
+                data-testid={`rush-strike-${index}`}
+                aria-hidden="true"
+                className={`text-sm font-black leading-none ${
+                  index < rush.strikes ? "text-red-400" : "text-(--text-tertiary) opacity-35"
+                }`}
+              >
+                ✗
+              </span>
+            ))}
+          </div>
+          <div
+            data-testid="rush-timer"
+            aria-label="Time remaining"
+            className="flex items-center gap-1 font-mono text-sm font-bold text-(--text)"
+          >
+            <Timer size={14} className="text-(--text-tertiary)" />
+            {formatRushTime(rush.remainingMs)}
+          </div>
+        </div>
+      </div>
+
+      {rush.status === "idle" && (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-5 rounded-xl border border-(--border) bg-(--bg-secondary) p-6 text-center">
+          <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-orange-500/15 text-orange-400">
+            <Flame size={28} />
+          </div>
+          <div className="max-w-md">
+            <h1 className="text-2xl font-bold text-(--text)">Puzzle Rush</h1>
+            <p className="mt-2 text-sm text-(--text-secondary)">
+              Solve puzzles at increasing difficulty before time runs out. Three mistakes end the run.
+            </p>
+          </div>
+          <div role="group" aria-label="Puzzle Rush variant" className="flex flex-wrap justify-center gap-1 rounded-lg border border-(--border) bg-(--bg) p-1">
+            <button
+              type="button"
+              aria-pressed={rush.variant === "blitz_3m"}
+              onClick={() => rush.setVariant("blitz_3m")}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                rush.variant === "blitz_3m"
+                  ? "bg-(--accent-primary) text-white"
+                  : "text-(--text-secondary) hover:bg-(--bg-tertiary) hover:text-(--text)"
+              }`}
+            >
+              3-Minute Blitz
+            </button>
+            <button
+              type="button"
+              aria-pressed={rush.variant === "survival"}
+              onClick={() => rush.setVariant("survival")}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                rush.variant === "survival"
+                  ? "bg-(--accent-primary) text-white"
+                  : "text-(--text-secondary) hover:bg-(--bg-tertiary) hover:text-(--text)"
+              }`}
+            >
+              Survival (No Timer)
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={startRun}
+            className="flex items-center gap-2 rounded-lg bg-(--accent-primary) px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-(--accent-dark)"
+          >
+            <Play size={16} />
+            Start {rush.variant === "blitz_3m" ? "3-Minute Blitz" : "Survival"}
+          </button>
+        </div>
+      )}
+
+      {rush.status !== "idle" && (
+        <>
+          <div className="flex shrink-0 items-center gap-1 overflow-x-auto rounded-xl border border-(--border) bg-(--bg-secondary) px-2 py-1.5">
+            <span className="mr-1 shrink-0 text-[10px] font-semibold uppercase tracking-wider text-(--text-tertiary)">
+              Run:
+            </span>
+            {rush.history.length === 0 ? (
+              <span className="text-[11px] text-(--text-tertiary)">No puzzles completed yet</span>
+            ) : (
+              rush.history.map((entry, index) => (
+                <span
+                  key={`${entry.puzzleId}-${index}`}
+                  title={`Puzzle ${index + 1}: ${entry.solved ? "Solved" : "Missed"}`}
+                  className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[10px] font-bold ${
+                    entry.solved
+                      ? "bg-green-500/20 text-green-400"
+                      : "bg-red-500/20 text-red-400"
+                  }`}
+                >
+                  {entry.solved ? "✓" : "✗"}
+                </span>
+              ))
+            )}
+          </div>
+
+          {rush.error && !currentPuzzle && (
+            <div className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
+              <p className="text-sm text-(--text-secondary)">{rush.error}</p>
+              <button
+                type="button"
+                onClick={rush.retry}
+                className="rounded-lg bg-(--accent-primary) px-4 py-2 text-sm font-semibold text-white"
+              >
+                Try again
+              </button>
+            </div>
+          )}
+
+          {rush.isLoading && !currentPuzzle && (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3">
+              <Loader2 size={28} className="animate-spin text-(--text-secondary)" />
+              <p className="text-sm text-(--text-secondary)">Loading next puzzle…</p>
+            </div>
+          )}
+
+          {currentPuzzle && board.length === 8 && (
+            <>
+              <div className="flex shrink-0 items-center justify-between gap-2 px-2 text-xs">
+                <p className="font-bold text-(--text)">
+                  Puzzle: <span data-testid="rush-puzzle-rating">{currentPuzzle.rating}</span>
+                </p>
+                <p className="font-semibold uppercase tracking-widest text-(--text-tertiary)">
+                  {currentPuzzle.sideToMove === "white" ? "White to move" : "Black to move"}
+                </p>
+              </div>
+              <PuzzleBoard
+                board={board}
+                onMove={handleMove}
+                lastMove={lastMove}
+                orientation={boardOrientation}
+                interactive={rush.status === "running" && isUsersTurn && !promotionPending}
+              />
+            </>
+          )}
+
+          {promotionPending && (
+            <PromotionModal
+              color={promotionColor}
+              onSelect={handlePromotionSelect}
+              onCancel={() => setPromotionPending(null)}
+            />
+          )}
+
+          {rush.status === "running" && (
+            <div className="flex h-10 shrink-0 items-center justify-between gap-2 rounded-xl border border-(--border) bg-(--bg-secondary) px-3">
+              <button
+                type="button"
+                onClick={() => setBoardFlipped((flipped) => !flipped)}
+                title="Flip board"
+                aria-label="Flip board orientation"
+                aria-pressed={boardFlipped}
+                className="rounded-lg p-1.5 text-(--text-tertiary) transition-colors hover:bg-(--bg-tertiary) hover:text-(--text)"
+              >
+                <RefreshCw size={13} />
+              </button>
+              <span className="text-xs italic text-(--text-tertiary)">
+                {isUsersTurn ? "Your turn" : "Opponent's turn"}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  clearReplyTimer();
+                  rush.finishRun();
+                }}
+                className="rounded-lg border border-(--border) px-3 py-1 text-xs font-semibold text-(--text-secondary) transition-colors hover:bg-(--bg-tertiary) hover:text-(--text)"
+              >
+                End run
+              </button>
+            </div>
+          )}
+        </>
+      )}
+
+      {rush.status === "finished" && (
+        <PuzzleRushSummaryModal
+          history={rush.history}
+          score={rush.score}
+          personalBest={rush.personalBest}
+          isNewBest={rush.isNewBest}
+          finishReason={rush.finishReason}
+          variant={rush.variant}
+          onPlayAgain={playAgain}
+          onClose={closeSummary}
+        />
+      )}
+    </div>
+  );
+}
+
 export default function PuzzlePage() {
   const navigate = useNavigate();
   const { addToast } = useToastStore();
+  const [mode, setMode] = useState<PuzzleMode>("adaptive");
 
   const puzzleRating = useGameStore((s) => s.puzzleRating);
   const updatePuzzleRating = useGameStore((s) => s.updatePuzzleRating);
@@ -303,6 +1179,11 @@ export default function PuzzlePage() {
     from: [number, number];
     to: [number, number];
   } | null>(null);
+  const [boardFlipped, setBoardFlipped] = useState(false);
+  const [promotionPending, setPromotionPending] = useState<{
+    from: [number, number];
+    to: [number, number];
+  } | null>(null);
 
   const autoReplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showConfetti, setShowConfetti] = useState(false);
@@ -320,7 +1201,7 @@ export default function PuzzlePage() {
     movePendingRef.current = false;
   }, []);
 
-  const fetchPuzzle = useCallback(async (excludeId?: string) => {
+  const fetchPuzzle = useCallback(async (excludeId?: string, requestedMode: PuzzleMode = mode) => {
     requestRef.current?.abort();
     const controller = new AbortController();
     requestRef.current = controller;
@@ -328,7 +1209,26 @@ export default function PuzzlePage() {
     setLoading(true);
     setError(null);
     try {
-      const p = await puzzleApi.fetchAdaptivePuzzle(useGameStore.getState().puzzleRating, excludeId, controller.signal);
+      let p: Puzzle;
+      if (requestedMode === "daily" && typeof puzzleApi.fetchDailyPuzzle === "function") {
+        const daily = await puzzleApi.fetchDailyPuzzle(controller.signal);
+        if (controller.signal.aborted) return;
+        if (daily?.solution?.length) {
+          p = daily;
+        } else {
+          p = await puzzleApi.fetchAdaptivePuzzle(
+            daily?.rating ?? useGameStore.getState().puzzleRating,
+            excludeId,
+            controller.signal,
+          );
+        }
+      } else {
+        p = await puzzleApi.fetchAdaptivePuzzle(
+          useGameStore.getState().puzzleRating,
+          excludeId,
+          controller.signal,
+        );
+      }
       if (controller.signal.aborted) return;
       setPuzzle(p);
       setBoard(fenToBoard(p.fen));
@@ -336,6 +1236,8 @@ export default function PuzzlePage() {
       setStatus("solving");
       setHintShown(false);
       setLastMove(null);
+      setBoardFlipped(false);
+      setPromotionPending(null);
       setShowConfetti(false);
       setRatingChange(null);
     } catch (err) {
@@ -346,13 +1248,29 @@ export default function PuzzlePage() {
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [addToast, clearTimers]);
+  }, [addToast, clearTimers, mode]);
 
   useEffect(() => {
     let active = true;
-    queueMicrotask(() => { if (active) void fetchPuzzle(); });
+    if (mode === "rush") {
+      requestRef.current?.abort();
+      clearTimers();
+      return;
+    }
+    queueMicrotask(() => { if (active) void fetchPuzzle(undefined, mode); });
     return () => { active = false; requestRef.current?.abort(); clearTimers(); };
-  }, [fetchPuzzle, clearTimers]);
+  }, [fetchPuzzle, clearTimers, mode]);
+
+  const handleModeChange = (nextMode: PuzzleMode) => {
+    if (nextMode === mode) return;
+    requestRef.current?.abort();
+    clearTimers();
+    if (nextMode !== "rush") {
+      setLoading(true);
+      setError(null);
+    }
+    setMode(nextMode);
+  };
 
   const recordOutcome = (solved: boolean) => {
     if (!puzzle) return;
@@ -363,7 +1281,7 @@ export default function PuzzlePage() {
     else soundService.playAlert();
   };
 
-  const handleMove = (from: [number, number], to: [number, number]) => {
+  const handleMove = (from: [number, number], to: [number, number], promotion?: string) => {
     if (!puzzle || status !== "solving" || movePendingRef.current) return;
 
     const expectedMove = puzzle.solution[moveStep];
@@ -385,8 +1303,40 @@ export default function PuzzlePage() {
       return;
     }
 
+    const movingPiece = board[from[0]][from[1]];
+    const needsPromotion = movingPiece.toLowerCase() === "p" && (to[0] === 0 || to[0] === 7);
+    if (needsPromotion && !promotion) {
+      setPromotionPending({ from, to });
+      return;
+    }
+    if (
+      expectedMove.promotion &&
+      promotion &&
+      expectedMove.promotion.toLowerCase() !== promotion.toLowerCase()
+    ) {
+      recordOutcome(false);
+      setStatus("failed");
+      addToast("Incorrect promotion. Try again!", "error");
+      retryTimerRef.current = setTimeout(() => {
+        setStatus("solving");
+        retryTimerRef.current = null;
+      }, 1500);
+      return;
+    }
+
+    const normalizedPromotion = promotion
+      ? normalizePromotionPiece(movingPiece, promotion)
+      : expectedMove.promotion
+        ? normalizePromotionPiece(movingPiece, expectedMove.promotion)
+        : undefined;
+    const playedMove: PuzzleMove = {
+      from,
+      to,
+      ...(normalizedPromotion ? { promotion: normalizedPromotion } : {}),
+    };
+
     // Correct move: apply it to the board
-    const newBoard = applyMove(board, expectedMove);
+    const newBoard = applyMove(board, playedMove);
     setBoard(newBoard);
     setLastMove({ from, to });
     setMoveStep(moveStep + 1);
@@ -407,7 +1357,14 @@ export default function PuzzlePage() {
       const opponentMove = puzzle.solution[moveStep + 1];
       if (!opponentMove) return;
 
-      const newBoardAfterOpponent = applyMove(newBoard, opponentMove);
+      const opponentPiece = newBoard[opponentMove.from[0]]?.[opponentMove.from[1]] ?? ".";
+      const opponentPromotion = opponentMove.promotion
+        ? normalizePromotionPiece(opponentPiece, opponentMove.promotion)
+        : undefined;
+      const newBoardAfterOpponent = applyMove(newBoard, {
+        ...opponentMove,
+        ...(opponentPromotion ? { promotion: opponentPromotion } : {}),
+      });
       setBoard(newBoardAfterOpponent);
       setLastMove({
         from: opponentMove.from,
@@ -457,8 +1414,20 @@ export default function PuzzlePage() {
     setStatus("solving");
     setHintShown(false);
     setLastMove(null);
-
+    setBoardFlipped(false);
+    setPromotionPending(null);
   };
+
+  const handlePromotionSelect = (piece: string) => {
+    if (!promotionPending) return;
+    const pending = promotionPending;
+    setPromotionPending(null);
+    handleMove(pending.from, pending.to, piece);
+  };
+
+  if (mode === "rush") {
+    return <PuzzleRushMode onModeChange={handleModeChange} />;
+  }
 
   if (loading) {
     return (
@@ -476,7 +1445,7 @@ export default function PuzzlePage() {
           <h2 className="text-xl font-bold text-red-400">Failed to load puzzle</h2>
           <p className="text-sm text-(--text-secondary)">{error || "Unknown error"}</p>
         </div>
-        <button onClick={() => void fetchPuzzle(puzzle?.id)} className="px-4 py-2 rounded-lg bg-(--accent-primary) text-white font-semibold">Try again</button>
+        <button onClick={() => void fetchPuzzle(puzzle?.id, mode)} className="px-4 py-2 rounded-lg bg-(--accent-primary) text-white font-semibold">Try again</button>
         <button
           onClick={() => navigate("/")}
           className="px-4 py-2 rounded-lg bg-(--accent-primary) hover:bg-(--accent-dark) text-white font-semibold transition-colors flex items-center gap-2"
@@ -492,9 +1461,17 @@ export default function PuzzlePage() {
   const isUsersTurn = sideToMove === puzzle.sideToMove;
   const hintSquare =
     hintShown && moveStep < puzzle.solution.length ? puzzle.solution[moveStep].from : null;
+  const boardOrientation: "white" | "black" =
+    (puzzle.sideToMove === "black") !== boardFlipped ? "black" : "white";
+  const promotionPiece = promotionPending
+    ? board[promotionPending.from[0]]?.[promotionPending.from[1]] ?? "."
+    : ".";
+  const promotionColor: "white" | "black" =
+    promotionPiece === promotionPiece.toUpperCase() ? "white" : "black";
 
   return (
     <div className="h-dvh w-dvw overflow-hidden flex flex-col bg-(--bg) select-none p-1 gap-1">
+      <PuzzleModeSwitcher mode={mode} onChange={handleModeChange} />
       {showConfetti && <Confetti />}
 
       {/* Congratulatory new personal best streak banner */}
@@ -528,7 +1505,7 @@ export default function PuzzlePage() {
             <div className="flex flex-col gap-0.5 min-w-0">
               <div className="flex flex-wrap items-center gap-1.5">
                 <p className="text-[10px] sm:text-xs font-semibold uppercase tracking-widest text-(--text-tertiary)">
-                  Adaptive Tactics
+                  {mode === "daily" ? "Daily Tactics" : "Adaptive Tactics"}
                 </p>
                 {/* Streak Badge */}
                 <span
@@ -627,7 +1604,17 @@ export default function PuzzlePage() {
         onMove={handleMove}
         highlightedSquare={hintSquare}
         lastMove={lastMove}
+        orientation={boardOrientation}
+        interactive={status === "solving" && !promotionPending}
       />
+
+      {promotionPending && (
+        <PromotionModal
+          color={promotionColor}
+          onSelect={handlePromotionSelect}
+          onCancel={() => setPromotionPending(null)}
+        />
+      )}
 
       {/* Footer: Actions */}
       <div className="shrink-0 flex items-center justify-between px-3 h-10 rounded-xl bg-(--bg-secondary) border border-(--border) gap-2">
@@ -638,6 +1625,15 @@ export default function PuzzlePage() {
             className="p-1.5 rounded-lg text-(--text-tertiary) hover:text-(--text) hover:bg-(--bg-tertiary) transition-colors"
           >
             <RotateCcw size={13} />
+          </button>
+          <button
+            onClick={() => setBoardFlipped((flipped) => !flipped)}
+            title="Flip board"
+            aria-label="Flip board orientation"
+            aria-pressed={boardFlipped}
+            className="p-1.5 rounded-lg text-(--text-tertiary) hover:text-(--text) hover:bg-(--bg-tertiary) transition-colors"
+          >
+            <RefreshCw size={13} />
           </button>
           <span className="w-px h-4 bg-(--border) mx-0.5" />
           <button

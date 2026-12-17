@@ -25,8 +25,8 @@ export const puzzleApi = {
     }
     return puzzle;
   },
-	fetchDailyPuzzle: async (): Promise<Puzzle> => {
-		const res = await fetch(`${API_URL}/puzzles/daily`);
+	fetchDailyPuzzle: async (signal?: AbortSignal): Promise<Puzzle> => {
+		const res = await fetch(`${API_URL}/puzzles/daily`, { signal });
 		if (!res.ok) {
 			throw new Error(`Failed to fetch daily puzzle: ${res.statusText}`);
 		}
