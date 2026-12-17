@@ -38,6 +38,7 @@ const {
   verifySocketToken,
   resolvePlayerColor,
   authorizeMove,
+  runSerializedMove,
   handleDisconnect,
   handleReconnect,
   reconcileGameState,
@@ -534,42 +535,45 @@ io.on("connection", (socket) => {
       return;
     }
 
-    try {
-      const game = await gameModel.getGame(gameCode);
-      const gate = authorizeMove(game, boundColor);
-      if (!gate.ok) {
-        socket.emit("move-rejected", { gameCode, reason: gate.code, message: gate.message });
-        return;
-      }
+    // One move per game at a time, so a duplicate sees the turn already taken.
+    await runSerializedMove(gameCode, async () => {
+      try {
+        const game = await gameModel.getGame(gameCode);
+        const gate = authorizeMove(game, boundColor);
+        if (!gate.ok) {
+          socket.emit("move-rejected", { gameCode, reason: gate.code, message: gate.message });
+          return;
+        }
 
-      // Burst / forged-premove gate (#583), after auth so spectators and
-      // out-of-turn senders never reach (or pollute) the timing telemetry.
-      const timing = checkMoveTiming(gameCode, boundColor, { isPremove: premove === true });
-      if (!timing.ok) {
-        antiCheatService.logMoveBurst({
-          gameCode,
-          walletAddress: socket.data.address,
-          ip: socket.handshake?.address,
-          deltaMs: timing.deltaMs,
-          reason: timing.code,
-        });
-        socket.emit("move-rejected", {
-          gameCode,
-          reason: timing.code,
-          message: "Move submitted too quickly",
-        });
-        return;
-      }
+        // Burst / forged-premove gate (#583), after auth so spectators and
+        // out-of-turn senders never reach (or pollute) the timing telemetry.
+        const timing = checkMoveTiming(gameCode, boundColor, { isPremove: premove === true });
+        if (!timing.ok) {
+          antiCheatService.logMoveBurst({
+            gameCode,
+            walletAddress: socket.data.address,
+            ip: socket.handshake?.address,
+            deltaMs: timing.deltaMs,
+            reason: timing.code,
+          });
+          socket.emit("move-rejected", {
+            gameCode,
+            reason: timing.code,
+            message: "Move submitted too quickly",
+          });
+          return;
+        }
 
-      const moverColor = game.current_turn;
-      // A manual move supersedes any premove this player still had queued.
-      await cancelPremove(premoveDeps, gameCode, moverColor);
-      const updated = await gameModel.makeMove(gameCode, from, to, promotion);
-      metricsRoutes.observeMoveLatency(moveStartedAt);
-      await commitMoveAndRunPremoves(gameCode, moverColor, updated);
-    } catch (err) {
-      socket.emit("move-rejected", { gameCode, reason: "invalid-move", message: err.message });
-    }
+        const moverColor = game.current_turn;
+        // A manual move supersedes any premove this player still had queued.
+        await cancelPremove(premoveDeps, gameCode, moverColor);
+        const updated = await gameModel.makeMove(gameCode, from, to, promotion);
+        metricsRoutes.observeMoveLatency(moveStartedAt);
+        await commitMoveAndRunPremoves(gameCode, moverColor, updated);
+      } catch (err) {
+        socket.emit("move-rejected", { gameCode, reason: "invalid-move", message: err.message });
+      }
+    });
   });
 
   socket.on("leave-game", (gameCode) => {
