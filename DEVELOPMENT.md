@@ -66,7 +66,7 @@ Before opening a Pull Request targeting `dev`, run the checks relevant to your c
   cd frontend
   pnpm install --frozen-lockfile
   pnpm run lint
-  pnpm exec tsc --noEmit
+  pnpm run typecheck   # tsc --noEmit (Vite/esbuild does not type-check)
   pnpm run test:coverage
   pnpm run build
   ```
