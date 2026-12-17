@@ -3,7 +3,41 @@ const sessionService = require("../services/sessionService");
 const userModel = require("../models/userModel");
 const leaderboardService = require("../services/leaderboardService");
 const { getIpSubnetFromRequest } = require("../utils/ipUtils");
+const { readCookies } = require("../middleware/csrfMiddleware");
 const jwt = require("jsonwebtoken");
+
+const REFRESH_COOKIE_NAME = "chesster_refresh_token";
+const REFRESH_COOKIE_PATH = "/api/auth";
+
+function refreshCookieHeader(value, maxAge) {
+	const isProd = process.env.NODE_ENV === "production";
+	const parts = [
+		`${REFRESH_COOKIE_NAME}=${encodeURIComponent(value)}`,
+		`Path=${REFRESH_COOKIE_PATH}`,
+		"HttpOnly",
+		`Max-Age=${maxAge}`,
+		`SameSite=${isProd ? "None" : "Lax"}`,
+	];
+	if (isProd) parts.push("Secure");
+	return parts.join("; ");
+}
+
+function appendRefreshCookie(res, value, maxAge = authService.REFRESH_TOKEN_TTL_SECONDS) {
+	const cookie = refreshCookieHeader(value, maxAge);
+	if (typeof res.append === "function") res.append("Set-Cookie", cookie);
+	else res.setHeader("Set-Cookie", cookie);
+}
+
+function readRefreshToken(req) {
+	let cookies = {};
+	try {
+		cookies = readCookies(req.headers?.cookie || "");
+	} catch {
+		cookies = {};
+	}
+	const body = req.body || {};
+	return cookies[REFRESH_COOKIE_NAME] || body.refreshToken || body.refresh_token || null;
+}
 
 function challengeBinding(req, uri) {
 	// Validate in the service, after consuming a verification nonce. Missing
@@ -88,24 +122,76 @@ class AuthController {
 			// Get client IP subnet for binding
 			const ipSubnet = getIpSubnetFromRequest(req);
 
-			// Issue new token with IP binding
-			const token = authService.issueToken(address, ipSubnet);
+			// Issue an access token plus a rotating, HTTP-only refresh token family.
+			const session = await authService.createSessionTokens(address, ipSubnet);
+			const token = session.token;
 
 			// Decode token to get JTI and TTL
 			const decoded = jwt.decode(token);
 			const jti = decoded?.jti;
 			const expiresAt = decoded?.exp;
-			const ttlSeconds = expiresAt ? Math.ceil(expiresAt - Date.now() / 1000) : 604800; // Default 7 days
+			const ttlSeconds = expiresAt
+				? Math.ceil(expiresAt - Date.now() / 1000)
+				: session.expiresIn;
 
 			// Rotate session: blacklist old JTI and store new one with IP binding
 			if (jti && ttlSeconds > 0) {
 				await sessionService.rotateSession(address, jti, ipSubnet, ttlSeconds);
 			}
 
+			appendRefreshCookie(res, session.refreshToken);
+
 			res.set("Cache-Control", "no-store");
-			res.json({ success: true, data: { token, user } });
+			res.json({ success: true, expiresIn: session.expiresIn, data: { token, user } });
 		} catch (error) {
 			res.status(error.status || 401).json({ success: false, error: error.message });
+		}
+	}
+
+	/** POST /api/auth/refresh rotates the refresh cookie and returns a new access token. */
+	async refreshToken(req, res) {
+		try {
+			const rawToken = readRefreshToken(req);
+			if (!rawToken) {
+				appendRefreshCookie(res, "", 0);
+				return res.status(401).json({ success: false, error: "Refresh token is required" });
+			}
+			const session = await authService.rotateRefreshToken(rawToken, {
+				ipSubnet: getIpSubnetFromRequest(req),
+			});
+			appendRefreshCookie(res, session.refreshToken);
+			res.set("Cache-Control", "no-store");
+			res.json({
+				success: true,
+				token: session.token,
+				expiresIn: session.expiresIn,
+				data: { token: session.token, expiresIn: session.expiresIn },
+			});
+		} catch (error) {
+			const status = error.status || 401;
+			if (status === 401) appendRefreshCookie(res, "", 0);
+			res.set("Cache-Control", "no-store");
+			res.status(status).json({ success: false, error: error.message });
+		}
+	}
+
+	/** POST /api/auth/logout-all revokes every active token family for the caller. */
+	async logoutAll(req, res) {
+		try {
+			const address = req.user?.address;
+			if (!address) {
+				return res.status(401).json({ success: false, error: "Authentication required" });
+			}
+			const revokedFamilies = await authService.revokeAllUserFamilies(address);
+			appendRefreshCookie(res, "", 0);
+			res.set("Cache-Control", "no-store");
+			res.json({
+				success: true,
+				message: "All sessions revoked",
+				data: { revokedFamilies },
+			});
+		} catch (error) {
+			res.status(error.status || 500).json({ success: false, error: error.message });
 		}
 	}
 

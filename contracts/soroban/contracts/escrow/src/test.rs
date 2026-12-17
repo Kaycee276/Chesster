@@ -1507,7 +1507,7 @@ fn test_disqualification_and_redistribution() {
 
     approve(&env, &token, &player1, &contract_id, 1000);
     approve(&env, &token, &player2, &contract_id, 1000);
-    client.create_tournament(&tournament_id, &100, &8, &2, &0, &token.address);
+    client.create_tournament(&tournament_id, &100, &2, &2, &0, &token.address);
     client.join_tournament(&tournament_id, &player1);
     client.join_tournament(&tournament_id, &player2);
 
@@ -1909,6 +1909,46 @@ fn test_spectator_side_pool_isolates_white_and_black_stakes() {
     assert_eq!(stake(&c, PlayerColor::White), 0);
     // Players' wagers (200) plus all side stakes stay escrowed and segregated per side.
     assert_eq!(s.client.get_escrowed_balance(&s.token.address), 650);
+}
+
+#[test]
+fn test_match_side_bet_summary_reflects_pool_fee_and_closed_state() {
+    let env = Env::default();
+    let s = SideBetMatch::new(&env);
+
+    let empty = s.client.get_match_side_bet_summary(&s.game_code);
+    assert_eq!(
+        empty,
+        SideBetSummary {
+            total_white_bets: 0,
+            total_black_bets: 0,
+            betting_closed: false,
+            fee_bps: 0,
+        }
+    );
+
+    s.client.set_side_bet_fee_bps(&250);
+    let bettor = s.bettor(500);
+    s.bet(&bettor, &s.white, 100);
+    s.bet(&bettor, &s.black, 50);
+
+    let open = s.client.get_match_side_bet_summary(&s.game_code);
+    assert_eq!(
+        open,
+        SideBetSummary {
+            total_white_bets: 100,
+            total_black_bets: 50,
+            betting_closed: false,
+            fee_bps: 250,
+        }
+    );
+
+    s.client.close_side_betting(&s.game_code);
+    let closed = s.client.get_match_side_bet_summary(&s.game_code);
+    assert!(closed.betting_closed);
+    assert_eq!(closed.total_white_bets, 100);
+    assert_eq!(closed.total_black_bets, 50);
+    assert_eq!(closed.fee_bps, 250);
 }
 
 #[test]
@@ -6458,7 +6498,7 @@ mod extended_tests {
 
         approve(&env, &token, &player1, &contract_id, 1000);
         approve(&env, &token, &player2, &contract_id, 1000);
-        client.create_tournament(&tournament_id, &100, &8, &2, &0, &token.address);
+        client.create_tournament(&tournament_id, &100, &2, &2, &0, &token.address);
         client.join_tournament(&tournament_id, &player1);
         client.join_tournament(&tournament_id, &player2);
 

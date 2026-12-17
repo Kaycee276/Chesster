@@ -2009,4 +2009,84 @@ mod kelvin_escrow_feature_tests {
         assert_eq!(removed.pending_cap, None);
         client.create_match(&blocked_removal, &player1, &token.address, &(wager * 5));
     }
+
+    #[test]
+    fn test_side_bet_cutoff_blocks_last_second_bets() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, token_admin_client, contract_id, _, player1, player2) =
+            setup_env(&env, wager);
+
+        assert_eq!(client.get_side_bet_cutoff(), 0);
+        client.set_side_bet_cutoff(&1_200);
+        assert_eq!(client.get_side_bet_cutoff(), 1_200);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 5), &expiry);
+        token.approve(&player2, &contract_id, &(wager * 5), &expiry);
+
+        let game_code = String::from_str(&env, "SIDEBET-CUTOFF");
+        client.create_match(&game_code, &player1, &token.address, &wager);
+        client.join_match(&game_code, &player2);
+
+        let bettor = Address::generate(&env);
+        token_admin_client.mint(&bettor, &1_000_000);
+        token.approve(&bettor, &contract_id, &1_000_000, &expiry);
+
+        // Match expires at 1_003_600, so a 1_200s cutoff closes betting at 1_002_400.
+        env.ledger().set_timestamp(1_002_399);
+        client.place_side_bet(&game_code, &bettor, &player1, &token.address, &1_000);
+
+        env.ledger().set_timestamp(1_002_400);
+        assert_eq!(
+            client
+                .try_place_side_bet(&game_code, &bettor, &player1, &token.address, &1_000)
+                .unwrap_err()
+                .unwrap(),
+            EscrowError::SideBetClosed.into()
+        );
+    }
+
+    #[test]
+    fn test_close_side_betting_emits_event_and_blocks_new_bets() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, token_admin_client, contract_id, _, player1, player2) =
+            setup_env(&env, wager);
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 5), &expiry);
+        token.approve(&player2, &contract_id, &(wager * 5), &expiry);
+
+        let game_code = String::from_str(&env, "SIDEBET-CLOSE");
+        client.create_match(&game_code, &player1, &token.address, &wager);
+        client.join_match(&game_code, &player2);
+
+        let bettor = Address::generate(&env);
+        token_admin_client.mint(&bettor, &1_000_000);
+        token.approve(&bettor, &contract_id, &1_000_000, &expiry);
+        client.place_side_bet(&game_code, &bettor, &player2, &token.address, &2_000);
+
+        client.close_side_betting(&game_code);
+        let (_, _, data) = env.events().all().last().unwrap();
+        assert_eq!(
+            SideBetClosedEvent::try_from_val(&env, &data).unwrap(),
+            SideBetClosedEvent {
+                game_code: game_code.clone(),
+                closed_at: env.ledger().timestamp(),
+            }
+        );
+        assert!(
+            client
+                .get_side_bet_ledger(&game_code)
+                .unwrap()
+                .betting_closed
+        );
+        assert_eq!(
+            client
+                .try_place_side_bet(&game_code, &bettor, &player2, &token.address, &2_000)
+                .unwrap_err()
+                .unwrap(),
+            EscrowError::SideBetClosed.into()
+        );
+    }
 }

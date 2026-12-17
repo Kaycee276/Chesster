@@ -1,8 +1,13 @@
+const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
+const Redis = require("ioredis-mock");
 const { requireAuth, optionalAuth } = require("../middleware/authMiddleware");
 const sessionService = require("../services/sessionService");
+const authService = require("../services/authService");
+const { AuthService, REFRESH_TOKEN_TTL_SECONDS } = authService;
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev-only-insecure-secret-change-me";
+const sha256 = (value) => crypto.createHash("sha256").update(String(value)).digest("hex");
 
 describe("authMiddleware - Session Token Rotation & IP Binding", () => {
 	let mockReq, mockRes, mockNext;
@@ -14,6 +19,10 @@ describe("authMiddleware - Session Token Rotation & IP Binding", () => {
 			json: jest.fn().mockReturnThis(),
 		};
 		mockNext = jest.fn();
+	});
+
+	afterEach(() => {
+		jest.restoreAllMocks();
 	});
 
 	describe("requireAuth - JTI Blacklist Validation", () => {
@@ -372,6 +381,132 @@ describe("authMiddleware - Session Token Rotation & IP Binding", () => {
 				success: false,
 				error: "Missing or malformed Authorization header",
 			});
+		});
+	});
+
+	describe("requireAuth - token family revocation", () => {
+		test("rejects refresh tokens presented as access tokens", async () => {
+			const address = "GREFRESHASACCESS";
+			const token = jwt.sign(
+				{ address, sub: address, type: "refresh", familyId: "fam_refresh" },
+				JWT_SECRET,
+				{ jwtid: "refresh-token-jti", expiresIn: "7d" },
+			);
+
+			mockReq = { headers: { authorization: `Bearer ${token}` } };
+			await requireAuth(mockReq, mockRes, mockNext);
+
+			expect(mockRes.status).toHaveBeenCalledWith(401);
+			expect(mockRes.json).toHaveBeenCalledWith({ success: false, error: "Invalid token" });
+			expect(mockNext).not.toHaveBeenCalled();
+		});
+
+		test("rejects an access token from a revoked token family", async () => {
+			jest.spyOn(authService, "isTokenFamilyRevoked").mockResolvedValue(true);
+			const address = "GFAMILYREVOKED";
+			const token = jwt.sign(
+				{ address, sub: address, familyId: "fam_revoked" },
+				JWT_SECRET,
+				{ jwtid: "family-access-jti", expiresIn: "1h" },
+			);
+
+			mockReq = { headers: { authorization: `Bearer ${token}` } };
+			await requireAuth(mockReq, mockRes, mockNext);
+
+			expect(mockRes.status).toHaveBeenCalledWith(401);
+			expect(mockRes.json).toHaveBeenCalledWith({ success: false, error: "Session revoked" });
+			expect(mockNext).not.toHaveBeenCalled();
+		});
+	});
+});
+
+describe("AuthService - refresh token family rotation", () => {
+	let redis;
+	let service;
+	let logger;
+	const wallet = "GWALLET_REFRESH";
+
+	beforeEach(async () => {
+		redis = new Redis();
+		await redis.flushall();
+		logger = { warn: jest.fn(), info: jest.fn(), error: jest.fn() };
+		service = new AuthService({ getRedis: async () => redis, logger });
+	});
+
+	afterEach(() => redis.disconnect());
+
+	test("rotates a refresh token and persists only SHA-256 JTI hashes", async () => {
+		const initial = await service.createSessionTokens(wallet);
+		const key = `chesster:auth:family:${initial.familyId}`;
+		const initialRaw = await redis.get(key);
+		const initialJti = jwt.decode(initial.refreshToken).jti;
+		let family = JSON.parse(initialRaw);
+
+		expect(family).toEqual({
+			walletAddress: wallet,
+			activeJtiHash: sha256(initialJti),
+			usedJtiHashes: [],
+			revoked: false,
+		});
+		expect(initialRaw).not.toContain(initial.refreshToken);
+		expect(initialRaw).not.toContain(initialJti);
+		expect(await redis.ttl(key)).toBe(REFRESH_TOKEN_TTL_SECONDS);
+		expect(service.verifyToken(initial.token).familyId).toBe(initial.familyId);
+
+		const rotated = await service.rotateRefreshToken(initial.refreshToken);
+		const rotatedJti = jwt.decode(rotated.refreshToken).jti;
+		family = JSON.parse(await redis.get(key));
+
+		expect(rotated.familyId).toBe(initial.familyId);
+		expect(rotated.refreshToken).not.toBe(initial.refreshToken);
+		expect(rotated.token).not.toBe(initial.token);
+		expect(service.verifyToken(rotated.token)).toMatchObject({
+			address: wallet,
+			familyId: initial.familyId,
+		});
+		expect(family.usedJtiHashes).toEqual([sha256(initialJti)]);
+		expect(family.activeJtiHash).toBe(sha256(rotatedJti));
+		expect(family.activeJtiHash).not.toBe(rotatedJti);
+		expect(family.revoked).toBe(false);
+		expect(await redis.ttl(key)).toBe(REFRESH_TOKEN_TTL_SECONDS);
+	});
+
+	test("revokes the entire family when a rotated refresh token is replayed", async () => {
+		const initial = await service.createSessionTokens(wallet);
+		const attackerRotated = await service.rotateRefreshToken(initial.refreshToken);
+
+		await expect(service.rotateRefreshToken(initial.refreshToken)).rejects.toMatchObject({
+			status: 401,
+			message: "Token reuse detected; session revoked",
+		});
+		expect(logger.warn).toHaveBeenCalledWith("SECURITY_TOKEN_REUSE_DETECTED", {
+			familyId: initial.familyId,
+			wallet,
+		});
+		const family = JSON.parse(
+			await redis.get(`chesster:auth:family:${initial.familyId}`),
+		);
+		expect(family.revoked).toBe(true);
+		expect(await service.isTokenFamilyRevoked(initial.familyId)).toBe(true);
+
+		await expect(service.rotateRefreshToken(attackerRotated.refreshToken)).rejects.toMatchObject({
+			status: 401,
+			message: "Session family revoked",
+		});
+	});
+
+	test("revokes all token families for one wallet without affecting another wallet", async () => {
+		const otherWallet = "GOTHER_REFRESH";
+		const first = await service.createSessionTokens(wallet);
+		const second = await service.createSessionTokens(wallet);
+		const other = await service.createSessionTokens(otherWallet);
+
+		await expect(service.revokeAllUserFamilies(wallet)).resolves.toBe(2);
+		expect(await service.isTokenFamilyRevoked(first.familyId)).toBe(true);
+		expect(await service.isTokenFamilyRevoked(second.familyId)).toBe(true);
+		expect(await service.isTokenFamilyRevoked(other.familyId)).toBe(false);
+		await expect(service.rotateRefreshToken(other.refreshToken)).resolves.toMatchObject({
+			familyId: other.familyId,
 		});
 	});
 });

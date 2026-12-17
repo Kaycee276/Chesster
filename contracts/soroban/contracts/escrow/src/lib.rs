@@ -435,6 +435,16 @@ pub struct SideBetLedger {
     pub outstanding: i128,
 }
 
+/// Read-only snapshot of a match's side-betting market.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SideBetSummary {
+    pub total_white_bets: i128,
+    pub total_black_bets: i128,
+    pub betting_closed: bool,
+    pub fee_bps: u32,
+}
+
 /// Published when a spectator places a side bet (Issue #459).
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -471,6 +481,14 @@ pub struct SideBetRefundedEvent {
     pub game_code: String,
     pub bettor: Address,
     pub amount: i128,
+}
+
+/// Published when a coordinator closes side betting for a match.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SideBetClosedEvent {
+    pub game_code: String,
+    pub closed_at: u64,
 }
 
 /// Legacy spectator side bet pool for a match (Issue #35). No new bets are recorded here;
@@ -881,6 +899,15 @@ pub struct TournamentRefundClaimedEvent {
     pub token: Address,
     pub amount: i128,
     pub claimed_at: u64,
+}
+
+/// Published when a tournament advances to a new stage checkpoint.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StageCheckpointEvent {
+    pub tournament_id: String,
+    pub stage: u32,
+    pub timestamp: u64,
 }
 
 /// Published when a portion of protocol fees is accrued to a referrer (Issue #822).
@@ -1369,6 +1396,8 @@ pub enum DataKey {
     TreasuryCollector,
     /// Opt-in daily wager volume cap record for a player (Issue #878).
     PlayerDailyCap(Address),
+    /// Seconds before match expiration when side betting closes.
+    SideBetCutoff,
 }
 
 /// Default TTL in seconds for an on-chain rematch proposal (10 minutes, Issue #826).
@@ -4336,7 +4365,12 @@ impl ChessterEscrow {
         }
 
         let timeout = Self::get_match_timeout(env.clone());
-        if env.ledger().timestamp() >= m.created_at + timeout {
+        let expires_at = m.created_at.saturating_add(timeout);
+        let cutoff = Self::get_side_bet_cutoff(env.clone());
+        if cutoff > 0 && env.ledger().timestamp().saturating_add(cutoff) >= expires_at {
+            panic_with_error!(&env, EscrowError::SideBetClosed);
+        }
+        if env.ledger().timestamp() >= expires_at {
             panic_with_error!(&env, EscrowError::MatchExpired);
         }
 
@@ -4447,6 +4481,14 @@ impl ChessterEscrow {
             .unwrap_or_else(|| Self::new_side_bet_ledger(&game_code, &m.token));
         ledger.betting_closed = true;
         Self::store_side_bet_ledger(&env, &ledger);
+
+        env.events().publish(
+            (symbol_short!("side_cls"), game_code.clone()),
+            SideBetClosedEvent {
+                game_code,
+                closed_at: env.ledger().timestamp(),
+            },
+        );
     }
 
     /// Withdraws everything a spectator is owed from a settled side pool (Issue #459).
@@ -4565,6 +4607,32 @@ impl ChessterEscrow {
     /// Side pool for a match, if any bets were placed or betting was closed (Issue #459).
     pub fn get_side_bet_ledger(env: Env, game_code: String) -> Option<SideBetLedger> {
         Self::side_bet_ledger(&env, &game_code)
+    }
+
+    /// Returns a single read-only summary of a match's side-betting market.
+    pub fn get_match_side_bet_summary(env: Env, game_code: String) -> SideBetSummary {
+        let ledger = Self::side_bet_ledger(&env, &game_code);
+        SideBetSummary {
+            total_white_bets: ledger.as_ref().map_or(0, |value| value.total_white_bets),
+            total_black_bets: ledger.as_ref().map_or(0, |value| value.total_black_bets),
+            betting_closed: ledger.as_ref().is_some_and(|value| value.betting_closed),
+            fee_bps: Self::get_side_bet_fee_bps(env),
+        }
+    }
+
+    /// Configures how many seconds before match expiration side betting closes (Coordinator only).
+    pub fn set_side_bet_cutoff(env: Env, secs: u64) {
+        Self::require_coordinator(&env);
+        env.storage().instance().set(&DataKey::SideBetCutoff, &secs);
+        Self::bump_instance_ttl(&env);
+    }
+
+    /// Returns the configured side-bet cutoff window in seconds; zero disables the cutoff.
+    pub fn get_side_bet_cutoff(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::SideBetCutoff)
+            .unwrap_or(0)
     }
 
     /// Unclaimed stake a bettor holds on one side of a match (Issue #459).
@@ -7263,12 +7331,22 @@ impl ChessterEscrow {
             .get(&tournament_id)
             .unwrap_or_else(|| panic_with_error!(&env, EscrowError::InvalidTournament));
 
+        if tournament.status != TournamentStatus::Active || stage <= tournament.stage {
+            panic_with_error!(&env, EscrowError::InvalidTournament);
+        }
+
         tournament.stage = stage;
         env.storage().persistent().set(&tournament_id, &tournament);
         Self::bump_entry_ttl(&env, &tournament_id);
 
-        env.events()
-            .publish((symbol_short!("tourn_stg"), tournament_id), stage);
+        env.events().publish(
+            (symbol_short!("tourn_stg"), tournament_id.clone()),
+            StageCheckpointEvent {
+                tournament_id,
+                stage,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
     }
 
     /// Retrieves tournament details.
