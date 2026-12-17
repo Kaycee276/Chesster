@@ -1,0 +1,47 @@
+name: Full-stack E2E
+on:
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+jobs:
+  fullstack-e2e:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_USER: chesster, POSTGRES_PASSWORD: chesster_pw, POSTGRES_DB: chesster_e2e }
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://chesster:chesster_pw@localhost:5432/chesster_e2e
+      REDIS_URL: redis://localhost:6379
+      PORT: 3001
+      VITE_API_URL: http://127.0.0.1:3001
+      PLAYWRIGHT_BASE_URL: http://127.0.0.1:4173
+      CI_FULLSTACK: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version-file: '.nvmrc', cache: pnpm, cache-dependency-path: '**/pnpm-lock.yaml' }
+      - run: pnpm --dir backend install --frozen-lockfile && pnpm --dir frontend install --frozen-lockfile
+      - run: psql "$DATABASE_URL" -f backend/database/schema.sql
+      - run: node backend/database/migrate.js && node backend/database/seed.js
+      - run: pnpm --dir frontend exec playwright install --with-deps chromium
+      - run: pnpm --dir frontend build
+      - run: node backend/server.js > /tmp/backend.log 2>&1 & pnpm --dir frontend preview --host 127.0.0.1 --port 4173 > /tmp/frontend.log 2>&1 &
+      - run: npx --yes wait-on http://127.0.0.1:3001/health http://127.0.0.1:4173
+      - run: pnpm --dir frontend exec playwright test e2e/smoke.spec.ts
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-fullstack-report
+          path: |
+            frontend/playwright-report
+            frontend/test-results
+            /tmp/backend.log
+            /tmp/frontend.log
