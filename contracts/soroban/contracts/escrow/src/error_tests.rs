@@ -1,5 +1,3 @@
-#![cfg(test)]
-
 use super::{ChessterEscrow, ChessterEscrowClient, EscrowError, EscrowErrorExt};
 use soroban_sdk::{
     testutils::Address as _,
@@ -112,7 +110,7 @@ fn test_create_match_and_tournament_validate_identifier_bounds_and_charset() {
     for raw in invalid_codes {
         let code = String::from_str(&env, raw);
         let res = client.try_create_match(&code, &player, &token, &10);
-        assert_eq!(res.unwrap_err(), expected_err, "failed for code: {}", raw);
+        assert_eq!(res.unwrap_err(), expected_err, "failed for code: {raw}");
     }
 
     // No tokens should have been transferred on rejected calls

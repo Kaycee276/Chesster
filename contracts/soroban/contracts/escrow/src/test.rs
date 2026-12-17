@@ -1,5 +1,3 @@
-#![cfg(test)]
-
 extern crate alloc;
 
 use super::*;
@@ -4418,7 +4416,7 @@ fn test_batch_resolve_five_matches() {
         token_admin_client.mint(&p1, &1000);
         token_admin_client.mint(&p2, &1000);
 
-        let game_code = String::from_str(&env, &alloc::format!("GAME{}", i));
+        let game_code = String::from_str(&env, &alloc::format!("GAME{i}"));
         approve(&env, &token, &p1, &contract_id, 100);
         approve(&env, &token, &p2, &contract_id, 100);
         client.create_match(&game_code, &p1, &token.address, &100);
@@ -4434,7 +4432,7 @@ fn test_batch_resolve_five_matches() {
     client.batch_resolve_matches(&resolutions);
 
     for i in 0..5 {
-        let game_code = String::from_str(&env, &alloc::format!("GAME{}", i));
+        let game_code = String::from_str(&env, &alloc::format!("GAME{i}"));
         let m = client.get_match(&game_code);
         assert_eq!(m.status, MatchStatus::Resolved);
     }
@@ -8547,7 +8545,7 @@ mod extended_tests {
             token_admin_client.mint(&p1, &1000);
             token_admin_client.mint(&p2, &1000);
 
-            let game_code = String::from_str(&env, &alloc::format!("GAME{}", i));
+            let game_code = String::from_str(&env, &alloc::format!("GAME{i}"));
             approve(&env, &token, &p1, &contract_id, 100);
             approve(&env, &token, &p2, &contract_id, 100);
             client.create_match(&game_code, &p1, &token.address, &100);
@@ -8563,7 +8561,7 @@ mod extended_tests {
         client.batch_resolve_matches(&resolutions);
 
         for i in 0..5 {
-            let game_code = String::from_str(&env, &alloc::format!("GAME{}", i));
+            let game_code = String::from_str(&env, &alloc::format!("GAME{i}"));
             let m = client.get_match(&game_code);
             assert_eq!(m.status, MatchStatus::Resolved);
         }
@@ -8650,7 +8648,7 @@ mod extended_tests {
 
         let mut streak5_found = false;
         for i in 1..=6 {
-            let game_code = String::from_str(&env, &alloc::format!("STREAK_GAME_{}", i));
+            let game_code = String::from_str(&env, &alloc::format!("STREAK_GAME_{i}"));
             client.create_match(&game_code, &player1, &token.address, &100);
             client.join_match(&game_code, &player2);
             client.resolve_match(&game_code, &Some(player1.clone()));
