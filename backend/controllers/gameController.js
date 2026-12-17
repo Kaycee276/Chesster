@@ -3,6 +3,7 @@ const userModel = require("../models/userModel");
 const timerService = require("../services/timerService");
 const eventBus = require("../services/eventBus");
 const replayService = require("../services/replayService");
+const chessEngine = require("../services/chessEngine");
 const zlib = require("zlib");
 
 // Comment line sent periodically so proxies don't drop an idle replay stream.
@@ -309,8 +310,44 @@ class GameController {
 	async getMoves(req, res) {
 		try {
 			const { gameCode } = req.params;
-			const moves = await gameModel.getMoves(gameCode);
-			res.json({ success: true, data: moves });
+			if (!/^[A-Za-z0-9_-]{3,64}$/.test(gameCode)) {
+				return res.status(400).json({ success: false, error: "Invalid game code" });
+			}
+			const rawFromPly = req.query.fromPly === undefined ? 1 : Number(req.query.fromPly);
+			const rawLimit = req.query.limit === undefined ? 100 : Number(req.query.limit);
+			if (!Number.isInteger(rawFromPly) || rawFromPly < 1 || !Number.isInteger(rawLimit)) {
+				return res.status(400).json({ success: false, error: "fromPly and limit must be integers" });
+			}
+			const fromPly = rawFromPly;
+			const limit = Math.min(200, Math.max(1, rawLimit));
+			const game = await gameModel.getGame(gameCode);
+			if (!game) return res.status(404).json({ success: false, error: "Game not found" });
+			const ordered = [...await gameModel.getMoves(gameCode)].sort((a, b) => a.move_number - b.move_number);
+			const frames = replayService.buildReplayFrames(game, ordered);
+			let board = chessEngine.initBoard();
+			const normalized = ordered.map((move, index) => {
+				const after = Array.isArray(move.board_state_after) ? move.board_state_after : board;
+				const san = replayService.moveToSan(board, move, after);
+				board = after;
+				const frame = frames[index];
+				return {
+					ply: move.move_number,
+					player: move.player,
+					san,
+					uci: frame.uci,
+					from: frame.uci?.slice(0, 2) || null,
+					to: frame.uci?.slice(2, 4) || null,
+					fenAfter: frame.fen,
+					isCheck: Boolean(move.is_check),
+					isCheckmate: Boolean(move.is_checkmate),
+					createdAt: move.created_at,
+				};
+			});
+			const moves = normalized.filter((move) => move.ply >= fromPly).slice(0, limit);
+			res.setHeader("Cache-Control", game.status === "finished" || game.status === "completed"
+				? "public, max-age=300"
+				: "no-store");
+			return res.json({ success: true, data: { gameCode, totalMoves: normalized.length, moves } });
 		} catch (error) {
 			res.status(404).json({ success: false, error: error.message });
 		}
