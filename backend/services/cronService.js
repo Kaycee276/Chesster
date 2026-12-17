@@ -35,7 +35,7 @@ class CronService {
 		this.webhookReplayIntervalMs = 5 * 60 * 1000; // 5 minutes
 		this.cronHandle = null;
 		this.archivalHandle = null;
-		this.lastPartitionMonth = null;
+		this.lastPartitionDay = null;
 		this.partitionCheckPending = false;
 		this.lastSoftDeletePurgeAt = 0;
 		this.softDeletePurgeIntervalMs = 7 * 24 * 60 * 60 * 1000; // 7 days
@@ -335,24 +335,40 @@ class CronService {
 	}
 
 	async ensureMovePartitions(now = new Date()) {
-		const month = `${now.getUTCFullYear()}-${now.getUTCMonth()}`;
-		if (this.lastPartitionMonth === month || this.partitionCheckPending) return;
+		const day = now.toISOString().slice(0, 10);
+		if (this.lastPartitionDay === day || this.partitionCheckPending) return;
 		this.partitionCheckPending = true;
 		try {
-			await this.archival.ensureMonthlyPartitionsExist(now);
-			this.lastPartitionMonth = month;
+			await this.archival.ensureUpcomingMovePartitions(2, now);
+			await this.detachExpiredMovePartitions(now);
+			this.lastPartitionDay = day;
 		} catch (error) {
 			console.error("[CronService] Move partition maintenance failed:", error.message);
-			// Leave the month unset so the next minute retries after failure.
+			// Leave the day unset so the next minute retries after failure.
 		} finally {
 			this.partitionCheckPending = false;
 		}
 	}
 
+	/** Opt-in: does nothing unless MOVES_PARTITION_RETENTION_MONTHS is set. */
+	async detachExpiredMovePartitions(now = new Date()) {
+		const configured = process.env.MOVES_PARTITION_RETENTION_MONTHS;
+		if (!configured) return;
+		const options = { retentionMonths: Number(configured), referenceDate: now };
+		for (const yearMonth of await this.archival.listExpiredMovePartitions(options)) {
+			const result = await this.archival.detachArchivedPartition(yearMonth, options);
+			if (result.detached) {
+				console.log(`[CronService] Detached archived move partition ${result.partition}`);
+			} else {
+				console.warn(`[CronService] Kept move partition ${result.partition}: ${result.reason}`);
+			}
+		}
+	}
+
 	async runScheduledTasks(now = new Date()) {
 		const tasks = [
-			// Runs at startup and at the first tick on the 1st of each UTC month.
-			// A restart after the 1st also catches up missed maintenance.
+			// Runs at startup and at the first tick of each UTC day, so partitions
+			// exist well ahead of month rollover and restarts catch up.
 			this.ensureMovePartitions(now),
 			this.dispatchTournamentReminders(15, now),
 			this.dispatchTournamentReminders(5, now),

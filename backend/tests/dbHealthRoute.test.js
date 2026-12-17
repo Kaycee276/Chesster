@@ -1,5 +1,6 @@
 jest.mock("../services/dbHealthService", () => ({
   checkDbHealth: jest.fn(),
+  checkMovePartitions: jest.fn(),
   getPoolMetrics: jest.fn(),
 }));
 
@@ -11,7 +12,7 @@ jest.mock("@stellar/stellar-sdk", () => ({
 const express = require("express");
 const request = require("supertest");
 const healthRoutes = require("../routes/healthRoutes");
-const { checkDbHealth, getPoolMetrics } = require("../services/dbHealthService");
+const { checkDbHealth, checkMovePartitions, getPoolMetrics } = require("../services/dbHealthService");
 
 describe("GET /api/health/db", () => {
   let app;
@@ -22,7 +23,9 @@ describe("GET /api/health/db", () => {
     jest.clearAllMocks();
   });
 
-  it("returns 200 for a healthy database", async () => {
+  it("returns 200 for a healthy database with partition status", async () => {
+    const partitions = { status: "missing", expected: ["moves_2027_01"], missing: ["moves_2027_01"] };
+    checkMovePartitions.mockResolvedValue(partitions);
     checkDbHealth.mockResolvedValue({
       status: "healthy",
       latencyMs: 12.34,
@@ -36,6 +39,7 @@ describe("GET /api/health/db", () => {
       status: "healthy",
       latencyMs: 12.34,
       pool: { active: null, idle: null },
+      partitions,
     });
   });
 
@@ -51,6 +55,7 @@ describe("GET /api/health/db", () => {
     expect(response.status).toBe(503);
     expect(response.body.status).toBe("unhealthy");
     expect(response.body.error).toContain("timed out");
+    expect(checkMovePartitions).not.toHaveBeenCalled();
   });
 });
 
