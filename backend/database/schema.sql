@@ -213,7 +213,13 @@ BEGIN
       WHERE status = 'pending';
   END IF;
 
-  IF to_regclass('public.webhook_dead_letter_queue') IS NOT NULL THEN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'webhook_dead_letter_queue'
+      AND column_name = 'next_retry_at'
+  ) THEN
     CREATE INDEX IF NOT EXISTS idx_webhook_dlq_pending_retry
       ON webhook_dead_letter_queue (next_retry_at ASC)
       WHERE status = 'pending';
