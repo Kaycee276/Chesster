@@ -111,14 +111,31 @@ jobs:
       - name: Lint
         run: pnpm run lint
 
-      - name: Typecheck
-        run: pnpm exec tsc --noEmit
+      - name: TypeScript Typecheck
+        run: pnpm run typecheck
 
       - name: Run Frontend Tests with Coverage
         run: pnpm run test:coverage
 
       - name: Build
         run: pnpm run build
+
+      - name: Report Bundle Sizes
+        if: always() && hashFiles('frontend/dist/assets/*') != ''
+        run: |
+          {
+            echo "### Frontend Bundle Summary"
+            echo ""
+            echo "| Asset | Raw Size | Gzip Size |"
+            echo "|---|---|---|"
+            # Largest 20 JS/CSS/WASM assets, biggest first.
+            for f in $(ls -S dist/assets/*.js dist/assets/*.css dist/assets/*.wasm 2>/dev/null | head -n 20); do
+              [ -f "$f" ] || continue
+              raw=$(wc -c < "$f")
+              gz=$(gzip -c "$f" | wc -c)
+              echo "| $(basename "$f") | ${raw} B | ${gz} B |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify Bundle Size Budgets
         run: pnpm run size-check
