@@ -46,6 +46,30 @@ export interface MatchReadyEvent {
   color: "white" | "black";
 }
 
+/** A waiting public game shown in the open-challenges lobby feed. */
+export interface OpenChallenge {
+  gameCode: string;
+  creatorAddress: string;
+  creatorUsername?: string | null;
+  creatorElo: number;
+  timeControlSeconds: number;
+  timeIncrementSeconds: number;
+  variant: string;
+  wagerAmount: number;
+  tokenSymbol?: string;
+  tokenAddress?: string | null;
+  createdAt: string;
+}
+
+export interface LobbyChallengeRemoved {
+  gameCode: string;
+  reason?: "matched" | "cancelled" | string;
+}
+
+export interface LobbyChallengeMatched extends LobbyChallengeRemoved {
+  matchedBy?: string | null;
+}
+
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || "http://localhost:3000/";
 
 // Latency measurement interval (Issue #401)
@@ -287,6 +311,51 @@ class SocketService {
 
   offSpectatorCountUpdate() {
     this.socket?.off("spectator_count_update");
+  }
+
+  // ── Open challenges lobby feed ─────────────────────────────────────────
+  joinLobbyFeed() {
+    this.socket?.emit("join-lobby-feed");
+  }
+
+  leaveLobbyFeed() {
+    this.socket?.emit("leave-lobby-feed");
+  }
+
+  onLobbyConnect(callback: () => void) {
+    this.socket?.on("connect", callback);
+  }
+
+  offLobbyConnect(callback?: () => void) {
+    if (callback) this.socket?.off("connect", callback);
+    else this.socket?.off("connect");
+  }
+
+  onChallengeCreated(callback: (challenge: OpenChallenge) => void) {
+    this.socket?.on("lobby:challenge_created", callback);
+  }
+
+  offChallengeCreated(callback?: (challenge: OpenChallenge) => void) {
+    if (callback) this.socket?.off("lobby:challenge_created", callback);
+    else this.socket?.off("lobby:challenge_created");
+  }
+
+  onChallengeRemoved(callback: (event: LobbyChallengeRemoved) => void) {
+    this.socket?.on("lobby:challenge_removed", callback);
+  }
+
+  offChallengeRemoved(callback?: (event: LobbyChallengeRemoved) => void) {
+    if (callback) this.socket?.off("lobby:challenge_removed", callback);
+    else this.socket?.off("lobby:challenge_removed");
+  }
+
+  onChallengeMatched(callback: (event: LobbyChallengeMatched) => void) {
+    this.socket?.on("lobby:challenge_matched", callback);
+  }
+
+  offChallengeMatched(callback?: (event: LobbyChallengeMatched) => void) {
+    if (callback) this.socket?.off("lobby:challenge_matched", callback);
+    else this.socket?.off("lobby:challenge_matched");
   }
 }
 

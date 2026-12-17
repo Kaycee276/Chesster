@@ -116,6 +116,40 @@ router.get('/games/pending', gameController.getPendingGames);
 
 /**
  * @openapi
+ * /api/games/{gameCode}/cancel:
+ *   post:
+ *     summary: Cancel an open lobby challenge created by the player
+ *     tags: [Games]
+ *     parameters:
+ *       - in: path
+ *         name: gameCode
+ *         required: true
+ *         schema:
+ *           type: string
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [playerAddress]
+ *             properties:
+ *               playerAddress:
+ *                 type: string
+ *     responses:
+ *       200:
+ *         description: Challenge cancelled
+ *       403:
+ *         description: Caller did not create the challenge
+ *       404:
+ *         description: Challenge not found
+ *       409:
+ *         description: Challenge is no longer waiting
+ */
+router.post('/games/:gameCode/cancel', detectTorAndProxy(), gameController.cancelPendingGame);
+
+/**
+ * @openapi
  * /api/games/h2h:
  *   get:
  *     summary: Get head-to-head rivalry statistics between two players

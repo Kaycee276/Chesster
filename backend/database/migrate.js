@@ -31,11 +31,45 @@ async function ensureMigrationsTable(client) {
   await client.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       id SERIAL PRIMARY KEY,
-      version VARCHAR(255) UNIQUE NOT NULL,
+      version VARCHAR(255) NOT NULL,
       filename VARCHAR(255) NOT NULL,
       applied_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
       rolled_back_at TIMESTAMP WITH TIME ZONE
     );
+  `);
+
+  // Legacy databases created a UNIQUE constraint on version. Duplicate legacy
+  // prefixes are valid, so migrations are tracked by filename instead.
+  await client.query(`
+    DO $$
+    DECLARE
+      constraint_name text;
+    BEGIN
+      SELECT con.conname INTO constraint_name
+      FROM pg_constraint con
+      JOIN pg_class rel ON rel.oid = con.conrelid
+      JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+      WHERE nsp.nspname = current_schema()
+        AND rel.relname = 'schema_migrations'
+        AND con.contype = 'u'
+        AND array_length(con.conkey, 1) = 1
+        AND EXISTS (
+          SELECT 1
+          FROM pg_attribute att
+          WHERE att.attrelid = rel.oid
+            AND att.attnum = ANY (con.conkey)
+            AND att.attname = 'version'
+        );
+
+      IF constraint_name IS NOT NULL THEN
+        EXECUTE format('ALTER TABLE schema_migrations DROP CONSTRAINT %I', constraint_name);
+      END IF;
+    END $$;
+  `);
+
+  await client.query(`
+    CREATE UNIQUE INDEX IF NOT EXISTS schema_migrations_filename_key
+      ON schema_migrations (filename);
   `);
 }
 
@@ -55,7 +89,7 @@ function parseMigrationVersion(filename) {
 
 async function getAppliedMigrations(client) {
   const result = await client.query(
-    'SELECT version, filename, applied_at FROM schema_migrations WHERE rolled_back_at IS NULL ORDER BY version'
+    'SELECT version, filename, applied_at FROM schema_migrations WHERE rolled_back_at IS NULL ORDER BY id'
   );
   return result.rows;
 }
@@ -93,7 +127,12 @@ async function applyMigration(client, filename) {
   try {
     await client.query(upContent);
     await client.query(
-      'INSERT INTO schema_migrations (version, filename) VALUES ($1, $2)',
+      `INSERT INTO schema_migrations (version, filename)
+       VALUES ($1, $2)
+       ON CONFLICT (filename) DO UPDATE
+       SET version = EXCLUDED.version,
+           applied_at = NOW(),
+           rolled_back_at = NULL`,
       [version, filename]
     );
     await client.query('COMMIT');
@@ -108,7 +147,6 @@ async function applyMigration(client, filename) {
 }
 
 async function rollbackMigration(client, filename) {
-  const version = parseMigrationVersion(filename);
   const migrationPath = path.join(MIGRATIONS_DIR, filename);
   const content = fs.readFileSync(migrationPath, 'utf8');
 
@@ -135,8 +173,8 @@ async function rollbackMigration(client, filename) {
   try {
     await client.query(downContent);
     await client.query(
-      'UPDATE schema_migrations SET rolled_back_at = NOW() WHERE version = $1',
-      [version]
+      'UPDATE schema_migrations SET rolled_back_at = NOW() WHERE filename = $1',
+      [filename]
     );
     await client.query('COMMIT');
     console.log(`  ✓ Rolled back: ${filename}`);
@@ -156,11 +194,10 @@ async function migrateUp() {
 
     const migrationFiles = getMigrationFiles();
     const applied = await getAppliedMigrations(client);
-    const appliedVersions = new Set(applied.map(m => m.version));
+    const appliedFilenames = new Set(applied.map(m => m.filename));
 
     const pending = migrationFiles.filter(f => {
-      const version = parseMigrationVersion(f);
-      return !appliedVersions.has(version);
+      return !appliedFilenames.has(f);
     });
 
     if (pending.length === 0) {
@@ -218,7 +255,7 @@ async function migrateStatus() {
 
     const migrationFiles = getMigrationFiles();
     const applied = await getAppliedMigrations(client);
-    const appliedMap = new Map(applied.map(m => [m.version, m]));
+    const appliedMap = new Map(applied.map(m => [m.filename, m]));
 
     console.log('Migration Status:');
     console.log('─'.repeat(60));
@@ -229,8 +266,7 @@ async function migrateStatus() {
     }
 
     for (const file of migrationFiles) {
-      const version = parseMigrationVersion(file);
-      const record = appliedMap.get(version);
+      const record = appliedMap.get(file);
       if (record) {
         console.log(`  ✓ ${file} (applied: ${record.applied_at.toISOString()})`);
       } else {

@@ -1,7 +1,9 @@
 -- Persist player-level engine-pattern alerts for administrative review.
 CREATE TABLE IF NOT EXISTS anti_cheat_alerts (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  game_id UUID NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+  -- games is partitioned by created_at since migration 012, so referential
+  -- integrity is enforced at the application layer rather than with a FK.
+  game_id UUID NOT NULL,
   player_address VARCHAR(255) NOT NULL,
   suspicion_score INTEGER NOT NULL CHECK (suspicion_score BETWEEN 0 AND 100),
   reasons JSONB NOT NULL DEFAULT '[]',

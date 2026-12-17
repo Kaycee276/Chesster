@@ -22,11 +22,36 @@ ALTER TABLE games
     ADD COLUMN IF NOT EXISTS escrow_refund_tx TEXT;
 
 -- Partial index: only rows that need a refund attempt are indexed; keeps it tiny.
-CREATE INDEX IF NOT EXISTS idx_games_lobby_refund_needed
-    ON games (created_at)
-    WHERE status = 'expired'
-      AND escrow_status = 'pending'
-      AND escrow_refund_status IN ('none', 'failed');
+-- escrow_status is JSONB in the base schema but VARCHAR in deployments that
+-- applied add_escrow_columns.sql, so choose the matching predicate form.
+DO $$
+DECLARE
+    v_escrow_type text;
+BEGIN
+    SELECT data_type INTO v_escrow_type
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'games'
+      AND column_name = 'escrow_status';
+
+    IF v_escrow_type = 'jsonb' THEN
+        EXECUTE $sql$
+            CREATE INDEX IF NOT EXISTS idx_games_lobby_refund_needed
+                ON games (created_at)
+                WHERE status = 'expired'
+                  AND escrow_status = '"pending"'::jsonb
+                  AND escrow_refund_status IN ('none', 'failed')
+        $sql$;
+    ELSE
+        EXECUTE $sql$
+            CREATE INDEX IF NOT EXISTS idx_games_lobby_refund_needed
+                ON games (created_at)
+                WHERE status = 'expired'
+                  AND escrow_status = 'pending'
+                  AND escrow_refund_status IN ('none', 'failed')
+        $sql$;
+    END IF;
+END $$;
 
 -- DOWN
 DROP INDEX IF EXISTS idx_games_lobby_refund_needed;

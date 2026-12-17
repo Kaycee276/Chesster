@@ -4,22 +4,87 @@ const router = express.Router();
 const escrowService = require("../services/escrowService");
 const prisma = require("../config/prisma");
 const { verifyRequestSignature, verifyCoordinatorSignature } = require("../middlewares/signatureAuth");
+const { rateLimit } = require("express-rate-limit");
 
 escrowService.init();
 
-const gameCodeParamSchema = z
-  .string()
-  .trim()
-  .min(1, "gameCode is required")
-  .max(64, "gameCode is too long");
+const escrowMutationLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 30,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  message: { success: false, error: "Too many escrow requests, please try again later." },
+});
+
+const GAME_CODE_REGEX = /^[A-Za-z0-9_-]{3,32}$/;
+const STELLAR_ADDRESS_REGEX = /^[GC][A-Z2-7]{55}$/;
+const MAX_WAGER_AMOUNT = 1_000_000_000_000;
+
+const gameCodeSchema = z
+  .string({
+    required_error: "gameCode is required",
+    invalid_type_error: "gameCode must be a string",
+  })
+  .regex(
+    GAME_CODE_REGEX,
+    "gameCode must be 3-32 characters using letters, numbers, underscores, or hyphens"
+  );
+
+const gameCodeParamSchema = gameCodeSchema;
+
+const wagerAmountSchema = z.union([
+  z
+    .number({ invalid_type_error: "wagerAmount must be a number or numeric string" })
+    .finite("wagerAmount must be finite")
+    .positive("wagerAmount must be greater than 0")
+    .max(MAX_WAGER_AMOUNT, `wagerAmount must not exceed ${MAX_WAGER_AMOUNT}`),
+  z
+    .string({ invalid_type_error: "wagerAmount must be a number or numeric string" })
+    .trim()
+    .regex(/^\d+(\.\d{1,7})?$/, "wagerAmount must be a positive number with up to 7 decimals")
+    .refine(
+      (value) => {
+        const amount = Number(value);
+        return Number.isFinite(amount) && amount > 0 && amount <= MAX_WAGER_AMOUNT;
+      },
+      { message: `wagerAmount must be greater than 0 and not exceed ${MAX_WAGER_AMOUNT}` }
+    ),
+]);
+
+const createEscrowSchema = z.object({
+  gameCode: gameCodeSchema,
+  tokenAddress: z
+    .string({
+      required_error: "tokenAddress is required",
+      invalid_type_error: "tokenAddress must be a string",
+    })
+    .regex(STELLAR_ADDRESS_REGEX, "tokenAddress must be a valid Stellar address"),
+  wagerAmount: wagerAmountSchema,
+});
+
+const joinEscrowSchema = z.object({
+  gameCode: gameCodeSchema,
+});
 
 const refundRequestSchema = z.object({
-  gameCode: z
-    .string({ required_error: "gameCode is required" })
-    .trim()
-    .min(1, "gameCode is required")
-    .max(64, "gameCode is too long"),
+  gameCode: gameCodeSchema,
 });
+
+function validationErrorBody(error) {
+  return {
+    success: false,
+    error: error.issues[0]?.message || "Invalid request",
+    details: error.issues,
+  };
+}
+
+function receiptResponse(receipt = {}) {
+  return {
+    txHash: receipt.hash ?? receipt.txHash ?? null,
+    ledger: receipt.ledger ?? receipt.blockNumber ?? null,
+    ...(receipt.status !== undefined ? { status: receipt.status } : {}),
+  };
+}
 
 /**
  * Health check
@@ -35,14 +100,11 @@ router.get("/info", (req, res) => {
  * GET /api/escrow/:gameCode/dispute
  * Fetch on-chain dispute status for a match (Issue #885)
  */
-router.get("/:gameCode/dispute", async (req, res) => {
+router.get("/:gameCode/dispute", async (req, res, next) => {
   try {
     const parsedCode = gameCodeParamSchema.safeParse(req.params.gameCode);
     if (!parsedCode.success) {
-      return res.status(400).json({
-        success: false,
-        error: parsedCode.error.issues[0]?.message || "Invalid gameCode",
-      });
+      return res.status(400).json(validationErrorBody(parsedCode.error));
     }
 
     const dispute = await escrowService.getDispute(parsedCode.data);
@@ -57,7 +119,7 @@ router.get("/:gameCode/dispute", async (req, res) => {
     if (/DisputeNotFound|MatchNotFound|not found/i.test(msg)) {
       return res.status(404).json({ success: false, error: "Dispute not found" });
     }
-    return res.status(500).json({ success: false, error: err.message });
+    return next(err);
   }
 });
 
@@ -65,14 +127,18 @@ router.get("/:gameCode/dispute", async (req, res) => {
  * GET /api/escrow/:gameCode
  * Fetch match details from contract
  */
-router.get("/:gameCode", async (req, res) => {
+router.get("/:gameCode", async (req, res, next) => {
   try {
-    const { gameCode } = req.params;
-    const match = await escrowService.getMatch(gameCode);
-    res.json({ success: true, data: match });
+    const parsedCode = gameCodeParamSchema.safeParse(req.params.gameCode);
+    if (!parsedCode.success) {
+      return res.status(400).json(validationErrorBody(parsedCode.error));
+    }
+
+    const match = await escrowService.getMatch(parsedCode.data);
+    return res.json({ success: true, data: match });
   } catch (err) {
     console.error("escrow/get", err);
-    res.status(500).json({ success: false, error: err.message });
+    return next(err);
   }
 });
 
@@ -81,27 +147,27 @@ router.get("/:gameCode", async (req, res) => {
  * Creator starts match with wager
  * Body: { gameCode, tokenAddress, wagerAmount }
  */
-router.post("/create", async (req, res) => {
+router.post("/create", escrowMutationLimiter, verifyRequestSignature(), async (req, res, next) => {
   try {
-    const { gameCode, tokenAddress, wagerAmount } = req.body;
-    if (!gameCode || !tokenAddress || !wagerAmount) {
-      return res.status(400).json({ error: "missing required fields" });
+    const parsed = createEscrowSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      return res.status(400).json(validationErrorBody(parsed.error));
     }
 
+    const { gameCode, tokenAddress, wagerAmount } = parsed.data;
     const receipt = await escrowService.createMatch(
       gameCode,
       tokenAddress,
       wagerAmount
     );
 
-    res.json({
+    return res.json({
       success: true,
-      txHash: receipt.hash,          // ethers v6: receipt.hash (was .transactionHash in v5)
-      blockNumber: receipt.blockNumber,
+      ...receiptResponse(receipt),
     });
   } catch (err) {
     console.error("escrow/create", err);
-    res.status(500).json({ success: false, error: err.message });
+    return next(err);
   }
 });
 
@@ -110,23 +176,23 @@ router.post("/create", async (req, res) => {
  * Joiner joins match (pulls same wager)
  * Body: { gameCode }
  */
-router.post("/join", async (req, res) => {
+router.post("/join", escrowMutationLimiter, verifyRequestSignature(), async (req, res, next) => {
   try {
-    const { gameCode } = req.body;
-    if (!gameCode) {
-      return res.status(400).json({ error: "gameCode required" });
+    const parsed = joinEscrowSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      return res.status(400).json(validationErrorBody(parsed.error));
     }
 
+    const { gameCode } = parsed.data;
     const receipt = await escrowService.joinMatch(gameCode);
 
-    res.json({
+    return res.json({
       success: true,
-      txHash: receipt.hash,
-      blockNumber: receipt.blockNumber,
+      ...receiptResponse(receipt),
     });
   } catch (err) {
     console.error("escrow/join", err);
-    res.status(500).json({ success: false, error: err.message });
+    return next(err);
   }
 });
 
@@ -135,7 +201,7 @@ router.post("/join", async (req, res) => {
  * Relays player-authorized meta-transactions with gas sponsorship (Issue #323)
  * Requires valid Stellar Ed25519 signature in headers.
  */
-router.post("/relay", verifyRequestSignature(), async (req, res) => {
+router.post("/relay", escrowMutationLimiter, verifyRequestSignature(), async (req, res, next) => {
   try {
     const { gameCode, action, payload } = req.body;
     const playerPublicKey = req.authenticatedPublicKey;
@@ -159,7 +225,7 @@ router.post("/relay", verifyRequestSignature(), async (req, res) => {
     });
   } catch (err) {
     console.error("escrow/relay", err);
-    res.status(500).json({ success: false, error: err.message });
+    return next(err);
   }
 });
 
@@ -176,7 +242,7 @@ router.post("/resolve", (req, res, next) => {
     return next();
   }
   return verifyCoordinatorSignature()(req, res, next);
-}, async (req, res) => {
+}, async (req, res, next) => {
   try {
     const { gameCode, winner } = req.body;
     if (!gameCode) {
@@ -197,7 +263,7 @@ router.post("/resolve", (req, res, next) => {
     });
   } catch (err) {
     console.error("escrow/resolve", err);
-    res.status(500).json({ success: false, error: err.message });
+    return next(err);
   }
 });
 
@@ -207,7 +273,7 @@ router.post("/resolve", (req, res, next) => {
  * Protected by Stellar Ed25519 request signature authentication.
  * Body: { gameCode }
  */
-router.post("/refund", verifyRequestSignature(), async (req, res) => {
+router.post("/refund", escrowMutationLimiter, verifyRequestSignature(), async (req, res, next) => {
   try {
     const parsed = refundRequestSchema.safeParse(req.body || {});
     if (!parsed.success) {
@@ -262,7 +328,7 @@ router.post("/refund", verifyRequestSignature(), async (req, res) => {
     if (/TimeoutNotReached|TimeoutNotExpired|AlreadyResolvedOrRefunded|DisputeTimeLockActive|DisputeLocked/i.test(msg)) {
       return res.status(409).json({ success: false, error: err.message });
     }
-    return res.status(500).json({ success: false, error: err.message });
+    return next(err);
   }
 });
 

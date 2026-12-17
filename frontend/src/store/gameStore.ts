@@ -325,7 +325,9 @@ export const useGameStore = create<GameStore>()(
             startLocalTimer();
           }
         } else {
-          throw new Error(data.error);
+          const error = new Error(data.error || "Failed to join game") as Error & { status?: number };
+          error.status = data.httpStatus;
+          throw error;
         }
       },
 

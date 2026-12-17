@@ -7,7 +7,7 @@ CREATE OR REPLACE FUNCTION settle_game_transactionally(
     p_winner TEXT,
     p_tx_hash TEXT,
     p_reason TEXT
-) RETURNS VOID AS $HOME\Desktop\OS\resolve-all-assigned-issues.ps1
+) RETURNS VOID AS $$
 DECLARE
     v_white_address TEXT;
     v_black_address TEXT;
@@ -65,7 +65,7 @@ BEGIN
     END IF;
 
 END;
-$HOME\Desktop\OS\resolve-all-assigned-issues.ps1 LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql;
 
 -- DOWN
 DROP FUNCTION IF EXISTS settle_game_transactionally(UUID, TEXT, TEXT, TEXT);

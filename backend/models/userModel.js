@@ -250,6 +250,46 @@ class UserModel {
 		await this.invalidateProfileCache(game.player_white_address, game.player_black_address);
 	}
 
+	/**
+	 * Fetch compact public profile details for lobby challenge creators.
+	 * League/rating data lives in `players`, while display names can be stored
+	 * in either `players` or `users`. Missing rows and lookup failures degrade
+	 * to an empty map so the lobby still works for unrated wallets.
+	 */
+	async getLobbyProfiles(addresses = []) {
+		const uniqueAddresses = [...new Set(addresses.filter(Boolean))];
+		const profiles = new Map();
+		if (uniqueAddresses.length === 0) return profiles;
+
+		const [playersResult, usersResult] = await Promise.allSettled([
+			supabase
+				.from("players")
+				.select("wallet_address, username, elo_rating")
+				.in("wallet_address", uniqueAddresses),
+			supabase
+				.from("users")
+				.select("wallet_address, username")
+				.in("wallet_address", uniqueAddresses),
+		]);
+
+		for (const result of [playersResult, usersResult]) {
+			if (result.status !== "fulfilled" || result.value?.error) continue;
+			for (const row of result.value?.data || []) {
+				if (!row?.wallet_address) continue;
+				const current = profiles.get(row.wallet_address) || {};
+				profiles.set(row.wallet_address, {
+					...current,
+					...(row.username ? { username: row.username } : {}),
+					...(row.elo_rating !== undefined && row.elo_rating !== null
+						? { elo_rating: Number(row.elo_rating) }
+						: {}),
+				});
+			}
+		}
+
+		return profiles;
+	}
+
 	async getByAddress(address) {
 		const { data, error } = await supabase
 			.from("users")

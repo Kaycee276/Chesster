@@ -7,8 +7,6 @@ import { useWalletStore } from "../store/walletStore";
 import { api } from "../api/gameApi";
 import {
   Clock,
-  Users,
-  ChevronRight,
   Trophy,
   BarChart3,
   History,
@@ -18,6 +16,8 @@ import {
 } from "lucide-react";
 import { depositXLM } from "../services/stellarService";
 import WalletDropdown from "./WalletDropdown";
+import OpenChallengesTable from "./OpenChallengesTable";
+import type { OpenChallenge } from "../api/socket";
 import { getTimeCategory, isValidTimeControl } from "../utils/timeControl";
 import { buildShareLink } from "../utils/shareLink";
 
@@ -39,14 +39,6 @@ const WAGER_PRESETS = [1, 5, 10, 25, 50] as const;
 
 interface WagerInfo {
   wagerAmount: string;
-}
-
-interface PendingGame {
-  game_code: string;
-  created_at: string;
-  wager_amount: number | null;
-  time_control_seconds: number | null;
-  player_white_address: string | null;
 }
 
 // ── Spinner ───────────────────────────────────────────────────────────────────
@@ -294,98 +286,6 @@ function ShareMatchModal({ gameCode, onContinue }: { gameCode: string; onContinu
   );
 }
 
-// ── Pending games list ────────────────────────────────────────────────────────
-function PendingGamesList({
-  onJoin,
-  disabled,
-}: {
-  onJoin: (code: string) => void;
-  disabled: boolean;
-}) {
-  const [games, setGames] = useState<PendingGame[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    let active = true;
-    const load = async () => {
-      try {
-        const res = await api.getPendingGames();
-        if (active && res.success) setGames(res.data);
-      } catch {
-        // silently ignore
-      } finally {
-        if (active) setLoading(false);
-      }
-    };
-    load();
-    const id = setInterval(load, 15000);
-    return () => {
-      active = false;
-      clearInterval(id);
-    };
-  }, []);
-
-  if (loading || games.length === 0) return null;
-
-  const fmtTime = (s: number | null) => {
-    if (!s) return "10 min";
-    const m = Math.round(s / 60);
-    return `${m} min`;
-  };
-
-  return (
-    <div className="flex flex-col gap-2 min-h-0">
-      <div className="flex items-center gap-2 text-xs text-(--text-tertiary) px-1 shrink-0">
-        <Users size={12} />
-        <span>Open games waiting for a player</span>
-        <span className="ml-auto bg-(--bg-tertiary) rounded-full px-1.5 py-0.5 font-mono text-[10px]">
-          {games.length}
-        </span>
-      </div>
-      <div className="flex flex-col gap-1.5 overflow-y-auto max-h-40 lg:max-h-52">
-        {games.map((g) => (
-          <div
-            key={g.game_code}
-            className="flex items-center justify-between px-3 py-2.5 bg-(--bg-secondary) border border-(--border) rounded-xl gap-2"
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <div className="w-6 h-6 rounded-full bg-white/10 flex items-center justify-center text-sm shrink-0">
-                &#9812;
-              </div>
-              <div className="flex flex-col min-w-0">
-                <span className="font-mono text-xs font-bold tracking-widest truncate">
-                  {g.game_code}
-                </span>
-                <div className="flex items-center gap-1.5 text-[10px] text-(--text-tertiary)">
-                  <Clock size={9} />
-                  <span>{fmtTime(g.time_control_seconds)}</span>
-                  {g.wager_amount && (
-                    <>
-                      <span>&#183;</span>
-                      <span className="text-yellow-400 font-semibold">{g.wager_amount} XLM</span>
-                    </>
-                  )}
-                </div>
-              </div>
-            </div>
-            <button
-              onClick={() => onJoin(g.game_code)}
-              disabled={disabled}
-              className="flex items-center gap-1 px-2.5 py-1.5 bg-(--accent-dark) hover:bg-(--accent-primary) disabled:opacity-40 disabled:cursor-not-allowed rounded-lg text-xs font-semibold transition-colors shrink-0"
-            >
-              Join
-              <ChevronRight size={11} />
-            </button>
-          </div>
-        ))}
-      </div>
-      <p className="text-[10px] text-(--text-tertiary) text-center px-1 leading-relaxed">
-        Games pending for over 1 hour are automatically cancelled and refunded.
-      </p>
-    </div>
-  );
-}
-
 // ── Main component ────────────────────────────────────────────────────────────
 export default function GameLobby() {
   const [gameCode, setGameCode] = useState("");
@@ -400,6 +300,7 @@ export default function GameLobby() {
   const [step, setStep] = useState<Step>("idle");
   const [pendingWager, setPendingWager] = useState<WagerInfo | null>(null);
   const [pendingShareCode, setPendingShareCode] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<"quick" | "challenges">("quick");
 
   const { createGame, joinGame } = useGameStore();
   const { addToast } = useToastStore();
@@ -545,6 +446,32 @@ export default function GameLobby() {
 
   const handleJoinGame = () => handleJoinByCode(gameCode);
 
+  // ── Join an open challenge from the live lobby table ─────────────────────
+  const handleJoinChallenge = async (challenge: OpenChallenge) => {
+    if (!isConnected || !address) {
+      throw new Error("Please connect your wallet first");
+    }
+
+    if (challenge.wagerAmount > 0) {
+      try {
+        await depositXLM(
+          "join_match",
+          challenge.gameCode,
+          challenge.wagerAmount.toString(),
+          address,
+        );
+      } catch (error: unknown) {
+        if (typeof error === "object" && error !== null) {
+          (error as { toastShown?: boolean }).toastShown = true;
+        }
+        throw error;
+      }
+    }
+
+    await joinGame(challenge.gameCode, "black", address);
+    navigate(`/${challenge.gameCode}`);
+  };
+
   // ── Deposit XLM & join (after wager confirmation) ─────────────────────────
   const handleDepositAndJoin = async () => {
     if (!pendingWager || !address) return;
@@ -656,7 +583,51 @@ export default function GameLobby() {
 
       {/* ── Centered body ── */}
       <main className="flex-1 min-h-0 flex items-center justify-center p-3 sm:p-6 lg:p-10">
-        <div className="w-full max-w-3xl lg:max-w-4xl flex flex-col sm:flex-row bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-2xl sm:overflow-hidden sm:max-h-[calc(100vh-56px-32px)] my-auto">
+        <div className="w-full max-w-3xl lg:max-w-5xl flex flex-col gap-3 my-auto">
+          <div
+            role="tablist"
+            aria-label="Lobby views"
+            className="flex items-center gap-1 rounded-xl border border-(--border) bg-(--bg-secondary) p-1 shadow-lg"
+          >
+            <button
+              type="button"
+              role="tab"
+              id="lobby-tab-quick"
+              aria-selected={activeTab === "quick"}
+              aria-controls="lobby-panel-quick"
+              onClick={() => setActiveTab("quick")}
+              className={`flex-1 rounded-lg px-3 py-2 text-xs font-bold transition-colors sm:text-sm ${
+                activeTab === "quick"
+                  ? "bg-(--accent-dark) text-white"
+                  : "text-(--text-secondary) hover:bg-(--bg-tertiary) hover:text-(--text)"
+              }`}
+            >
+              Quick Play
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="lobby-tab-challenges"
+              aria-selected={activeTab === "challenges"}
+              aria-controls="lobby-panel-challenges"
+              onClick={() => setActiveTab("challenges")}
+              className={`flex-1 rounded-lg px-3 py-2 text-xs font-bold transition-colors sm:text-sm ${
+                activeTab === "challenges"
+                  ? "bg-(--accent-dark) text-white"
+                  : "text-(--text-secondary) hover:bg-(--bg-tertiary) hover:text-(--text)"
+              }`}
+            >
+              Open Challenges
+            </button>
+          </div>
+
+          {activeTab === "quick" ? (
+          <div
+            id="lobby-panel-quick"
+            role="tabpanel"
+            aria-labelledby="lobby-tab-quick"
+            className="w-full flex flex-col sm:flex-row bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-2xl sm:overflow-hidden sm:max-h-[calc(100vh-56px-32px)]"
+          >
           {/* ── LEFT: Create game ── */}
           <div className="flex-1 flex flex-col gap-3 p-4 sm:p-6 overflow-y-auto">
             <p className="text-xs font-semibold text-(--text-tertiary) uppercase tracking-widest">
@@ -906,9 +877,22 @@ export default function GameLobby() {
               )}
             </button>
 
-            {/* Pending games list */}
-            {isConnected && <PendingGamesList onJoin={handleJoinByCode} disabled={isLoading} />}
           </div>
+          </div>
+          ) : (
+            <div
+              id="lobby-panel-challenges"
+              role="tabpanel"
+              aria-labelledby="lobby-tab-challenges"
+              className="w-full rounded-2xl border border-(--border) bg-(--bg-secondary) p-4 shadow-2xl overflow-y-auto sm:max-h-[calc(100vh-56px-48px)] sm:p-6"
+            >
+              <OpenChallengesTable
+                currentPlayerAddress={address}
+                onJoin={handleJoinChallenge}
+                disabled={isLoading}
+              />
+            </div>
+          )}
         </div>
       </main>
     </div>

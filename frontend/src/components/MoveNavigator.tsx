@@ -23,6 +23,8 @@ interface MoveNavigatorProps {
 	currentFen?: string | null;
 	/** Full PGN text of the current game. */
 	pgn?: string | null;
+	/** Disable built-in keyboard shortcuts when a parent owns tree navigation. */
+	enableKeyboard?: boolean;
 }
 
 /**
@@ -76,6 +78,7 @@ export default function MoveNavigator({
 	onTogglePlay,
 	currentFen,
 	pgn,
+	enableKeyboard = true,
 }: MoveNavigatorProps) {
 	const atStart = currentMoveIndex <= -1;
 	const atEnd = currentMoveIndex >= totalMoves - 1;
@@ -115,6 +118,7 @@ export default function MoveNavigator({
 	// Keyboard shortcut navigation (#555): ArrowLeft, ArrowRight, Home/ArrowUp, End/ArrowDown
 	// Suppressed when user is typing in an input, textarea, or contentEditable element.
 	useEffect(() => {
+		if (!enableKeyboard) return;
 		const handleKeyDown = (e: KeyboardEvent) => {
 			const target = e.target as HTMLElement | null;
 			if (
@@ -156,7 +160,7 @@ export default function MoveNavigator({
 
 		window.addEventListener("keydown", handleKeyDown);
 		return () => window.removeEventListener("keydown", handleKeyDown);
-	}, [currentMoveIndex, totalMoves, onMoveChange]);
+	}, [currentMoveIndex, totalMoves, onMoveChange, enableKeyboard]);
 
 	return (
 		<div className="flex flex-col gap-2 w-full">

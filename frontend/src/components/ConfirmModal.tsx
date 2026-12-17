@@ -6,6 +6,7 @@ interface ConfirmModalProps {
 	message: string;
 	confirmLabel: string;
 	confirmClassName?: string;
+	confirmDisabled?: boolean;
 	onConfirm: () => void;
 	onCancel: () => void;
 }
@@ -15,6 +16,7 @@ export default function ConfirmModal({
 	message,
 	confirmLabel,
 	confirmClassName = "bg-red-500 hover:bg-red-600 text-white",
+	confirmDisabled = false,
 	onConfirm,
 	onCancel,
 }: ConfirmModalProps) {
@@ -48,8 +50,9 @@ export default function ConfirmModal({
 					</button>
 					<button
 						onClick={onConfirm}
+						disabled={confirmDisabled}
 						aria-label={confirmLabel}
-						className={`px-4 py-2 rounded-xl text-sm font-semibold transition-colors ${confirmClassName}`}
+						className={`px-4 py-2 rounded-xl text-sm font-semibold transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${confirmClassName}`}
 					>
 						{confirmLabel}
 					</button>

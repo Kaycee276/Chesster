@@ -53,6 +53,7 @@ model Game {
   deleted_at             DateTime? @db.Timestamptz(6)
   archived_at            DateTime? @db.Timestamptz(6)
   archival_status        String?   @default("active") @db.VarChar(20)
+  archive_object_key     String?   @db.Text
   // Soft-delete + retention archival (#471):
   // deleted_at covers deletedAt, is_archived covers isArchived.
   is_archived            Boolean   @default(false)
