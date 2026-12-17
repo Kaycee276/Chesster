@@ -72,16 +72,32 @@ class StudyService {
 		return data;
 	}
 
-	async listPublicStudies({ limit = 20, offset = 0, tag = null } = {}) {
+	async listPublicStudies({
+		limit = 20,
+		offset = 0,
+		tag = null,
+		ownerWallet = null,
+		viewerWallet = null,
+	} = {}) {
 		const safeLimit = Math.min(50, Math.max(1, Number.parseInt(limit, 10) || 20));
 		const safeOffset = Math.max(0, Number.parseInt(offset, 10) || 0);
+		const safeOwner =
+			typeof ownerWallet === "string" && ownerWallet.trim() ? ownerWallet.trim() : null;
 
 		let query = this.db
 			.from("chess_studies")
 			.select("*")
-			.eq("visibility", "public")
 			.order("updated_at", { ascending: false })
 			.range(safeOffset, safeOffset + safeLimit - 1);
+
+		if (safeOwner) {
+			query = query.eq("owner_wallet", safeOwner);
+			if (safeOwner !== viewerWallet) {
+				query = query.eq("visibility", "public");
+			}
+		} else {
+			query = query.eq("visibility", "public");
+		}
 
 		if (tag) {
 			query = query.contains("tags", [sanitizeStudyText(tag)]);

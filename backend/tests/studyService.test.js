@@ -34,6 +34,7 @@ function createInMemoryStudyDb() {
 					let rows = Array.from(studies.values()).filter((r) => {
 						if (filters.id && r.id !== filters.id) return false;
 						if (filters.visibility && r.visibility !== filters.visibility) return false;
+						if (filters.owner_wallet && r.owner_wallet !== filters.owner_wallet) return false;
 						return true;
 					});
 					if (pendingUpdate) {
@@ -178,5 +179,30 @@ describe("Chess Study & Chapter Service (#836)", () => {
 		await expect(service.addChapter(study.id, "GALICE", { title: "Overflow" })).rejects.toMatchObject({
 			statusCode: 400,
 		});
+	});
+
+	test("lists a wallet's own studies while restricting other viewers to public ones", async () => {
+		const db = createInMemoryStudyDb();
+		const service = new StudyService({ db });
+
+		await service.createStudy("GALICE", { title: "Private Repertoire", visibility: "private" });
+		await service.createStudy("GALICE", { title: "Public Lesson", visibility: "public" });
+		await service.createStudy("GBOB", { title: "Bob Public", visibility: "public" });
+		await service.createStudy("GBOB", { title: "Bob Private", visibility: "private" });
+
+		const own = await service.listPublicStudies({
+			ownerWallet: "GALICE",
+			viewerWallet: "GALICE",
+		});
+		expect(own.map((study) => study.title).sort()).toEqual(["Private Repertoire", "Public Lesson"]);
+
+		const otherViewer = await service.listPublicStudies({
+			ownerWallet: "GALICE",
+			viewerWallet: "GBOB",
+		});
+		expect(otherViewer.map((study) => study.title)).toEqual(["Public Lesson"]);
+
+		const anonymous = await service.listPublicStudies({ ownerWallet: "GALICE" });
+		expect(anonymous.map((study) => study.title)).toEqual(["Public Lesson"]);
 	});
 });

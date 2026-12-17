@@ -84,6 +84,7 @@ model Game {
   rating_history        PlayerRatingHistory[]
   referral_rewards      ReferralReward[]
   claimable_commissions ClaimableCommissionLedger[]
+  player_achievements   PlayerAchievement[]
 
   @@index([game_code], map: "idx_games_code")
   @@index([variant], map: "idx_games_variant")
@@ -136,28 +137,28 @@ model ChatMessage {
 // ---------------------------------------------------------------------------
 
 model User {
-  id                    String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  wallet_address        String        @unique @db.VarChar(255)
-  username              String?       @db.VarChar(50)
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  wallet_address        String    @unique @db.VarChar(255)
+  username              String?   @db.VarChar(50)
   email                 String?
   avatar_url            String?
-  bio                   String?       @db.VarChar(280)
-  country               String?       @db.VarChar(56)
-  puzzle_rating         Int           @default(0)
-  experience_points     Int           @default(0)
-  puzzle_solve_streak   Int           @default(0)
-  last_puzzle_solved_on DateTime?     @db.Date
-  rating_deviation      Float         @default(350.0)
-  volatility            Float         @default(0.06)
-  referral_code         String?       @unique @db.VarChar(8)
-  referred_by_wallet    String?       @db.VarChar(255)
-  claimable_commission  Decimal       @default(0) @db.Decimal(30, 0)
-  is_deleted            Boolean       @default(false)
-  deleted_at            DateTime?     @db.Timestamptz(6)
+  bio                   String?   @db.VarChar(280)
+  country               String?   @db.VarChar(56)
+  puzzle_rating         Int       @default(0)
+  experience_points     Int       @default(0)
+  puzzle_solve_streak   Int       @default(0)
+  last_puzzle_solved_on DateTime? @db.Date
+  rating_deviation      Float     @default(350.0)
+  volatility            Float     @default(0.06)
+  referral_code         String?   @unique @db.VarChar(8)
+  referred_by_wallet    String?   @db.VarChar(255)
+  claimable_commission  Decimal   @default(0) @db.Decimal(30, 0)
+  is_deleted            Boolean   @default(false)
+  deleted_at            DateTime? @db.Timestamptz(6)
   // Optimistic locking version for concurrent balance/stats updates (#472).
-  version               Int           @default(1)
-  created_at            DateTime      @default(now()) @db.Timestamptz(6)
-  updated_at            DateTime      @default(now()) @db.Timestamptz(6)
+  version               Int       @default(1)
+  created_at            DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at            DateTime  @default(now()) @db.Timestamptz(6)
 
   puzzle_solves PuzzleSolve[]
 
@@ -528,7 +529,42 @@ model ChessPuzzle {
 }
 
 // ---------------------------------------------------------------------------
-// 7. System & Dead-Letter Queue
+// 7. Player Achievements & Milestone Badges
+// ---------------------------------------------------------------------------
+
+model AchievementDefinition {
+  key         String   @id @db.VarChar(64)
+  title       String   @db.VarChar(120)
+  description String   @db.Text
+  category    String   @db.VarChar(32)
+  tier        String   @db.VarChar(20)
+  xp_reward   Int      @default(0)
+  is_active   Boolean  @default(true)
+  created_at  DateTime @default(now()) @db.Timestamptz(6)
+
+  player_achievements PlayerAchievement[]
+
+  @@map("achievement_definitions")
+}
+
+model PlayerAchievement {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  wallet_address  String   @db.VarChar(255)
+  achievement_key String   @db.VarChar(64)
+  source_game_id  String?  @db.Uuid
+  metadata        Json     @default("{}") @db.JsonB
+  unlocked_at     DateTime @default(now()) @db.Timestamptz(6)
+
+  achievement AchievementDefinition @relation(fields: [achievement_key], references: [key], onDelete: Restrict)
+  source_game Game?                 @relation(fields: [source_game_id], references: [id], onDelete: SetNull)
+
+  @@unique([wallet_address, achievement_key])
+  @@index([wallet_address, unlocked_at(sort: Desc)], map: "idx_player_achievements_wallet_unlocked")
+  @@map("player_achievements")
+}
+
+// ---------------------------------------------------------------------------
+// 8. System & Dead-Letter Queue
 // ---------------------------------------------------------------------------
 
 model WebhookDeadLetterQueue {
