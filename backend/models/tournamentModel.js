@@ -1,7 +1,7 @@
 const supabase = require("../config/supabase");
 
 const TOURNAMENT_STATUSES = ["draft", "open", "active", "in_progress", "completed", "cancelled"];
-const PARTICIPANT_STATUSES = ["active", "eliminated", "withdrawn", "disqualified"];
+const PARTICIPANT_STATUSES = ["active", "eliminated", "withdrawn", "disqualified", "no_show"];
 const MATCH_STATUSES = ["pending", "ready", "in_progress", "completed", "bye", "cancelled"];
 
 /**
@@ -353,6 +353,23 @@ class TournamentModel {
 
 		if (error) throw error;
 		return data;
+	}
+
+	async checkInParticipant(tournamentId, walletAddress, checkedInAt = new Date().toISOString()) {
+		const { data, error } = await supabase.from("tournament_participants").update({ checked_in_at: checkedInAt }).eq("tournament_id", tournamentId).eq("wallet_address", walletAddress).eq("status", "active").select().maybeSingle();
+		if (error) throw error;
+		return data || null;
+	}
+
+	async listTournamentsDueForCheckIn(now = new Date().toISOString()) {
+		const { data, error } = await supabase.from("tournaments").select("*").eq("status", "open").lte("check_in_deadline_at", now).is("check_ins_finalized_at", null);
+		if (error) throw error;
+		return data || [];
+	}
+
+	async markCheckInsFinalized(tournamentId, finalizedAt = new Date().toISOString()) {
+		const { error } = await supabase.from("tournaments").update({ check_ins_finalized_at: finalizedAt }).eq("id", tournamentId).is("check_ins_finalized_at", null);
+		if (error) throw error;
 	}
 
 	/**

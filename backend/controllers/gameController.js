@@ -532,7 +532,7 @@ class GameController {
 		}
 
 		// Resume after the last move the client saw (reconnect or ?from=N).
-		const resumeFrom = parseInt(req.headers["last-event-id"] ?? req.query.from ?? "0", 10);
+		const resumeFrom = parseInt(req.headers["last-event-id"] ?? req.query.startPly ?? req.query.from ?? "0", 10);
 		let next = Number.isInteger(resumeFrom) ? Math.min(Math.max(resumeFrom, 0), frames.length) : 0;
 
 		res.writeHead(200, {

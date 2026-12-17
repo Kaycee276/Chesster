@@ -96,6 +96,22 @@ const connectedSpectatorsGauge = new client.Gauge({
   registers: [register],
 });
 
+const stockfishWorkersBusy = new client.Gauge({ name: "chesster_stockfish_pool_workers_busy", help: "Number of Stockfish workers currently evaluating", registers: [register] });
+const stockfishQueueDepth = new client.Gauge({ name: "chesster_stockfish_pool_queue_depth", help: "Number of Stockfish evaluations waiting for a worker", registers: [register] });
+const stockfishEvalDuration = new client.Histogram({ name: "chesster_stockfish_eval_duration_ms", help: "Duration of Stockfish worker evaluations in milliseconds", buckets: [25, 50, 100, 250, 500, 1000, 2500, 5000], registers: [register] });
+const stockfishTimeouts = new client.Counter({ name: "chesster_stockfish_timeouts_total", help: "Stockfish evaluations terminated by timeout", registers: [register] });
+
+function observeStockfishEval(durationMs, timedOut = false) {
+  const duration = Number(durationMs);
+  if (Number.isFinite(duration) && duration >= 0) stockfishEvalDuration.observe(duration);
+  if (timedOut) stockfishTimeouts.inc();
+}
+
+function setStockfishPoolState({ busy = 0, queueDepth = 0 } = {}) {
+  stockfishWorkersBusy.set(Math.max(0, Number(busy) || 0));
+  stockfishQueueDepth.set(Math.max(0, Number(queueDepth) || 0));
+}
+
 // Initialize default variant counters and spectators
 ["standard", "blitz", "bullet"].forEach((variant) => {
   activeGamesGauge.set({ variant }, 0);
@@ -276,5 +292,11 @@ router.decrementActiveGames = decrementActiveGames;
 router.setConnectedSpectators = setConnectedSpectators;
 router.markSpectatorConnected = markSpectatorConnected;
 router.markSpectatorDisconnected = markSpectatorDisconnected;
+router.stockfishWorkersBusy = stockfishWorkersBusy;
+router.stockfishQueueDepth = stockfishQueueDepth;
+router.stockfishEvalDuration = stockfishEvalDuration;
+router.stockfishTimeouts = stockfishTimeouts;
+router.observeStockfishEval = observeStockfishEval;
+router.setStockfishPoolState = setStockfishPoolState;
 
 module.exports = router;
