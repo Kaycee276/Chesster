@@ -1,8 +1,14 @@
 //! Tests for `resolve_tournament_payout`: atomic multi-recipient tournament settlement.
 
-use crate::{ChessterEscrow, ChessterEscrowClient, EscrowError, EscrowErrorExt, PayoutRecipient};
+use crate::{
+    ChessterEscrow, ChessterEscrowClient, EscrowError, EscrowErrorExt, PayoutRecipient,
+    StageCheckpointEvent, TournamentStatus,
+};
 use soroban_sdk::token::{Client as TokenClient, StellarAssetClient as TokenAdminClient};
-use soroban_sdk::{testutils::Address as _, vec, Address, Env, String, Vec};
+use soroban_sdk::{
+    testutils::{Address as _, Events as _, Ledger},
+    vec, Address, Env, String, TryFromVal, Vec,
+};
 
 struct Fixture<'a> {
     env: Env,
@@ -30,7 +36,7 @@ fn setup<'a>(n: u32, buy_in: i128, fee_bps: u32) -> Fixture<'a> {
     client.add_supported_token(&token.address);
 
     let tournament_id = String::from_str(&env, "T01");
-    client.create_tournament(&tournament_id, &buy_in, &32, &2, &0, &token.address);
+    client.create_tournament(&tournament_id, &buy_in, &n, &2, &0, &token.address);
 
     let mut players = Vec::new(&env);
     for _ in 0..n {
@@ -237,4 +243,98 @@ fn fee_goes_to_treasury_vault_when_configured() {
     assert_eq!(f.token.balance(&vault), 10);
     assert_eq!(f.token.balance(&f.players.get(0).unwrap()), 190);
     assert_eq!(f.token.balance(&f.coordinator), 0);
+}
+
+#[test]
+fn stage_checkpoints_advance_monotonically_and_emit_typed_event() {
+    let f = setup(2, 100, 500);
+    let tournament_id = String::from_str(&f.env, "T01");
+    f.env.ledger().set_timestamp(12_345);
+
+    assert_eq!(
+        f.client.get_tournament(&tournament_id).status,
+        TournamentStatus::Active
+    );
+    f.client.record_stage_checkpoint(&tournament_id, &1);
+    let (_, _, data) = f.env.events().all().last().unwrap();
+    assert_eq!(
+        StageCheckpointEvent::try_from_val(&f.env, &data).unwrap(),
+        StageCheckpointEvent {
+            tournament_id: tournament_id.clone(),
+            stage: 1,
+            timestamp: 12_345,
+        }
+    );
+    assert_eq!(f.client.get_tournament(&tournament_id).stage, 1);
+
+    assert_eq!(
+        f.client
+            .try_record_stage_checkpoint(&tournament_id, &1)
+            .unwrap_err()
+            .unwrap(),
+        EscrowError::InvalidTournament.into()
+    );
+    assert_eq!(
+        f.client
+            .try_record_stage_checkpoint(&tournament_id, &0)
+            .unwrap_err()
+            .unwrap(),
+        EscrowError::InvalidTournament.into()
+    );
+
+    f.client.record_stage_checkpoint(&tournament_id, &2);
+    assert_eq!(f.client.get_tournament(&tournament_id).stage, 2);
+}
+
+#[test]
+fn stage_checkpoint_rejects_non_active_tournaments() {
+    let open = setup(1, 100, 500);
+    let open_id = String::from_str(&open.env, "T01");
+    assert_eq!(
+        open.client.get_tournament(&open_id).status,
+        TournamentStatus::Open
+    );
+    assert_eq!(
+        open.client
+            .try_record_stage_checkpoint(&open_id, &1)
+            .unwrap_err()
+            .unwrap(),
+        EscrowError::InvalidTournament.into()
+    );
+
+    let cancelled = setup(2, 100, 500);
+    let cancelled_id = String::from_str(&cancelled.env, "T01");
+    cancelled.client.cancel_tournament(&cancelled_id);
+    assert_eq!(
+        cancelled.client.get_tournament(&cancelled_id).status,
+        TournamentStatus::Cancelled
+    );
+    assert_eq!(
+        cancelled
+            .client
+            .try_record_stage_checkpoint(&cancelled_id, &1)
+            .unwrap_err()
+            .unwrap(),
+        EscrowError::InvalidTournament.into()
+    );
+
+    let completed = setup(2, 100, 500);
+    let completed_id = String::from_str(&completed.env, "T01");
+    completed.client.complete_tournament(
+        &completed_id,
+        &completed.players,
+        &vec![&completed.env, 7_000_u32, 3_000_u32],
+    );
+    assert_eq!(
+        completed.client.get_tournament(&completed_id).status,
+        TournamentStatus::Completed
+    );
+    assert_eq!(
+        completed
+            .client
+            .try_record_stage_checkpoint(&completed_id, &1)
+            .unwrap_err()
+            .unwrap(),
+        EscrowError::InvalidTournament.into()
+    );
 }

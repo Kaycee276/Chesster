@@ -1,5 +1,6 @@
 const jwt = require("jsonwebtoken");
 const sessionService = require("../services/sessionService");
+const authService = require("../services/authService");
 const { getIpSubnetFromRequest } = require("../utils/ipUtils");
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev-only-insecure-secret-change-me";
@@ -32,6 +33,9 @@ async function requireAuth(req, res, next) {
 
 	try {
 		const decoded = jwt.verify(token, JWT_SECRET);
+		if (decoded.type === "refresh") {
+			return res.status(401).json({ success: false, error: "Invalid token" });
+		}
 		const address = decoded.address || decoded.sub;
 		const jti = decoded.jti;
 
@@ -43,6 +47,10 @@ async function requireAuth(req, res, next) {
 		// Check if JTI is blacklisted (e.g., from session rotation)
 		if (jti && (await sessionService.isJtiBlacklisted(jti))) {
 			return res.status(401).json({ success: false, error: "Session token invalidated" });
+		}
+
+		if (decoded.familyId && (await authService.isTokenFamilyRevoked(decoded.familyId))) {
+			return res.status(401).json({ success: false, error: "Session revoked" });
 		}
 
 		// Validate IP subnet binding if token has an ipSubnet claim
@@ -87,6 +95,7 @@ async function optionalAuth(req, res, next) {
 
 	try {
 		const decoded = jwt.verify(token, JWT_SECRET);
+		if (decoded.type === "refresh") return next();
 		const address = decoded.address || decoded.sub;
 		const jti = decoded.jti;
 
@@ -97,6 +106,10 @@ async function optionalAuth(req, res, next) {
 
 		// Check JTI blacklist
 		if (jti && (await sessionService.isJtiBlacklisted(jti))) {
+			return next();
+		}
+
+		if (decoded.familyId && (await authService.isTokenFamilyRevoked(decoded.familyId))) {
 			return next();
 		}
 

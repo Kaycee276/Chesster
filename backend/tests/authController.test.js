@@ -4,7 +4,12 @@ const Redis = require("ioredis-mock");
 const { Keypair } = require("@stellar/stellar-sdk");
 jest.mock("../config/redis", () => ({ getRedisConnection: jest.fn() }));
 jest.mock("../models/userModel", () => ({ findOrCreateByAddress: jest.fn() }));
-jest.mock("../services/sessionService", () => ({ rotateSession: jest.fn() }));
+jest.mock("../services/sessionService", () => ({
+	rotateSession: jest.fn(),
+	isTokenRevoked: jest.fn().mockResolvedValue(false),
+	isJtiBlacklisted: jest.fn().mockResolvedValue(false),
+	isIpSubnetMatch: jest.fn().mockReturnValue(true),
+}));
 const { getRedisConnection } = require("../config/redis");
 const authService = require("../services/authService");
 const userModel = require("../models/userModel");
@@ -83,6 +88,47 @@ describe("wallet authentication endpoints", () => {
 		const signature = Buffer.from(key.sign(Buffer.from(challenge.body.data.message))).toString("base64");
 		const response = await request(app).post("/api/auth/login").set("Origin", origin).send({ address: key.publicKey(), signature });
 		expect(response.status).toBe(200);
+	});
+
+	test("issues an HTTP-only refresh cookie and rotates it through /auth/refresh", async () => {
+		const challenge = await authService.generateAuthNonce(key.publicKey(), { origin });
+		const signature = Buffer.from(key.sign(Buffer.from(challenge.message))).toString("hex");
+		const login = await request(app)
+			.post("/api/auth/verify")
+			.set("Origin", origin)
+			.send({ address: key.publicKey(), message: challenge.message, signature, uri: challenge.uri });
+		expect(login.status).toBe(200);
+		const refreshCookie = login.headers["set-cookie"].find((cookie) =>
+			cookie.startsWith("chesster_refresh_token="),
+		);
+		expect(refreshCookie).toContain("HttpOnly");
+		expect(refreshCookie).toContain(`Max-Age=${authService.REFRESH_TOKEN_TTL_SECONDS}`);
+
+		const rotated = await request(app)
+			.post("/api/auth/refresh")
+			.set("Cookie", refreshCookie.split(";")[0]);
+		expect(rotated.status).toBe(200);
+		expect(rotated.headers["cache-control"]).toBe("no-store");
+		expect(authService.verifyToken(rotated.body.token).address).toBe(key.publicKey());
+		expect(rotated.body.expiresIn).toBeGreaterThan(0);
+		expect(rotated.headers["set-cookie"][0]).toContain("chesster_refresh_token=");
+	});
+
+	test("logout-all requires authentication and revokes the caller's token family", async () => {
+		const unauthenticated = await request(app).post("/api/auth/logout-all");
+		expect(unauthenticated.status).toBe(401);
+
+		const session = await authService.createSessionTokens(key.publicKey());
+		const response = await request(app)
+			.post("/api/auth/logout-all")
+			.set("Authorization", `Bearer ${session.token}`);
+		expect(response.status).toBe(200);
+		expect(response.body.data.revokedFamilies).toBe(1);
+
+		const afterLogout = await request(app)
+			.post("/api/auth/logout-all")
+			.set("Authorization", `Bearer ${session.token}`);
+		expect(afterLogout.status).toBe(401);
 	});
 
 	test("reports unavailable Redis and never issues a token", async () => {
