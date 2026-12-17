@@ -223,3 +223,260 @@ export async function fetchPlayerProfile(address: string, signal?: AbortSignal):
 
 	return normalizeProfile(json.data ?? json, address);
 }
+
+// ── Head-to-head rivalry ─────────────────────────────────────────────────────
+
+export interface HeadToHeadMatch {
+	gameCode: string;
+	playedAt: string | null;
+	/** Result from playerA's perspective. */
+	result: GameResult;
+	color: "white" | "black";
+	wagerAmount: number;
+	moveCount: number;
+}
+
+export interface HeadToHeadSummary {
+	playerA: string;
+	playerB: string;
+	totalGames: number;
+	playerAWins: number;
+	playerBWins: number;
+	draws: number;
+	netWagerDeltaPlayerA: number;
+	averageMoveCount: number;
+	currentStreak: { player: string | null; count: number };
+	recentMatches: HeadToHeadMatch[];
+}
+
+function normalizeHeadToHeadMatch(raw: Raw, playerA: string): HeadToHeadMatch | null {
+	const gameCode = toStringOrNull(pick(raw, "game_code", "gameCode"));
+	if (!gameCode) return null;
+
+	const white = toStringOrNull(pick(raw, "player_white_address", "playerWhiteAddress")) ?? "";
+	const color: "white" | "black" = white === playerA ? "white" : "black";
+	const rawWinner = pick(raw, "winner", "result");
+	const winner = typeof rawWinner === "string" ? rawWinner.trim().toLowerCase() : "";
+	const isDraw = Boolean(pick(raw, "is_draw", "isDraw")) || winner === "draw";
+
+	let result: GameResult = "draw";
+	if (!isDraw) {
+		if (winner === color || winner === playerA.toLowerCase()) result = "win";
+		else if (winner) result = "loss";
+	}
+
+	return {
+		gameCode,
+		playedAt: toStringOrNull(
+			pick(raw, "ended_at", "endedAt", "created_at", "createdAt", "playedAt", "played_at"),
+		),
+		result,
+		color,
+		wagerAmount: toNumber(pick(raw, "wager_amount", "wagerAmount")) ?? 0,
+		moveCount: toCount(pick(raw, "move_count", "moveCount")),
+	};
+}
+
+/**
+ * Fetches the oriented head-to-head record for two players from
+ * `GET /api/games/h2h`. Counts are from `playerA`'s perspective.
+ */
+export async function fetchHeadToHead(
+	playerA: string,
+	playerB: string,
+	limit = 5,
+	signal?: AbortSignal,
+): Promise<HeadToHeadSummary> {
+	const query = new URLSearchParams({ playerA, playerB, limit: String(limit) });
+	const res = await fetch(`${API_URL}/games/h2h?${query}`, { signal });
+
+	let json: { success?: boolean; data?: unknown; error?: string } | null = null;
+	try {
+		json = await res.json();
+	} catch {
+		// Non-JSON body; handled below.
+	}
+	if (!res.ok || !json || json.success === false) {
+		throw new Error(json?.error || `Failed to load head-to-head stats (HTTP ${res.status})`);
+	}
+
+	const data = isObject(json.data) ? json.data : {};
+	const rawMatches = pick(data, "recentMatches", "recent_matches", "matches");
+	const recentMatches = Array.isArray(rawMatches)
+		? rawMatches.flatMap((entry) => {
+				if (!isObject(entry)) return [];
+				const match = normalizeHeadToHeadMatch(entry, playerA);
+				return match ? [match] : [];
+			})
+		: [];
+
+	const fallbackWins = recentMatches.filter((match) => match.result === "win").length;
+	const fallbackLosses = recentMatches.filter((match) => match.result === "loss").length;
+	const fallbackDraws = recentMatches.filter((match) => match.result === "draw").length;
+	const rawStreak = isObject(pick(data, "currentStreak", "current_streak"))
+		? (pick(data, "currentStreak", "current_streak") as Raw)
+		: {};
+
+	return {
+		playerA: toStringOrNull(pick(data, "playerA", "player_a")) ?? playerA,
+		playerB: toStringOrNull(pick(data, "playerB", "player_b")) ?? playerB,
+		totalGames: toCount(pick(data, "totalGames", "total_games")) || recentMatches.length,
+		playerAWins: toCount(pick(data, "playerAWins", "player_a_wins")) || fallbackWins,
+		playerBWins: toCount(pick(data, "playerBWins", "player_b_wins")) || fallbackLosses,
+		draws: toCount(pick(data, "draws")) || fallbackDraws,
+		netWagerDeltaPlayerA:
+			toNumber(pick(data, "netWagerDeltaPlayerA", "net_wager_delta_player_a")) ?? 0,
+		averageMoveCount: toNumber(pick(data, "averageMoveCount", "average_move_count")) ?? 0,
+		currentStreak: {
+			player: toStringOrNull(pick(rawStreak, "player")),
+			count: toCount(pick(rawStreak, "count")),
+		},
+		recentMatches,
+	};
+}
+
+// ── Achievements ─────────────────────────────────────────────────────────────
+
+export type AchievementTier = "bronze" | "silver" | "gold" | "platinum";
+
+export interface Achievement {
+	key: string;
+	title: string;
+	description: string;
+	category: string;
+	tier: AchievementTier;
+	xpReward: number;
+	unlocked: boolean;
+	unlockedAt: string | null;
+}
+
+export interface PlayerAchievements {
+	walletAddress: string;
+	achievements: Achievement[];
+	unlockedCount: number;
+	totalCount: number;
+	completionPercentage: number;
+}
+
+const ACHIEVEMENT_TIERS: AchievementTier[] = ["bronze", "silver", "gold", "platinum"];
+
+function toAchievementTier(value: unknown): AchievementTier {
+	const tier = typeof value === "string" ? value.trim().toLowerCase() : "";
+	return (ACHIEVEMENT_TIERS as string[]).includes(tier) ? (tier as AchievementTier) : "bronze";
+}
+
+/**
+ * Combines the global achievement catalog with a player's unlocked rows so the
+ * profile shelf can render both unlocked and locked milestones.
+ */
+export async function fetchPlayerAchievements(
+	address: string,
+	signal?: AbortSignal,
+): Promise<PlayerAchievements> {
+	const [catalogRes, unlockedRes] = await Promise.all([
+		fetch(`${API_URL}/achievements`, { signal }),
+		fetch(`${API_URL}/users/${encodeURIComponent(address)}/achievements`, { signal }),
+	]);
+
+	const readResponse = async (res: Response, label: string) => {
+		let json: { success?: boolean; data?: unknown; error?: string } | null = null;
+		try {
+			json = await res.json();
+		} catch {
+			// Non-JSON body; handled below.
+		}
+		if (!res.ok || !json || json.success === false) {
+			throw new Error(json?.error || `Failed to load ${label} (HTTP ${res.status})`);
+		}
+		return json;
+	};
+
+	const [catalogJson, unlockedJson] = await Promise.all([
+		readResponse(catalogRes, "achievement catalog"),
+		readResponse(unlockedRes, "player achievements"),
+	]);
+
+	const rawCatalog = Array.isArray(catalogJson.data)
+		? catalogJson.data
+		: isObject(catalogJson.data) && Array.isArray(catalogJson.data.achievements)
+			? catalogJson.data.achievements
+			: [];
+	const unlockedData = isObject(unlockedJson.data) ? unlockedJson.data : {};
+	const rawUnlocked = Array.isArray(unlockedData.unlocked)
+		? unlockedData.unlocked
+		: Array.isArray((unlockedJson as { unlocked?: unknown }).unlocked)
+			? (unlockedJson as { unlocked: unknown[] }).unlocked
+			: [];
+
+	const unlockedByKey = new Map<string, Raw>();
+	for (const entry of rawUnlocked) {
+		if (!isObject(entry)) continue;
+		const key = toStringOrNull(pick(entry, "achievement_key", "key", "achievementKey"));
+		if (key) unlockedByKey.set(key, entry);
+	}
+
+	const achievements: Achievement[] = [];
+	const seen = new Set<string>();
+
+	const buildAchievement = (raw: Raw, unlockedRow?: Raw): Achievement | null => {
+		const key = toStringOrNull(pick(raw, "key", "achievement_key", "achievementKey"));
+		if (!key) return null;
+		return {
+			key,
+			title: toStringOrNull(pick(raw, "title", "name")) ?? toStringOrNull(unlockedRow ? pick(unlockedRow, "title") : null) ?? key,
+			description: toStringOrNull(pick(raw, "description")) ?? "",
+			category: (
+				toStringOrNull(pick(raw, "category")) ??
+				toStringOrNull(unlockedRow ? pick(unlockedRow, "category") : null) ??
+				"general"
+			).toLowerCase(),
+			tier: toAchievementTier(pick(raw, "tier") ?? (unlockedRow ? pick(unlockedRow, "tier") : undefined)),
+			xpReward:
+				toCount(pick(raw, "xpReward", "xp_reward")) ||
+				toCount(unlockedRow ? pick(unlockedRow, "xp_reward", "xpReward") : 0),
+			unlocked: Boolean(unlockedRow),
+			unlockedAt: unlockedRow
+				? toStringOrNull(pick(unlockedRow, "unlocked_at", "unlockedAt"))
+				: null,
+		};
+	};
+
+	for (const entry of rawCatalog) {
+		if (!isObject(entry)) continue;
+		const key = toStringOrNull(pick(entry, "key", "achievement_key", "achievementKey"));
+		if (!key || seen.has(key)) continue;
+		const unlockedRow = unlockedByKey.get(key);
+		const achievement = buildAchievement(entry, unlockedRow);
+		if (!achievement) continue;
+		seen.add(key);
+		achievements.push(achievement);
+	}
+
+	for (const [key, unlockedRow] of unlockedByKey) {
+		if (seen.has(key)) continue;
+		const achievement = buildAchievement({ ...unlockedRow, key }, unlockedRow);
+		if (!achievement) continue;
+		seen.add(key);
+		achievements.push(achievement);
+	}
+
+	const unlockedCount = achievements.filter((achievement) => achievement.unlocked).length;
+	const totalCount = achievements.length;
+	const providedCompletion = toNumber(
+		pick(unlockedData, "completionPercentage", "completion_percentage"),
+	);
+
+	return {
+		walletAddress:
+			toStringOrNull(pick(unlockedData, "walletAddress", "wallet_address")) ?? address,
+		achievements,
+		unlockedCount,
+		totalCount,
+		completionPercentage:
+			providedCompletion !== null
+				? providedCompletion
+				: totalCount > 0
+					? Math.round((unlockedCount / totalCount) * 1000) / 10
+					: 0,
+	};
+}

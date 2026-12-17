@@ -29,6 +29,20 @@ export interface TournamentParticipant {
   status?: string | null;
 }
 
+export type TournamentFormat = "knockout" | "swiss";
+export type TournamentTimeControlPreset = "3+0" | "5+0" | "10+0" | "15+10";
+
+export interface CreateTournamentInput {
+  name: string;
+  format: TournamentFormat;
+  maxPlayers: number;
+  entryFee: number;
+  timeControlPreset: TournamentTimeControlPreset;
+  /** ISO-8601 UTC timestamp. */
+  startsAt: string;
+  coordinatorAddress?: string;
+}
+
 export type TournamentMatchStatus = "pending" | "ready" | "live" | "completed" | "bye" | "cancelled";
 
 export interface TournamentBracketMatch {
@@ -128,6 +142,32 @@ export const fetchTournamentById = async (
       ? tournament.bracket_matches.map(normalizeBracketMatch)
       : [],
   };
+};
+
+/** Create a new open tournament hosted by the connected wallet. */
+export const createTournament = async (
+  input: CreateTournamentInput,
+): Promise<Tournament> => {
+  const res = await csrfFetch(`${API_URL}/tournaments`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    let errorMsg = `Server error (${res.status})`;
+    try {
+      const errJson = await res.json();
+      if (errJson.error) errorMsg = errJson.error;
+    } catch {
+      // not JSON
+    }
+    throw new Error(errorMsg);
+  }
+  const json = (await res.json()) as ApiResponse<Tournament> & { tournament?: Tournament };
+  if (!json.success) throw new Error(json.error || "Failed to create tournament");
+  const tournament = json.tournament ?? json.data;
+  if (!tournament) throw new Error("Missing tournament data");
+  return tournament;
 };
 
 /**

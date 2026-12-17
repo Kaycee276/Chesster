@@ -15,6 +15,8 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const STELLAR_ADDRESS_PATTERN = /^G[A-Z2-7]{55}$/;
 
 const TOURNAMENT_STATUSES = ["draft", "open", "active", "in_progress", "completed", "cancelled"];
+const TOURNAMENT_FORMATS = ["knockout", "swiss"];
+const TIME_CONTROL_PRESETS = ["3+0", "5+0", "10+0", "15+10"];
 
 /** Validate a single value against a rule, returning an error string or null. */
 function validateValue(value, rule, field) {
@@ -118,6 +120,17 @@ const registerPlayerSchema = {
 	signature: { type: "string", required: true, min: 1 },
 };
 
+const createTournamentSchema = {
+	name: { type: "string", required: true, min: 3, max: 120 },
+	format: { type: "string", required: true, enum: TOURNAMENT_FORMATS },
+	maxPlayers: { type: "number", required: true, min: 4, max: 64 },
+	entryFee: { type: "number", required: false, min: 0, max: 1000000, default: 0 },
+	timeControlPreset: { type: "string", required: true, enum: TIME_CONTROL_PRESETS },
+	startsAt: { type: "string", required: true, min: 1 },
+	coordinatorAddress: { type: "string", required: false, pattern: STELLAR_ADDRESS_PATTERN },
+	walletAddress: { type: "string", required: false, pattern: STELLAR_ADDRESS_PATTERN },
+};
+
 const matchAuditTrailParamsSchema = {
 	tournamentId: { type: "string", required: true },
 	matchId: { type: "string", required: true },
@@ -129,8 +142,11 @@ module.exports = {
 	listTournamentsSchema,
 	tournamentIdSchema,
 	registerPlayerSchema,
+	createTournamentSchema,
 	matchAuditTrailParamsSchema,
 	TOURNAMENT_STATUSES,
+	TOURNAMENT_FORMATS,
+	TIME_CONTROL_PRESETS,
 	UUID_PATTERN,
 	STELLAR_ADDRESS_PATTERN,
 };
