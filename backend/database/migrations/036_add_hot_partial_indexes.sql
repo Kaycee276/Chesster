@@ -1,6 +1,11 @@
 -- 036_add_hot_partial_indexes.sql
 -- Partial indexes keep hot operational queues small and resident in memory.
 
+-- Existing databases partitioned by an older 012 may be missing this column
+-- from migration 005. Restore it before indexing so the migration is safe to
+-- apply to both fresh and already-migrated databases.
+ALTER TABLE games ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+
 CREATE INDEX IF NOT EXISTS idx_games_open_lobbies
   ON games (created_at DESC)
   WHERE status = 'waiting' AND deleted_at IS NULL;

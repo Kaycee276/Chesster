@@ -58,7 +58,7 @@ under the static-only contribution workflow.
 
 ## Cold-storage offload and restore
 
-Apply migration `036_add_cold_storage_offload.sql` before offloading archived
+Apply migration `038_add_cold_storage_offload.sql` before offloading archived
 games. The migration adds `games.archive_object_key` and extends the
 `archival_status` check constraint with `offloaded`.
 

@@ -239,6 +239,16 @@ describe("Socket Heartbeat Ping-Pong Validation (Issue #490)", () => {
     });
   }
 
+  function waitForEvent(socket, event, timeout = 5000) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${event}`)), timeout);
+      socket.once(event, (payload) => {
+        clearTimeout(timer);
+        resolve(payload);
+      });
+    });
+  }
+
   // ─────────────────────────────────────────────────────────────────────
   // Unit Tests: Heartbeat Initialization & State Management
   // ─────────────────────────────────────────────────────────────────────
@@ -285,22 +295,12 @@ describe("Socket Heartbeat Ping-Pong Validation (Issue #490)", () => {
   // Integration Tests: Heartbeat Emission & Acknowledgment
   // ─────────────────────────────────────────────────────────────────────
 
-  it("should emit ping_heartbeat events from server to connected player", (done) => {
-    connectClient("white").then((whiteSocket) => {
-      let pingReceived = false;
+  it("should emit ping_heartbeat events from server to connected player", async () => {
+    const whiteSocket = await connectClient("white");
+    const data = await waitForEvent(whiteSocket, "ping_heartbeat");
 
-      whiteSocket.on("ping_heartbeat", (data) => {
-        pingReceived = true;
-        expect(data.timestamp).toBeDefined();
-        expect(typeof data.timestamp).toBe("number");
-      });
-
-      // Wait for first heartbeat emission (15s, but test uses faster interval)
-      setTimeout(() => {
-        expect(pingReceived).toBe(true);
-        done();
-      }, 100); // Wait a bit for emission
-    });
+    expect(data.timestamp).toBeDefined();
+    expect(typeof data.timestamp).toBe("number");
   });
 
   it("should record successful pong responses and reset miss counter", (done) => {
