@@ -65,7 +65,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Scan Cargo Dependencies and Generate SARIF
-        uses: aquasecurity/trivy-action@c03d123cb480c08c69b054af418ea5e69fe6e57e # master
+        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # master
         continue-on-error: true
         with:
           scan-type: fs
@@ -96,7 +96,7 @@ jobs:
 
       - name: Scan Container and Generate SARIF
         id: trivy
-        uses: aquasecurity/trivy-action@c03d123cb480c08c69b054af418ea5e69fe6e57e # master
+        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # master
         continue-on-error: true
         with:
           image-ref: chesster-backend:ci
@@ -114,7 +114,7 @@ jobs:
           sarif_file: trivy-results.sarif
 
       - name: Enforce Container Vulnerability Gate
-        uses: aquasecurity/trivy-action@c03d123cb480c08c69b054af418ea5e69fe6e57e # master
+        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # master
         continue-on-error: true
         with:
           image-ref: chesster-backend:ci
@@ -161,7 +161,7 @@ jobs:
           tags: chesster-frontend:ci
 
       - name: Scan Backend Image
-        uses: aquasecurity/trivy-action@c03d123cb480c08c69b054af418ea5e69fe6e57e # master
+        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # master
         with:
           image-ref: chesster-backend:ci
           format: table
@@ -172,7 +172,7 @@ jobs:
           exit-code: 1
 
       - name: Scan Frontend Image
-        uses: aquasecurity/trivy-action@c03d123cb480c08c69b054af418ea5e69fe6e57e # master
+        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # master
         with:
           image-ref: chesster-frontend:ci
           format: table
