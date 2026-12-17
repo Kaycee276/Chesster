@@ -9,25 +9,12 @@ import { socketService, type SpectatorPresence, type SpectatorReaction } from ".
 import SpectatorListModal from "../components/SpectatorListModal";
 import type { GameState } from "../types/game";
 import { useDelayedBroadcast, type SpectatorTimerSync } from "../hooks/useDelayedBroadcast";
+import { useThemeStore } from "../store/themeStore";
+import { getPieceAltText, getPieceAssetUrl } from "../services/pieceThemeService";
 import { useSpectatorAnnouncements } from "../hooks/useBoardAnnouncements";
 import SideBetPanel from "../components/SideBetPanel";
 
 type Orientation = "white" | "black";
-
-const PIECE_SYMBOLS: Record<string, string> = {
-  K: "\u2654",
-  Q: "\u2655",
-  R: "\u2656",
-  B: "\u2657",
-  N: "\u2658",
-  P: "\u2659",
-  k: "\u265A",
-  q: "\u265B",
-  r: "\u265C",
-  b: "\u265D",
-  n: "\u265E",
-  p: "\u265F",
-};
 
 const PIECE_VALUES: Record<string, number> = {
   p: 1,
@@ -44,16 +31,6 @@ const PIECE_VALUES: Record<string, number> = {
   K: 0,
 };
 
-const WHITE_PIECE_STYLE: React.CSSProperties = {
-  color: "#ffffff",
-  textShadow: "-1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000",
-};
-
-const BLACK_PIECE_STYLE: React.CSSProperties = {
-  color: "#111111",
-  textShadow: "-1px -1px 0 #fff, 1px -1px 0 #fff, -1px 1px 0 #fff, 1px 1px 0 #fff",
-};
-
 const INITIAL_BOARD: string[][] = [
   ["r", "n", "b", "q", "k", "b", "n", "r"],
   ["p", "p", "p", "p", "p", "p", "p", "p"],
@@ -65,12 +42,26 @@ const INITIAL_BOARD: string[][] = [
   ["R", "N", "B", "Q", "K", "B", "N", "R"],
 ];
 
-function SpectatorBoard({ board, orientation }: { board: string[][]; orientation: Orientation }) {
+const FILES = "abcdefgh";
+
+/**
+ * Read-only spectator board (Issue #891): renders the user's selected SVG
+ * piece theme and optional rank/file edge coordinates, both following the
+ * board orientation.
+ */
+export function SpectatorBoard({ board, orientation }: { board: string[][]; orientation: Orientation }) {
+  const pieceSet = useThemeStore((s) => s.pieceSet);
+  const showCoordinates = useThemeStore((s) => s.showCoordinates);
   const flipped = orientation === "black";
   const displayIndices = flipped ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
+  const lastRow = displayIndices[7];
+  const firstCol = displayIndices[0];
 
   return (
     <div
+      data-testid="spectator-board"
+      role="grid"
+      aria-label={`Spectator board, ${orientation} at the bottom`}
       className="rounded-sm overflow-hidden shadow-2xl"
       style={{
         display: "grid",
@@ -84,23 +75,45 @@ function SpectatorBoard({ board, orientation }: { board: string[][]; orientation
         displayIndices.map((ci) => {
           const piece = board[ri]?.[ci] ?? ".";
           const isLight = (ri + ci) % 2 === 0;
+          const square = `${FILES[ci]}${8 - ri}`;
+          const alt = piece !== "." ? getPieceAltText(piece) : "";
+          const labelColor = isLight ? "text-(--sq-dark)" : "text-(--sq-light)";
           return (
             <div
               key={`${ri}-${ci}`}
-              className={`flex items-center justify-center ${
+              role="gridcell"
+              data-square={square}
+              aria-label={alt ? `${alt} on ${square}` : `${square}, empty`}
+              className={`relative flex items-center justify-center ${
                 isLight ? "bg-(--sq-light)" : "bg-(--sq-dark)"
               }`}
             >
-              {piece !== "." && (
+              {showCoordinates && ci === firstCol && (
                 <span
-                  className="leading-none pointer-events-none"
-                  style={{
-                    fontSize: "min(5vw, 2.5rem)",
-                    ...(piece === piece.toUpperCase() ? WHITE_PIECE_STYLE : BLACK_PIECE_STYLE),
-                  }}
+                  aria-hidden="true"
+                  data-testid="rank-label"
+                  className={`pointer-events-none absolute left-0.5 top-0.5 text-[9px] sm:text-[10px] font-bold leading-none ${labelColor}`}
                 >
-                  {PIECE_SYMBOLS[piece]}
+                  {8 - ri}
                 </span>
+              )}
+              {showCoordinates && ri === lastRow && (
+                <span
+                  aria-hidden="true"
+                  data-testid="file-label"
+                  className={`pointer-events-none absolute bottom-0.5 right-0.5 text-[9px] sm:text-[10px] font-bold leading-none ${labelColor}`}
+                >
+                  {FILES[ci]}
+                </span>
+              )}
+              {piece !== "." && (
+                <img
+                  src={getPieceAssetUrl(pieceSet, piece)}
+                  alt={alt}
+                  draggable={false}
+                  data-piece={piece}
+                  className="pointer-events-none h-[85%] w-[85%] select-none"
+                />
               )}
             </div>
           );

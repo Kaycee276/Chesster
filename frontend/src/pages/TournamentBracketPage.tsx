@@ -1,12 +1,23 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { ArrowLeft, Eye, LoaderCircle, Trophy, X } from "lucide-react";
+import { ArrowLeft, Eye, LoaderCircle, RefreshCw, Trophy, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   fetchTournamentById,
+  normalizeBracketMatch,
+  type BackendBracketMatch,
   type Tournament,
   type TournamentBracketMatch,
 } from "../api/tournamentApi";
+import { socketService } from "../api/socket";
+import { getRoundLabels, upsertBracketMatch } from "../utils/tournamentRounds";
+
+function totalRoundsFor(matches: TournamentBracketMatch[], tournament: Tournament | null): number {
+  const maxRound = matches.reduce((max, match) => Math.max(max, Number(match.round) || 0), 0);
+  const maxPlayers = Number(tournament?.max_players) || 0;
+  const roundsFromSize = maxPlayers > 1 ? Math.ceil(Math.log2(maxPlayers)) : 0;
+  return Math.max(maxRound, roundsFromSize, 1);
+}
 
 function MatchCard({
   match,
@@ -71,14 +82,16 @@ export default function TournamentBracketPage() {
   const [error, setError] = useState<string | null>(null);
   const [readyMatch, setReadyMatch] = useState<TournamentBracketMatch | null>(null);
 
-  const roundLabels = useMemo(
-    () => [
-      t("tournament.quarterfinals", "Quarterfinals"),
-      t("tournament.semifinals", "Semifinals"),
-      t("tournament.finals", "Finals"),
-    ],
-    [t],
-  );
+  const [isLive, setIsLive] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const loadTournament = useCallback(async () => {
+    if (!tournamentId) return;
+    const data = await fetchTournamentById(tournamentId);
+    setTournament(data);
+    setMatches(data.bracket_matches ?? []);
+    setError(null);
+  }, [tournamentId]);
 
   useEffect(() => {
     if (!tournamentId) return;
@@ -97,9 +110,68 @@ export default function TournamentBracketPage() {
     };
   }, [tournamentId]);
 
+  // Live bracket updates over the tournament Socket.IO room (Issue #895).
+  useEffect(() => {
+    if (!tournamentId) return;
+    socketService.connect();
+    socketService.joinTournament(tournamentId);
+    const unsubscribe = socketService.onTournamentBracketUpdates({
+      onConnectionChange: setIsLive,
+      onTournamentUpdated: (event) => {
+        if (String(event?.tournamentId) !== String(tournamentId)) return;
+        const raw = (event.bracket_matches ?? event.tournament?.bracket_matches) as BackendBracketMatch[] | undefined;
+        if (event.tournament) {
+          setTournament((current) => (current ? { ...current, ...(event.tournament as Partial<Tournament>) } : current));
+        }
+        if (Array.isArray(raw)) setMatches(raw.map(normalizeBracketMatch));
+      },
+      onBracketMatchUpdated: (event) => {
+        if (String(event?.tournamentId) !== String(tournamentId) || !event.match) return;
+        const incoming = normalizeBracketMatch(event.match as unknown as BackendBracketMatch, 0);
+        setMatches((current) => {
+          const previous = current.find((match) => match.id === incoming.id);
+          // Keep the existing slot when the payload omits its position.
+          const merged = previous && event.match.position === undefined
+            ? { ...incoming, position: previous.position }
+            : incoming;
+          return upsertBracketMatch(current, merged);
+        });
+      },
+    });
+    return () => {
+      unsubscribe();
+      socketService.leaveTournament(tournamentId);
+    };
+  }, [tournamentId]);
+
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await loadTournament();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Failed to load bracket");
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const totalRounds = useMemo(() => totalRoundsFor(matches, tournament), [matches, tournament]);
+  const roundLabels = useMemo(
+    () =>
+      getRoundLabels(totalRounds, (key, fallback, options) =>
+        String(t(key, { defaultValue: fallback, ...(options ?? {}) })),
+      ),
+    [totalRounds, t],
+  );
+
   const matchesByRound = useMemo(
-    () => [0, 1, 2].map((roundIndex) => matches.filter((match) => match.round === roundIndex + 1)),
-    [matches],
+    () =>
+      roundLabels.map((_, roundIndex) =>
+        matches
+          .filter((match) => Number(match.round) === roundIndex + 1)
+          .sort((a, b) => a.position - b.position),
+      ),
+    [matches, roundLabels],
   );
 
   if (error) {
@@ -115,16 +187,42 @@ export default function TournamentBracketPage() {
       <Link to="/tournaments" className="mb-6 inline-flex items-center gap-2 text-sm text-(--text-secondary) hover:text-(--text)">
         <ArrowLeft size={16} /> {t("tournament.backToTournaments", "Back to tournaments")}
       </Link>
-      <header className="mb-8 flex items-start gap-3">
-        <Trophy className="mt-1 text-(--accent-primary)" />
-        <div>
-          <p className="text-xs font-bold uppercase tracking-widest text-(--text-tertiary)">{t("tournament.bracketTitle", "Tournament bracket")}</p>
-          <h1 className="text-3xl font-bold">{tournament.title}</h1>
+      <header className="mb-8 flex flex-wrap items-start justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <Trophy className="mt-1 text-(--accent-primary)" />
+          <div>
+            <p className="text-xs font-bold uppercase tracking-widest text-(--text-tertiary)">{t("tournament.bracketTitle", "Tournament bracket")}</p>
+            <h1 className="text-3xl font-bold">{tournament.title}</h1>
+          </div>
+        </div>
+        <div className="flex items-center gap-3 text-xs">
+          <span
+            role="status"
+            data-testid="bracket-live-indicator"
+            className={`inline-flex items-center gap-1.5 font-semibold ${isLive ? "text-(--success)" : "text-(--text-tertiary)"}`}
+          >
+            <span aria-hidden="true" className={`h-2 w-2 rounded-full ${isLive ? "bg-(--success) animate-pulse" : "bg-(--text-tertiary)"}`} />
+            {isLive ? t("tournament.liveUpdates", "Live") : t("tournament.offlineUpdates", "Offline")}
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleRefresh()}
+            disabled={refreshing}
+            aria-label={t("tournament.refreshBracket", "Refresh bracket")}
+            className="inline-flex items-center gap-1 rounded-lg border border-(--border) px-2 py-1 text-(--text-secondary) hover:text-(--text) disabled:opacity-50"
+          >
+            <RefreshCw size={12} className={refreshing ? "animate-spin" : ""} />
+            {t("tournament.refresh", "Refresh")}
+          </button>
         </div>
       </header>
-      <section aria-label={t("tournament.bracketTitle", "Tournament bracket")} className="grid gap-5 md:grid-cols-3">
+      <section
+        aria-label={t("tournament.bracketTitle", "Tournament bracket")}
+        className="grid gap-5 overflow-x-auto"
+        style={{ gridTemplateColumns: `repeat(${roundLabels.length}, minmax(12rem, 1fr))` }}
+      >
         {roundLabels.map((label, index) => (
-          <div key={label} className="flex flex-col gap-3">
+          <div key={`${index}-${label}`} className="flex flex-col gap-3">
             <h2 className="text-sm font-bold uppercase tracking-wider text-(--text-secondary)">{label}</h2>
             {matchesByRound[index].length === 0 ? (
               <p className="rounded-xl border border-dashed border-(--border) p-4 text-sm text-(--text-tertiary)">{t("tournament.matchesPending", "Matches pending")}</p>

@@ -47,7 +47,8 @@ export type TournamentMatchStatus = "pending" | "ready" | "live" | "completed" |
 
 export interface TournamentBracketMatch {
   id: string;
-  round: 1 | 2 | 3;
+  /** 1-based round number; knockout brackets may have any number of rounds. */
+  round: number;
   position: number;
   player_one?: string | null;
   player_two?: string | null;
@@ -56,7 +57,7 @@ export interface TournamentBracketMatch {
   game_code?: string | null;
 }
 
-interface BackendBracketMatch extends Omit<TournamentBracketMatch, "position" | "status"> {
+export interface BackendBracketMatch extends Omit<TournamentBracketMatch, "position" | "status"> {
   position?: number;
   match_number?: number;
   match_order?: number;
@@ -74,7 +75,7 @@ type TournamentDetailResponse = Omit<TournamentDetail, "status" | "bracket_match
   bracket_matches?: BackendBracketMatch[];
 };
 
-function normalizeBracketMatch(match: BackendBracketMatch, index: number): TournamentBracketMatch {
+export function normalizeBracketMatch(match: BackendBracketMatch, index: number): TournamentBracketMatch {
   return {
     ...match,
     position: match.position ?? match.match_number ?? match.match_order ?? index + 1,

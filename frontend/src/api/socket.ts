@@ -75,6 +75,19 @@ const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || "http://localhost:3000/"
 // Latency measurement interval (Issue #401)
 const LATENCY_CHECK_INTERVAL = 10000; // 10 seconds
 
+/** Full tournament refresh pushed to a tournament room (Issue #895). */
+export interface TournamentUpdatedEvent {
+  tournamentId: string;
+  tournament?: Record<string, unknown> & { bracket_matches?: unknown[] };
+  bracket_matches?: unknown[];
+}
+
+/** Single bracket match change pushed to a tournament room (Issue #895). */
+export interface BracketMatchUpdatedEvent {
+  tournamentId: string;
+  match: Record<string, unknown>;
+}
+
 class SocketService {
   private socket: Socket | null = null;
   private latencyInterval: ReturnType<typeof setInterval> | null = null;
@@ -245,6 +258,46 @@ class SocketService {
 
   offChatMessage() {
     this.socket?.off("chat-message");
+  }
+
+  /** Join the live room for a tournament bracket (Issue #895). */
+  joinTournament(tournamentId: string) {
+    this.socket?.emit("join-tournament", { tournamentId });
+  }
+
+  /** Leave a tournament bracket room. */
+  leaveTournament(tournamentId: string) {
+    this.socket?.emit("leave-tournament", { tournamentId });
+  }
+
+  /**
+   * Subscribe to live bracket updates for a tournament room. Returns an
+   * unsubscribe function that removes exactly these listeners.
+   */
+  onTournamentBracketUpdates(handlers: {
+    onTournamentUpdated?: (data: TournamentUpdatedEvent) => void;
+    onBracketMatchUpdated?: (data: BracketMatchUpdatedEvent) => void;
+    onConnectionChange?: (connected: boolean) => void;
+  }): () => void {
+    const socket = this.socket;
+    if (!socket) return () => {};
+    const handleConnect = () => handlers.onConnectionChange?.(true);
+    const handleDisconnect = () => handlers.onConnectionChange?.(false);
+    const tournamentUpdated = handlers.onTournamentUpdated;
+    const matchUpdated = handlers.onBracketMatchUpdated;
+
+    if (tournamentUpdated) socket.on("tournament_updated", tournamentUpdated);
+    if (matchUpdated) socket.on("bracket_match_updated", matchUpdated);
+    socket.on("connect", handleConnect);
+    socket.on("disconnect", handleDisconnect);
+    handlers.onConnectionChange?.(socket.connected);
+
+    return () => {
+      if (tournamentUpdated) socket.off("tournament_updated", tournamentUpdated);
+      if (matchUpdated) socket.off("bracket_match_updated", matchUpdated);
+      socket.off("connect", handleConnect);
+      socket.off("disconnect", handleDisconnect);
+    };
   }
 
   onTournamentMatchCompleted(callback: (data: unknown) => void) {

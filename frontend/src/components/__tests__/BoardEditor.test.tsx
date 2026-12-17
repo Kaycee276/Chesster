@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import "@testing-library/jest-dom";
 import BoardEditor from "../BoardEditor";
+import { POSITION_PRESETS } from "../../utils/boardPresets";
 
 const START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
@@ -120,5 +121,78 @@ describe("BoardEditor (#757)", () => {
 
 		rerender(<BoardEditor onApply={vi.fn()} onClose={onClose} />);
 		expect(screen.getByRole("dialog", { name: "Board Editor" })).toBeInTheDocument();
+	});
+});
+
+describe("BoardEditor presets and validation banner (#892)", () => {
+	it("renders a preset chip for every standard position", () => {
+		render(<BoardEditor onApply={vi.fn()} onClose={vi.fn()} />);
+		for (const preset of POSITION_PRESETS) {
+			expect(screen.getByTestId(`editor-preset-${preset.id}`)).toHaveTextContent(preset.label);
+		}
+		expect(screen.getByTestId("editor-preset-start")).toHaveAttribute("aria-pressed", "true");
+	});
+
+	it("loads the Sicilian Defense with its side to move and castling rights", () => {
+		render(<BoardEditor onApply={vi.fn()} onClose={vi.fn()} />);
+		fireEvent.click(screen.getByTestId("editor-preset-sicilian"));
+
+		expect(fenValue()).toBe("rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1");
+		expect(screen.getByTestId("editor-preset-sicilian")).toHaveAttribute("aria-pressed", "true");
+		expect(screen.getByLabelText("White O-O")).toBeChecked();
+		expect(screen.getByText("Position is valid")).toBeInTheDocument();
+	});
+
+	it("clears castling rights and switches side to move for endgame presets", () => {
+		render(<BoardEditor onApply={vi.fn()} onClose={vi.fn()} />);
+		fireEvent.click(screen.getByTestId("editor-preset-philidor"));
+
+		expect(fenValue().startsWith("3k4/7R/r7/3PK3/8/8/8/8 b - -")).toBe(true);
+		expect(screen.getByLabelText("White O-O")).not.toBeChecked();
+		expect(screen.getByLabelText("Black O-O-O")).not.toBeChecked();
+		expect((screen.getByLabelText("Side to move") as HTMLSelectElement).value).toBe("black");
+	});
+
+	it("applies a preset position", () => {
+		const onApply = vi.fn();
+		render(<BoardEditor onApply={onApply} onClose={vi.fn()} />);
+		fireEvent.click(screen.getByTestId("editor-preset-lucena"));
+		fireEvent.click(screen.getByText("Apply Position"));
+		expect(onApply).toHaveBeenCalledWith(expect.stringMatching(/^1K1k4\/1P6\/8\/8\/8\/8\/r7\/4R3 w - -/));
+	});
+
+	it("every preset is a legal position", () => {
+		render(<BoardEditor onApply={vi.fn()} onClose={vi.fn()} />);
+		for (const preset of POSITION_PRESETS) {
+			fireEvent.click(screen.getByTestId(`editor-preset-${preset.id}`));
+			expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+			expect(screen.getByText("Apply Position")).toBeEnabled();
+		}
+	});
+
+	it("shows the exact validation reason in an alert banner and blocks Apply", () => {
+		const onApply = vi.fn();
+		render(<BoardEditor onApply={onApply} onClose={vi.fn()} />);
+		fireEvent.click(screen.getByTestId("editor-preset-king-pawn"));
+		// Remove the black king: the position becomes illegal.
+		fireEvent.contextMenu(screen.getByTestId("editor-square-3-4"));
+
+		const banner = screen.getByTestId("board-editor-validation-banner");
+		expect(banner).toHaveAttribute("role", "alert");
+		expect(banner).toHaveTextContent(/king/i);
+		const apply = screen.getByText("Apply Position");
+		expect(apply).toBeDisabled();
+		expect(apply).toHaveAttribute("aria-describedby", "board-editor-validation-error");
+		fireEvent.click(apply);
+		expect(onApply).not.toHaveBeenCalled();
+		expect(screen.getByTestId("editor-preset-king-pawn")).toHaveAttribute("aria-pressed", "false");
+	});
+
+	it("flags pawns on the back rank", () => {
+		render(<BoardEditor onApply={vi.fn()} onClose={vi.fn()} />);
+		fireEvent.click(screen.getByTestId("editor-preset-king-pawn"));
+		place("editor-piece-P", 0, 0);
+		expect(screen.getByRole("alert")).toHaveTextContent(/edge rows|rank 8|rank/i);
+		expect(screen.getByText("Apply Position")).toBeDisabled();
 	});
 });

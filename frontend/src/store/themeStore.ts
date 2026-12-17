@@ -136,6 +136,9 @@ interface ThemeState {
 	setSoundPack: (pack: SoundPack) => void;
 	spatialAudioEnabled: boolean;
 	setSpatialAudioEnabled: (enabled: boolean) => void;
+	/** Show rank (1-8) and file (a-h) labels on board edges. */
+	showCoordinates: boolean;
+	setShowCoordinates: (show: boolean) => void;
 	isThemePickerOpen: boolean;
 	setBoardTheme: (key: BoardThemeKey) => void;
 	setPieceSet: (key: PieceSetKey) => void;
@@ -162,6 +165,8 @@ export const useThemeStore = create<ThemeState>()(
 			},
 			spatialAudioEnabled: true,
 			setSpatialAudioEnabled: (enabled) => set({ spatialAudioEnabled: Boolean(enabled) }),
+			showCoordinates: true,
+			setShowCoordinates: (show) => set({ showCoordinates: Boolean(show) }),
 			isThemePickerOpen: false,
 			setBoardTheme: (key) => {
 				applyBoardTheme(key);
@@ -191,6 +196,8 @@ export const useThemeStore = create<ThemeState>()(
 					soundPack: isSoundPack(saved.soundPack) ? saved.soundPack : currentState.soundPack,
 					spatialAudioEnabled: typeof saved.spatialAudioEnabled === "boolean"
 						? saved.spatialAudioEnabled : currentState.spatialAudioEnabled,
+					showCoordinates: typeof saved.showCoordinates === "boolean"
+						? saved.showCoordinates : currentState.showCoordinates,
 				};
 			},
 			partialize: (state) => ({
@@ -200,6 +207,7 @@ export const useThemeStore = create<ThemeState>()(
 				moveHighlightColor: state.moveHighlightColor,
 				soundPack: state.soundPack,
 				spatialAudioEnabled: state.spatialAudioEnabled,
+				showCoordinates: state.showCoordinates,
 			}),
 		},
 	),
