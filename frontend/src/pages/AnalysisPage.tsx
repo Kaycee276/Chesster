@@ -132,8 +132,6 @@ export default function AnalysisPage({ initialFen = null, initialGameCode = null
 
   const [tree, setTree] = useState<VariationTree>(() => createRootNode());
   const [activeNodeId, setActiveNodeId] = useState(ROOT_NODE_ID);
-  const [headers, setHeaders] = useState<Record<string, string>>({});
-  const [moves, setMoves] = useState<ReplayedMove[]>([]);
   const [headers, setHeaders] = useState<Record<string, string>>((): Record<string, string> =>
     initialFen ? { Event: "Puzzle review" } : {}
   );
