@@ -25,6 +25,8 @@ import { useWalletStore } from "./store/walletStore";
 import { useThemeStore, applyColorMode } from "./store/themeStore";
 
 const OfflineBotGame = lazy(() => import("./components/OfflineBotGame"));
+const StudiesPage = lazy(() => import("./pages/StudiesPage"));
+const StudyViewerPage = lazy(() => import("./pages/StudyViewerPage"));
 
 function PrivateRoute({ element }: { element: React.ReactNode }) {
 	const { isConnected } = useWalletStore();
@@ -96,6 +98,22 @@ const App = () => {
 					} />
 					<Route path="/analysis" element={<AnalysisPage />} />
 					<Route path="/leaderboard" element={<LeaderboardPage />} />
+					<Route
+						path="/studies"
+						element={
+							<Suspense fallback={<p role="status">Loading studies…</p>}>
+								<StudiesPage />
+							</Suspense>
+						}
+					/>
+					<Route
+						path="/studies/:studyId"
+						element={
+							<Suspense fallback={<p role="status">Loading study…</p>}>
+								<StudyViewerPage />
+							</Suspense>
+						}
+					/>
 					<Route path="/status" element={<StatusPage />} />
 					<Route path="/overlay/:code" element={<OverlayPage />} />
 					<Route path="/overlay/game/:gameCode" element={<OverlayPage />} />

@@ -22,8 +22,14 @@ const chapterSchema = z.object({
 class StudyController {
 	async listStudies(req, res) {
 		try {
-			const { limit, offset, tag } = req.query;
-			const studies = await studyService.listPublicStudies({ limit, offset, tag });
+			const { limit, offset, tag, owner } = req.query;
+			const studies = await studyService.listPublicStudies({
+				limit,
+				offset,
+				tag,
+				ownerWallet: owner,
+				viewerWallet: req.user?.address || null,
+			});
 			return res.json({ success: true, data: studies });
 		} catch (err) {
 			return res.status(err.statusCode || 500).json({ success: false, error: err.message });
