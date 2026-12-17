@@ -1,7 +1,9 @@
 const fs = require("node:fs");
 const path = require("node:path");
+const zlib = require("node:zlib");
 const { Pool } = require("pg");
 const { ArchivalService } = require("../services/archivalService");
+const { checkMovePartitions } = require("../services/dbHealthService");
 
 // This URL must point at a disposable test database: tables are reset per test.
 // CI supplies a dedicated PostgreSQL 16 service through moves-partitioning.yml.
@@ -40,6 +42,9 @@ integration("PostgreSQL moves partition migration", () => {
   });
   afterAll(async () => {
     if (pool) {
+      // Leave no tables behind: moveArchival.integration.test.js shares this
+      // database in CI, and tables from schema.sql reference games.
+      await pool.query("DROP TABLE IF EXISTS public.moves; DROP TABLE IF EXISTS public.games CASCADE");
       await pool.query("DROP OWNED BY moves_partition_reader; DROP ROLE moves_partition_reader");
       await pool.end();
     }
@@ -98,6 +103,105 @@ integration("PostgreSQL moves partition migration", () => {
     const results = await Promise.all([service.ensureMonthlyPartitionsExist(date), service.ensureMonthlyPartitionsExist(date)]);
     expect(results[0]).toEqual(results[1]);
     expect(results[0].partitions).toEqual(["moves_2031_12", "moves_2032_01", "moves_2032_02"]);
+  });
+
+  describe("lifecycle", () => {
+    const gameId = "00000000-0000-0000-0000-000000000001";
+    const referenceDate = new Date("2026-12-15T00:00:00Z");
+    const detach = (yearMonth) => service.detachArchivedPartition(yearMonth, { referenceDate });
+    const attached = async (name) => (await pool.query(
+      "SELECT 1 FROM pg_inherits WHERE inhparent = 'public.moves'::regclass AND inhrelid = to_regclass($1)",
+      [`public.${name}`],
+    )).rows.length === 1;
+
+    /** Store a move archive holding every live row, leaving the rows in place. */
+    async function writeArchive({ isArchived = true, omitFromArchive = 0 } = {}) {
+      const { rows } = await pool.query("SELECT * FROM public.moves ORDER BY move_number");
+      const moves = rows.map((move, index) => ({ ...move, player: index % 2 ? "black" : "white" }));
+      const kept = moves.slice(0, moves.length - omitFromArchive);
+      const archive = "gzip:" + zlib.gzipSync(JSON.stringify({ version: 1, gameId, moves: kept })).toString("base64");
+      await pool.query(
+        "UPDATE public.games SET is_archived = $1, move_count = $2, move_archive = $3, moves_archived_at = now() WHERE id = $4",
+        [isArchived, kept.length, archive, gameId],
+      );
+    }
+
+    beforeEach(async () => {
+      await pool.query(`ALTER TABLE public.games ADD COLUMN is_archived BOOLEAN NOT NULL DEFAULT false,
+        ADD COLUMN move_count INTEGER, ADD COLUMN move_archive TEXT, ADD COLUMN moves_archived_at TIMESTAMPTZ`);
+      await migrate();
+    });
+
+    test("pre-creates the requested months once across year rollover", async () => {
+      const first = await service.ensureUpcomingMovePartitions(3, new Date("2032-11-05T00:00:00Z"));
+      expect(first.created).toEqual(["moves_2032_11", "moves_2032_12", "moves_2033_01", "moves_2033_02"]);
+      const second = await service.ensureUpcomingMovePartitions(3, new Date("2032-11-30T23:59:59Z"));
+      expect(second).toEqual({ success: true, partitions: first.partitions, created: [] });
+    });
+
+    test.each([-1, 1.5, "2", 25])("rejects monthsAhead %p before touching the database", async (monthsAhead) => {
+      await expect(service.ensureUpcomingMovePartitions(monthsAhead)).rejects.toThrow(/monthsAhead/);
+    });
+
+    test.each(["2025_13", "2025-11", "2025_11; DROP TABLE moves", 202511, undefined])(
+      "rejects partition identifier %p", async (yearMonth) => {
+        await expect(detach(yearMonth)).rejects.toThrow(/YYYY_MM/);
+      });
+
+    test("lists and detaches only months outside the retention window", async () => {
+      await service.ensureUpcomingMovePartitions(0, new Date("2026-06-01T00:00:00Z"));
+      const expired = await service.listExpiredMovePartitions({ referenceDate });
+      expect(expired).toEqual(["2025_11", "2025_12"]);
+      expect(await detach("2026_06")).toEqual({ detached: false, partition: "moves_2026_06", reason: "within_retention" });
+      expect(await attached("moves_2026_06")).toBe(true);
+    });
+
+    test.each([
+      ["the game is not archived", () => {}],
+      ["only is_archived is set", () => pool.query("UPDATE public.games SET is_archived = true")],
+      ["is_archived is false", () => writeArchive({ isArchived: false })],
+      ["the archive is missing a row", async () => {
+        await pool.query("UPDATE public.moves SET created_at = '2025-11-01T00:00:00Z'");
+        await writeArchive({ omitFromArchive: 1 });
+      }],
+      ["the archive is corrupt", async () => {
+        await writeArchive();
+        await pool.query("UPDATE public.games SET move_archive = 'gzip:AAAA'");
+      }],
+    ])("keeps the partition attached when %s", async (_label, arrange) => {
+      await arrange();
+      expect(await detach("2025_11")).toEqual({
+        detached: false, partition: "moves_2025_11", reason: "unarchived_games", gameIds: [gameId],
+      });
+      expect(await attached("moves_2025_11")).toBe(true);
+    });
+
+    test("detaches a verified partition without dropping it, and is safe to repeat", async () => {
+      await writeArchive();
+      expect(await detach("2025_11")).toEqual({ detached: true, partition: "moves_2025_11" });
+      expect(await attached("moves_2025_11")).toBe(false);
+      expect((await pool.query("SELECT count(*)::int AS count FROM public.moves_2025_11")).rows[0].count).toBe(1);
+      expect(await detach("2025_11")).toEqual({ detached: false, partition: "moves_2025_11", reason: "not_attached" });
+      await pool.query("DROP TABLE public.moves_2025_11");
+    });
+
+    test("detaches once when two backend instances run together", async () => {
+      await writeArchive();
+      const results = await Promise.all([detach("2025_11"), detach("2025_11")]);
+      expect(results.map((result) => result.detached).sort()).toEqual([false, true]);
+      expect(await attached("moves_2025_11")).toBe(false);
+      await pool.query("DROP TABLE public.moves_2025_11");
+    });
+
+    test("reports missing upcoming partitions", async () => {
+      const now = new Date("2040-01-10T00:00:00Z");
+      const before = await checkMovePartitions({ pool, now, bypassCache: true });
+      expect(before.status).toBe("missing");
+      expect(before.missing).toEqual(["moves_2040_01", "moves_2040_02", "moves_2040_03"]);
+      await service.ensureUpcomingMovePartitions(2, now);
+      const after = await checkMovePartitions({ pool, now, bypassCache: true });
+      expect(after).toEqual({ status: "ok", expected: before.expected, missing: [] });
+    });
   });
 
   test("rolls back conversion when an unsupported dependency prevents the swap", async () => {

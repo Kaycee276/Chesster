@@ -2495,3 +2495,353 @@ mod treasury_and_upgrade_tests {
         assert!(emitted, "UpgradeExecutedEvent was not emitted");
     }
 }
+
+/// Boundary and authorization tests for the self-service cancellation, proposal
+/// withdrawal and storage garbage-collection entrypoints.
+#[cfg(test)]
+mod self_service_lifecycle_tests {
+    use super::*;
+    use soroban_sdk::testutils::Ledger;
+    use soroban_sdk::token::{Client as TokenClient, StellarAssetClient as TokenAdminClient};
+    use soroban_sdk::{Error, Vec as SorobanVec};
+
+    const START_TS: u64 = 1_000_000;
+    const WAGER: i128 = 100;
+    const BALANCE: i128 = 10_000;
+
+    struct Setup<'a> {
+        env: Env,
+        client: ChessterEscrowClient<'a>,
+        token: TokenClient<'a>,
+        player1: Address,
+        player2: Address,
+    }
+
+    fn setup<'a>() -> Setup<'a> {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(START_TS);
+
+        let coordinator = Address::generate(&env);
+        let player1 = Address::generate(&env);
+        let player2 = Address::generate(&env);
+        let asset = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        let token = TokenClient::new(&env, &asset.address());
+        let token_admin = TokenAdminClient::new(&env, &asset.address());
+
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(&env, &contract_id);
+        client.init(&coordinator, &0);
+        client.add_whitelisted_token(&token.address);
+
+        for player in [&player1, &player2] {
+            token_admin.mint(player, &BALANCE);
+            token.approve(
+                player,
+                &contract_id,
+                &BALANCE,
+                &(env.ledger().sequence() + 1_000),
+            );
+        }
+
+        Setup {
+            env,
+            client,
+            token,
+            player1,
+            player2,
+        }
+    }
+
+    impl Setup<'_> {
+        fn create(&self, code: &str) -> String {
+            let game_code = String::from_str(&self.env, code);
+            self.client
+                .create_match(&game_code, &self.player1, &self.token.address, &WAGER);
+            game_code
+        }
+
+        fn create_joined(&self, code: &str) -> String {
+            let game_code = self.create(code);
+            self.client.join_match(&game_code, &self.player2);
+            game_code
+        }
+
+        fn advance_to(&self, seconds_after_start: u64) {
+            self.env
+                .ledger()
+                .set_timestamp(START_TS + seconds_after_start);
+        }
+
+        fn contract_balance(&self) -> i128 {
+            self.token.balance(&self.client.address)
+        }
+
+        fn exists(&self, game_code: &String) -> bool {
+            self.client.try_get_match(game_code).is_ok()
+        }
+    }
+
+    fn contract_error<E: Into<Error>>(error: E) -> Error {
+        error.into()
+    }
+
+    #[test]
+    fn creator_cancel_fails_one_second_before_the_window() {
+        let s = setup();
+        let code = s.create("CANCEL-EARLY");
+        s.advance_to(CREATOR_CANCEL_WINDOW_SECS - 1);
+
+        let result = s.client.try_creator_cancel_expired_match(&s.player1, &code);
+
+        assert_eq!(
+            result.unwrap_err().unwrap(),
+            contract_error(EscrowErrorExt::MatchNotExpired)
+        );
+        assert_eq!(s.client.get_match(&code).status, MatchStatus::Pending);
+        assert_eq!(s.contract_balance(), WAGER);
+    }
+
+    #[test]
+    fn creator_cancel_refunds_at_and_after_the_window() {
+        for elapsed in [CREATOR_CANCEL_WINDOW_SECS, CREATOR_CANCEL_WINDOW_SECS + 1] {
+            let s = setup();
+            let code = s.create("CANCEL-OPEN");
+            s.advance_to(elapsed);
+
+            s.client.creator_cancel_expired_match(&s.player1, &code);
+
+            assert_eq!(s.client.get_match(&code).status, MatchStatus::Refunded);
+            assert_eq!(s.token.balance(&s.player1), BALANCE);
+            assert_eq!(s.contract_balance(), 0);
+            assert!(s.client.get_player_active_matches(&s.player1).is_empty());
+        }
+    }
+
+    #[test]
+    fn creator_cancel_rejects_non_creator_without_moving_funds() {
+        let s = setup();
+        let code = s.create("CANCEL-OTHER");
+        s.advance_to(CREATOR_CANCEL_WINDOW_SECS);
+
+        let result = s.client.try_creator_cancel_expired_match(&s.player2, &code);
+
+        assert_eq!(
+            result.unwrap_err().unwrap(),
+            contract_error(EscrowError::Unauthorized)
+        );
+        assert_eq!(s.token.balance(&s.player2), BALANCE);
+        assert_eq!(s.contract_balance(), WAGER);
+    }
+
+    #[test]
+    fn creator_cancel_requires_the_creator_signature() {
+        let s = setup();
+        let code = s.create("CANCEL-UNSIGNED");
+        s.advance_to(CREATOR_CANCEL_WINDOW_SECS);
+        s.env.set_auths(&[]);
+
+        assert!(s
+            .client
+            .try_creator_cancel_expired_match(&s.player1, &code)
+            .is_err());
+        assert_eq!(s.contract_balance(), WAGER);
+    }
+
+    #[test]
+    fn creator_cancel_rejects_an_active_match() {
+        let s = setup();
+        let code = s.create_joined("CANCEL-ACTIVE");
+        s.advance_to(CREATOR_CANCEL_WINDOW_SECS);
+
+        let result = s.client.try_creator_cancel_expired_match(&s.player1, &code);
+
+        assert_eq!(
+            result.unwrap_err().unwrap(),
+            contract_error(EscrowError::MatchNotPending)
+        );
+        assert_eq!(s.client.get_match(&code).status, MatchStatus::Active);
+        assert_eq!(s.contract_balance(), WAGER * 2);
+    }
+
+    #[test]
+    fn creator_cancel_cannot_refund_twice() {
+        let s = setup();
+        let code = s.create("CANCEL-TWICE");
+        s.create("CANCEL-KEPT");
+        s.advance_to(CREATOR_CANCEL_WINDOW_SECS);
+        s.client.creator_cancel_expired_match(&s.player1, &code);
+
+        let result = s.client.try_creator_cancel_expired_match(&s.player1, &code);
+
+        assert_eq!(
+            result.unwrap_err().unwrap(),
+            contract_error(EscrowError::MatchNotPending)
+        );
+        // The second match's stake must not fund a repeat refund.
+        assert_eq!(s.contract_balance(), WAGER);
+    }
+
+    #[test]
+    fn proposer_can_withdraw_and_the_opponent_can_no_longer_confirm() {
+        let s = setup();
+        let code = s.create_joined("WITHDRAW");
+        s.client.propose_mutual_cancellation(&code, &s.player1);
+
+        s.client.withdraw_cancellation_proposal(&code, &s.player1);
+
+        let stored = s.client.get_match(&code);
+        assert_eq!(stored.cancellation_proposed_by, None);
+        assert_eq!(stored.cancellation_proposed_at, None);
+        assert_eq!(stored.status, MatchStatus::Active);
+        let result = s.client.try_confirm_mutual_cancellation(&code, &s.player2);
+        assert_eq!(
+            result.unwrap_err().unwrap(),
+            contract_error(EscrowError::NoCancellationProposed)
+        );
+        assert_eq!(s.contract_balance(), WAGER * 2);
+    }
+
+    #[test]
+    fn only_the_proposer_can_withdraw() {
+        let s = setup();
+        let code = s.create_joined("WITHDRAW-OTHER");
+        s.client.propose_mutual_cancellation(&code, &s.player1);
+
+        for caller in [s.player2.clone(), Address::generate(&s.env)] {
+            let result = s.client.try_withdraw_cancellation_proposal(&code, &caller);
+
+            assert_eq!(
+                result.unwrap_err().unwrap(),
+                contract_error(EscrowError::UnauthorizedPlayer)
+            );
+        }
+        assert_eq!(
+            s.client.get_match(&code).cancellation_proposed_by,
+            Some(s.player1.clone())
+        );
+    }
+
+    #[test]
+    fn withdraw_without_a_proposal_fails() {
+        let s = setup();
+        let code = s.create_joined("WITHDRAW-NONE");
+
+        let result = s
+            .client
+            .try_withdraw_cancellation_proposal(&code, &s.player1);
+
+        assert_eq!(
+            result.unwrap_err().unwrap(),
+            contract_error(EscrowError::NoCancellationProposed)
+        );
+    }
+
+    #[test]
+    fn either_player_can_propose_again_after_a_withdrawal() {
+        let s = setup();
+        let code = s.create_joined("WITHDRAW-AGAIN");
+        s.client.propose_mutual_cancellation(&code, &s.player1);
+        s.client.withdraw_cancellation_proposal(&code, &s.player1);
+        s.advance_to(60);
+
+        s.client.propose_mutual_cancellation(&code, &s.player2);
+        let stored = s.client.get_match(&code);
+        assert_eq!(stored.cancellation_proposed_by, Some(s.player2.clone()));
+        assert_eq!(stored.cancellation_proposed_at, Some(START_TS + 60));
+
+        s.client.confirm_mutual_cancellation(&code, &s.player1);
+        assert_eq!(s.client.get_match(&code).status, MatchStatus::Refunded);
+        assert_eq!(s.token.balance(&s.player1), BALANCE);
+        assert_eq!(s.token.balance(&s.player2), BALANCE);
+    }
+
+    #[test]
+    fn gc_removes_a_settled_match_exactly_at_the_stale_threshold() {
+        let s = setup();
+        let code = s.create_joined("GC-SETTLED");
+        s.client.resolve_match(&code, &Some(s.player1.clone()));
+
+        s.advance_to(STALE_MATCH_THRESHOLD_SECS - 1);
+        assert!(!s.client.gc_stale_match(&code));
+        assert!(s.exists(&code));
+
+        s.advance_to(STALE_MATCH_THRESHOLD_SECS);
+        assert!(s.client.gc_stale_match(&code));
+        assert!(!s.exists(&code));
+        // Collecting the same code again is a harmless no-op.
+        assert!(!s.client.gc_stale_match(&code));
+    }
+
+    #[test]
+    fn gc_keeps_unresolved_matches_and_their_stakes() {
+        let s = setup();
+        let pending = s.create("GC-PENDING");
+        let active = s.create_joined("GC-ACTIVE");
+        s.advance_to(STALE_MATCH_THRESHOLD_SECS * 2);
+
+        assert!(!s.client.gc_stale_match(&pending));
+        assert!(!s.client.gc_stale_match(&active));
+        assert_eq!(
+            s.client.gc_stale_matches(&SorobanVec::from_array(
+                &s.env,
+                [pending.clone(), active.clone()]
+            )),
+            0
+        );
+        assert!(s.exists(&pending));
+        assert!(s.exists(&active));
+        assert_eq!(s.contract_balance(), WAGER * 3);
+    }
+
+    #[test]
+    fn gc_batch_counts_only_stale_terminal_matches() {
+        let s = setup();
+        let stale = s.create_joined("GC-STALE");
+        s.client.resolve_match(&stale, &None);
+        let active = s.create_joined("GC-LIVE");
+
+        s.advance_to(1);
+        let recent = s.create_joined("GC-RECENT");
+        s.client.resolve_match(&recent, &None);
+
+        // `recent` is one second short of the threshold, `stale` has reached it.
+        s.advance_to(STALE_MATCH_THRESHOLD_SECS);
+        let codes = SorobanVec::from_array(
+            &s.env,
+            [
+                stale.clone(),
+                stale.clone(),
+                active.clone(),
+                recent.clone(),
+                String::from_str(&s.env, "GC-MISSING"),
+            ],
+        );
+
+        assert_eq!(s.client.gc_stale_matches(&codes), 1);
+        assert!(!s.exists(&stale));
+        assert!(s.exists(&active));
+        assert!(s.exists(&recent));
+    }
+
+    #[test]
+    fn gc_batch_above_the_limit_is_rejected_before_removing_anything() {
+        let s = setup();
+        let stale = s.create_joined("GC-OVERSIZE");
+        s.client.resolve_match(&stale, &None);
+        s.advance_to(STALE_MATCH_THRESHOLD_SECS);
+
+        let mut codes = SorobanVec::new(&s.env);
+        for _ in 0..=MAX_BATCH_GC_MATCHES {
+            codes.push_back(stale.clone());
+        }
+
+        let result = s.client.try_gc_stale_matches(&codes);
+
+        assert_eq!(
+            result.unwrap_err().unwrap(),
+            contract_error(EscrowError::InvalidBatchSize)
+        );
+        assert!(s.exists(&stale));
+    }
+}
