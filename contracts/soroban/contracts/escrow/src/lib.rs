@@ -73,6 +73,8 @@ pub const MAX_SWEEP_TOKENS: u32 = 10;
 pub const DAILY_WAGER_CAP_WINDOW_SECS: u64 = 86_400;
 /// Cooldown (in seconds) before a daily wager cap increase or removal takes effect (Issue #878).
 pub const DAILY_WAGER_CAP_COOLDOWN_SECS: u64 = 86_400;
+/// Default number of distinct admin signer approvals required for a treasury withdrawal.
+pub const DEFAULT_TREASURY_WITHDRAWAL_THRESHOLD: u32 = 2;
 
 /// Errors returned by the Chesster Escrow smart contract.
 #[contracterror]
@@ -261,6 +263,22 @@ pub enum EscrowErrorExt {
     ReferralShareTooHigh = 84,
     /// Referrer has no accrued fees available to claim (Issue #822).
     NoReferralFeesToClaim = 85,
+    /// Treasury withdrawal proposal was not found.
+    TreasuryProposalNotFound = 86,
+    /// Treasury withdrawal proposal has already been executed.
+    TreasuryProposalAlreadyExecuted = 87,
+    /// Treasury withdrawal has not reached the required signer threshold.
+    TreasuryThresholdNotMet = 88,
+    /// No contract upgrade proposal is currently pending.
+    NoPendingUpgrade = 89,
+    /// A contract upgrade proposal is already pending.
+    UpgradeAlreadyPending = 90,
+    /// Treasury withdrawal would exceed the per-token epoch sweep limit.
+    TreasuryEpochLimitExceeded = 91,
+    /// Treasury withdrawal threshold must be between one and the signer count.
+    InvalidTreasuryThreshold = 92,
+    /// Treasury epoch limit configuration is invalid.
+    InvalidTreasuryEpochLimit = 93,
 }
 
 /// Payload for player deposit authorization with nonce-based replay protection (Issue #284).
@@ -979,6 +997,111 @@ pub struct AdminActionProposal {
     pub executed: bool,
 }
 
+/// Multi-signature proposal to withdraw accumulated treasury fees (Issue #880).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryWithdrawalProposal {
+    /// Monotonic proposal identifier.
+    pub id: u64,
+    /// Token to withdraw.
+    pub token: Address,
+    /// Amount of token units to withdraw.
+    pub amount: i128,
+    /// Destination address for the withdrawal.
+    pub recipient: Address,
+    /// Ordered list of distinct admin signer approvals.
+    pub approvals: Vec<Address>,
+    /// Whether the withdrawal has already executed.
+    pub executed: bool,
+}
+
+/// Per-token maximum treasury withdrawal amount within a fixed time epoch (Issue #880).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryEpochLimit {
+    /// Maximum amount that may leave the treasury for this token per epoch.
+    pub max_amount: i128,
+    /// Duration of one epoch in seconds.
+    pub epoch_duration_seconds: u64,
+}
+
+/// Recorded treasury withdrawal usage for the active per-token epoch (Issue #880).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryEpochUsage {
+    /// Epoch identifier derived from ledger timestamp and epoch duration.
+    pub epoch: u64,
+    /// Amount already swept or withdrawn during this epoch.
+    pub amount_withdrawn: i128,
+}
+
+/// Event emitted when an admin signer proposes a treasury withdrawal (Issue #880).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryWithdrawalProposedEvent {
+    pub proposal_id: u64,
+    pub proposer: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub recipient: Address,
+}
+
+/// Event emitted when an admin signer approves a treasury withdrawal (Issue #880).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryWithdrawalApprovedEvent {
+    pub proposal_id: u64,
+    pub signer: Address,
+    pub approvals: u32,
+}
+
+/// Event emitted when a treasury withdrawal is executed (Issue #880).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryWithdrawnEvent {
+    pub proposal_id: u64,
+    pub token: Address,
+    pub amount: i128,
+    pub recipient: Address,
+}
+
+/// Pending timelocked contract WASM upgrade proposal (Issue #879).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeProposal {
+    /// Hash of the uploaded replacement WASM module.
+    pub new_wasm_hash: BytesN<32>,
+    /// Ledger timestamp when the proposal was created.
+    pub proposed_at: u64,
+    /// Earliest ledger timestamp when the upgrade may execute.
+    pub execute_after: u64,
+}
+
+/// Event emitted when a timelocked upgrade is proposed (Issue #879).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeProposedEvent {
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub proposed_at: u64,
+    pub execute_after: u64,
+}
+
+/// Event emitted when a pending upgrade is cancelled (Issue #879).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeCancelledEvent {
+    pub admin: Address,
+}
+
+/// Event emitted when a timelocked upgrade executes (Issue #879).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeExecutedEvent {
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MultisigAdmins {
@@ -1398,6 +1521,18 @@ pub enum DataKey {
     PlayerDailyCap(Address),
     /// Seconds before match expiration when side betting closes.
     SideBetCutoff,
+    /// Multi-signature treasury withdrawal proposal keyed by proposal ID (Issue #880).
+    TreasuryWithdrawal(u64),
+    /// Monotonic counter for treasury withdrawal proposal IDs (Issue #880).
+    TreasuryWithdrawalCounter,
+    /// Required distinct signer approvals for treasury withdrawals (Issue #880).
+    TreasuryWithdrawalThreshold,
+    /// Per-token treasury withdrawal epoch limit configuration (Issue #880).
+    TreasuryEpochLimit(Address),
+    /// Per-token treasury withdrawal usage for the active epoch (Issue #880).
+    TreasuryEpochUsage(Address),
+    /// Pending timelocked contract upgrade proposal (Issue #879).
+    PendingUpgrade,
 }
 
 /// Default TTL in seconds for an on-chain rematch proposal (10 minutes, Issue #826).
@@ -3209,6 +3344,91 @@ impl ChessterEscrow {
             .update_current_contract_wasm(new_wasm_hash.clone());
         env.events()
             .publish((symbol_short!("upgraded"), coordinator), new_wasm_hash);
+    }
+
+    fn require_upgrade_admin(env: &Env, admin: &Address) {
+        admin.require_auth();
+        if *admin != Self::get_coordinator(env.clone()) && !Self::is_authorized_signer(env, admin) {
+            panic_with_error!(env, EscrowError::UnauthorizedSigner);
+        }
+    }
+
+    /// Proposes a timelocked in-place WASM upgrade (Issue #879).
+    ///
+    /// The proposal becomes executable after `TIMELOCK_DELAY_SECONDS` (48 hours).
+    pub fn propose_upgrade(env: Env, admin: Address, new_wasm_hash: BytesN<32>) {
+        Self::require_upgrade_admin(&env, &admin);
+        if env.storage().instance().has(&DataKey::PendingUpgrade) {
+            panic_with_error!(&env, EscrowErrorExt::UpgradeAlreadyPending);
+        }
+
+        let proposed_at = env.ledger().timestamp();
+        let execute_after = proposed_at
+            .checked_add(TIMELOCK_DELAY_SECONDS)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowError::InvariantViolated));
+        let proposal = UpgradeProposal {
+            new_wasm_hash: new_wasm_hash.clone(),
+            proposed_at,
+            execute_after,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingUpgrade, &proposal);
+        Self::bump_instance_ttl(&env);
+
+        env.events().publish(
+            (symbol_short!("upgrade"), symbol_short!("proposed")),
+            UpgradeProposedEvent {
+                admin,
+                new_wasm_hash,
+                proposed_at,
+                execute_after,
+            },
+        );
+    }
+
+    /// Cancels a pending timelocked WASM upgrade (Issue #879).
+    pub fn cancel_upgrade(env: Env, admin: Address) {
+        Self::require_upgrade_admin(&env, &admin);
+        if !env.storage().instance().has(&DataKey::PendingUpgrade) {
+            panic_with_error!(&env, EscrowErrorExt::NoPendingUpgrade);
+        }
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        Self::bump_instance_ttl(&env);
+        env.events().publish(
+            (symbol_short!("upgrade"), symbol_short!("cancelled")),
+            UpgradeCancelledEvent { admin },
+        );
+    }
+
+    /// Executes a pending WASM upgrade after its 48-hour timelock expires (Issue #879).
+    pub fn execute_upgrade(env: Env, admin: Address) {
+        Self::require_upgrade_admin(&env, &admin);
+        let proposal: UpgradeProposal = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::NoPendingUpgrade));
+        if env.ledger().timestamp() < proposal.execute_after {
+            panic_with_error!(&env, EscrowErrorExt::TimelockNotExpired);
+        }
+
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        Self::bump_instance_ttl(&env);
+        env.events().publish(
+            (symbol_short!("upgrade"), symbol_short!("executed")),
+            UpgradeExecutedEvent {
+                admin,
+                new_wasm_hash: proposal.new_wasm_hash.clone(),
+            },
+        );
+        env.deployer()
+            .update_current_contract_wasm(proposal.new_wasm_hash);
+    }
+
+    /// Returns the pending timelocked WASM upgrade proposal, if any (Issue #879).
+    pub fn get_pending_upgrade(env: Env) -> Option<UpgradeProposal> {
+        env.storage().instance().get(&DataKey::PendingUpgrade)
     }
 
     // -----------------------------------------------------------------------
@@ -7717,18 +7937,363 @@ impl ChessterEscrow {
         let mut total_swept: i128 = 0;
         for token in tokens.iter() {
             let key = DataKey::AccruedProtocolFees(token.clone());
-            let amount: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-            if amount > 0 {
-                env.storage().persistent().remove(&key);
-                Self::transfer_from_contract(&env, &token, &recipient, amount);
-                env.events().publish(
-                    (symbol_short!("treasury"), symbol_short!("swept")),
-                    (caller.clone(), recipient.clone(), token, amount),
-                );
-                total_swept = checked_add(&env, total_swept, amount);
+            let accrued: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+            if accrued <= 0 {
+                continue;
             }
+            let mut amount = accrued;
+            if let Some(remaining) = Self::remaining_treasury_epoch_allowance(&env, &token) {
+                if remaining <= 0 {
+                    continue;
+                }
+                if amount > remaining {
+                    amount = remaining;
+                }
+            }
+            let epoch_usage = Self::next_treasury_epoch_usage(&env, &token, amount);
+            if amount >= accrued {
+                env.storage().persistent().remove(&key);
+            } else {
+                env.storage()
+                    .persistent()
+                    .set(&key, &checked_sub(&env, accrued, amount));
+                Self::bump_entry_ttl(&env, &key);
+            }
+            if let Some(usage) = epoch_usage {
+                Self::record_treasury_epoch_usage(&env, &token, &usage);
+            }
+            Self::transfer_from_contract(&env, &token, &recipient, amount);
+            Self::assert_balance_invariant(&env, &token);
+            env.events().publish(
+                (symbol_short!("treasury"), symbol_short!("swept")),
+                (caller.clone(), recipient.clone(), token, amount),
+            );
+            total_swept = checked_add(&env, total_swept, amount);
         }
         total_swept
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-Signature Treasury Withdrawals & Epoch Limits (Issue #880)
+    // -----------------------------------------------------------------------
+
+    fn current_treasury_epoch(env: &Env, epoch_duration_seconds: u64) -> u64 {
+        env.ledger().timestamp() / epoch_duration_seconds
+    }
+
+    fn available_treasury_balance(env: &Env, token: &Address) -> i128 {
+        let balance = token::Client::new(env, token).balance(&env.current_contract_address());
+        let locked = Self::get_locked(env, token);
+        if balance < locked {
+            panic_with_error!(env, EscrowError::InvariantViolated);
+        }
+        balance - locked
+    }
+
+    fn remaining_treasury_epoch_allowance(env: &Env, token: &Address) -> Option<i128> {
+        let limit: TreasuryEpochLimit = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TreasuryEpochLimit(token.clone()))?;
+        let epoch = Self::current_treasury_epoch(env, limit.epoch_duration_seconds);
+        let usage: TreasuryEpochUsage = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TreasuryEpochUsage(token.clone()))
+            .unwrap_or(TreasuryEpochUsage {
+                epoch,
+                amount_withdrawn: 0,
+            });
+        let used = if usage.epoch == epoch {
+            usage.amount_withdrawn
+        } else {
+            0
+        };
+        Some(limit.max_amount.saturating_sub(used))
+    }
+
+    fn next_treasury_epoch_usage(
+        env: &Env,
+        token: &Address,
+        amount: i128,
+    ) -> Option<TreasuryEpochUsage> {
+        let limit: TreasuryEpochLimit = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TreasuryEpochLimit(token.clone()))?;
+        let epoch = Self::current_treasury_epoch(env, limit.epoch_duration_seconds);
+        let mut usage: TreasuryEpochUsage = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TreasuryEpochUsage(token.clone()))
+            .unwrap_or(TreasuryEpochUsage {
+                epoch,
+                amount_withdrawn: 0,
+            });
+        if usage.epoch != epoch {
+            usage.epoch = epoch;
+            usage.amount_withdrawn = 0;
+        }
+        let next = checked_add(env, usage.amount_withdrawn, amount);
+        if next > limit.max_amount {
+            panic_with_error!(env, EscrowErrorExt::TreasuryEpochLimitExceeded);
+        }
+        usage.amount_withdrawn = next;
+        Some(usage)
+    }
+
+    fn record_treasury_epoch_usage(env: &Env, token: &Address, usage: &TreasuryEpochUsage) {
+        let key = DataKey::TreasuryEpochUsage(token.clone());
+        env.storage().persistent().set(&key, usage);
+        Self::bump_entry_ttl(env, &key);
+    }
+
+    fn next_treasury_withdrawal_id(env: &Env) -> u64 {
+        let next = env
+            .storage()
+            .instance()
+            .get::<_, u64>(&DataKey::TreasuryWithdrawalCounter)
+            .unwrap_or(0)
+            .checked_add(1)
+            .unwrap_or_else(|| panic_with_error!(env, EscrowError::InvariantViolated));
+        env.storage()
+            .instance()
+            .set(&DataKey::TreasuryWithdrawalCounter, &next);
+        Self::bump_instance_ttl(env);
+        next
+    }
+
+    /// Returns the number of distinct signer approvals required for treasury withdrawals.
+    pub fn get_treasury_threshold(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::TreasuryWithdrawalThreshold)
+            .unwrap_or(DEFAULT_TREASURY_WITHDRAWAL_THRESHOLD)
+    }
+
+    /// Configures the signer approval threshold for treasury withdrawals (admin only).
+    pub fn set_treasury_threshold(env: Env, admin: Address, threshold: u32) {
+        Self::require_admin(&env, &admin);
+        if threshold == 0 || threshold > Self::get_signers(&env).len() {
+            panic_with_error!(&env, EscrowErrorExt::InvalidTreasuryThreshold);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::TreasuryWithdrawalThreshold, &threshold);
+        Self::bump_instance_ttl(&env);
+    }
+
+    /// Configures a per-token maximum treasury withdrawal amount for each time epoch (admin only).
+    pub fn set_treasury_epoch_limit(
+        env: Env,
+        admin: Address,
+        token: Address,
+        max_amount: i128,
+        epoch_duration_seconds: u64,
+    ) {
+        Self::require_admin(&env, &admin);
+        if max_amount <= 0 || epoch_duration_seconds == 0 {
+            panic_with_error!(&env, EscrowErrorExt::InvalidTreasuryEpochLimit);
+        }
+        let key = DataKey::TreasuryEpochLimit(token);
+        env.storage().persistent().set(
+            &key,
+            &TreasuryEpochLimit {
+                max_amount,
+                epoch_duration_seconds,
+            },
+        );
+        Self::bump_entry_ttl(&env, &key);
+    }
+
+    /// Returns the configured per-token treasury epoch limit, if any.
+    pub fn get_treasury_epoch_limit(env: Env, token: Address) -> Option<TreasuryEpochLimit> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TreasuryEpochLimit(token))
+    }
+
+    /// Returns treasury withdrawal usage for the active epoch of a limited token.
+    pub fn get_treasury_epoch_usage(env: Env, token: Address) -> TreasuryEpochUsage {
+        let limit: TreasuryEpochLimit = match env
+            .storage()
+            .persistent()
+            .get(&DataKey::TreasuryEpochLimit(token.clone()))
+        {
+            Some(limit) => limit,
+            None => {
+                return TreasuryEpochUsage {
+                    epoch: 0,
+                    amount_withdrawn: 0,
+                };
+            }
+        };
+        let epoch = Self::current_treasury_epoch(&env, limit.epoch_duration_seconds);
+        let usage: TreasuryEpochUsage = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TreasuryEpochUsage(token))
+            .unwrap_or(TreasuryEpochUsage {
+                epoch,
+                amount_withdrawn: 0,
+            });
+        if usage.epoch == epoch {
+            usage
+        } else {
+            TreasuryEpochUsage {
+                epoch,
+                amount_withdrawn: 0,
+            }
+        }
+    }
+
+    /// Returns a treasury withdrawal proposal by ID, if it exists (Issue #880).
+    pub fn get_treasury_withdrawal_proposal(
+        env: Env,
+        proposal_id: u64,
+    ) -> Option<TreasuryWithdrawalProposal> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TreasuryWithdrawal(proposal_id))
+    }
+
+    /// Proposes a treasury withdrawal backed by the proposer's admin signer approval (Issue #880).
+    pub fn propose_treasury_withdrawal(
+        env: Env,
+        signer: Address,
+        token: Address,
+        amount: i128,
+        recipient: Address,
+    ) -> u64 {
+        signer.require_auth();
+        if !Self::is_authorized_signer(&env, &signer) {
+            panic_with_error!(&env, EscrowError::UnauthorizedSigner);
+        }
+        let available = Self::available_treasury_balance(&env, &token);
+        if amount <= 0 || amount > available {
+            panic_with_error!(&env, EscrowError::InsufficientFunds);
+        }
+        let _ = Self::next_treasury_epoch_usage(&env, &token, amount);
+
+        let proposal_id = Self::next_treasury_withdrawal_id(&env);
+        let mut approvals = Vec::new(&env);
+        approvals.push_back(signer.clone());
+        let proposal = TreasuryWithdrawalProposal {
+            id: proposal_id,
+            token: token.clone(),
+            amount,
+            recipient: recipient.clone(),
+            approvals,
+            executed: false,
+        };
+        let key = DataKey::TreasuryWithdrawal(proposal_id);
+        env.storage().persistent().set(&key, &proposal);
+        Self::bump_entry_ttl(&env, &key);
+        env.events().publish(
+            (symbol_short!("treasury"), symbol_short!("proposed")),
+            TreasuryWithdrawalProposedEvent {
+                proposal_id,
+                proposer: signer,
+                token,
+                amount,
+                recipient,
+            },
+        );
+        proposal_id
+    }
+
+    /// Records an additional distinct admin signer approval on a treasury proposal (Issue #880).
+    pub fn approve_treasury_withdrawal(env: Env, signer: Address, proposal_id: u64) -> u32 {
+        signer.require_auth();
+        if !Self::is_authorized_signer(&env, &signer) {
+            panic_with_error!(&env, EscrowError::UnauthorizedSigner);
+        }
+        let key = DataKey::TreasuryWithdrawal(proposal_id);
+        let mut proposal: TreasuryWithdrawalProposal =
+            env.storage().persistent().get(&key).unwrap_or_else(|| {
+                panic_with_error!(&env, EscrowErrorExt::TreasuryProposalNotFound)
+            });
+        if proposal.executed {
+            panic_with_error!(&env, EscrowErrorExt::TreasuryProposalAlreadyExecuted);
+        }
+        if proposal.approvals.iter().any(|approved| approved == signer) {
+            panic_with_error!(&env, EscrowError::AlreadyApproved);
+        }
+        proposal.approvals.push_back(signer.clone());
+        let approvals = proposal.approvals.len();
+        env.storage().persistent().set(&key, &proposal);
+        Self::bump_entry_ttl(&env, &key);
+        env.events().publish(
+            (symbol_short!("treasury"), symbol_short!("approved")),
+            TreasuryWithdrawalApprovedEvent {
+                proposal_id,
+                signer,
+                approvals,
+            },
+        );
+        approvals
+    }
+
+    /// Executes an approved treasury withdrawal without ever touching escrowed player funds (Issue #880).
+    pub fn execute_treasury_withdrawal(env: Env, proposal_id: u64) {
+        let _guard = ReentrancyGuard::new(&env);
+        let key = DataKey::TreasuryWithdrawal(proposal_id);
+        let mut proposal: TreasuryWithdrawalProposal =
+            env.storage().persistent().get(&key).unwrap_or_else(|| {
+                panic_with_error!(&env, EscrowErrorExt::TreasuryProposalNotFound)
+            });
+        if proposal.executed {
+            panic_with_error!(&env, EscrowErrorExt::TreasuryProposalAlreadyExecuted);
+        }
+        let threshold = Self::get_treasury_threshold(env.clone());
+        if proposal.approvals.len() < threshold {
+            panic_with_error!(&env, EscrowErrorExt::TreasuryThresholdNotMet);
+        }
+        let available = Self::available_treasury_balance(&env, &proposal.token);
+        if proposal.amount <= 0 || proposal.amount > available {
+            panic_with_error!(&env, EscrowError::InsufficientFunds);
+        }
+        let epoch_usage = Self::next_treasury_epoch_usage(&env, &proposal.token, proposal.amount);
+
+        proposal.executed = true;
+        env.storage().persistent().set(&key, &proposal);
+        Self::bump_entry_ttl(&env, &key);
+
+        let accrued_key = DataKey::AccruedProtocolFees(proposal.token.clone());
+        let accrued: i128 = env.storage().persistent().get(&accrued_key).unwrap_or(0);
+        if accrued > 0 {
+            let remaining = if proposal.amount >= accrued {
+                0
+            } else {
+                accrued - proposal.amount
+            };
+            env.storage().persistent().set(&accrued_key, &remaining);
+            Self::bump_entry_ttl(&env, &accrued_key);
+        }
+        if let Some(usage) = epoch_usage {
+            Self::record_treasury_epoch_usage(&env, &proposal.token, &usage);
+        }
+
+        Self::transfer_from_contract(&env, &proposal.token, &proposal.recipient, proposal.amount);
+
+        let balance_after =
+            token::Client::new(&env, &proposal.token).balance(&env.current_contract_address());
+        let locked_after = Self::get_locked(&env, &proposal.token);
+        let accrued_after: i128 = env.storage().persistent().get(&accrued_key).unwrap_or(0);
+        let required = checked_add(&env, locked_after, accrued_after);
+        if balance_after < required {
+            panic_with_error!(&env, EscrowError::InvariantViolated);
+        }
+
+        env.events().publish(
+            (symbol_short!("treasury"), symbol_short!("withdrawn")),
+            TreasuryWithdrawnEvent {
+                proposal_id,
+                token: proposal.token,
+                amount: proposal.amount,
+                recipient: proposal.recipient,
+            },
+        );
     }
 
     // -----------------------------------------------------------------------
