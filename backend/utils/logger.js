@@ -8,8 +8,15 @@ const path = require("path");
 
 // Ensure logs directory exists
 const logsDir = path.join(__dirname, "..", "logs");
-if (!fs.existsSync(logsDir)) {
-  fs.mkdirSync(logsDir, { recursive: true });
+let logsDirWritable = false;
+try {
+  if (!fs.existsSync(logsDir)) {
+    fs.mkdirSync(logsDir, { recursive: true });
+  }
+  fs.accessSync(logsDir, fs.constants.W_OK);
+  logsDirWritable = true;
+} catch (_) {
+  logsDirWritable = false;
 }
 
 class StructuredLogger {
@@ -104,13 +111,19 @@ class StructuredLogger {
       console.log(jsonLog);
     }
 
-    // File output for production
-    const logFile = path.join(logsDir, `${logEntry.level}.log`);
-    fs.appendFileSync(logFile, jsonLog + "\n", { encoding: "utf-8" });
+    if (!logsDirWritable) return;
 
-    // Also write to combined log
-    const combinedLogFile = path.join(logsDir, "combined.log");
-    fs.appendFileSync(combinedLogFile, jsonLog + "\n", { encoding: "utf-8" });
+    // File output for production
+    try {
+      const logFile = path.join(logsDir, `${logEntry.level}.log`);
+      fs.appendFileSync(logFile, jsonLog + "\n", { encoding: "utf-8" });
+
+      // Also write to combined log
+      const combinedLogFile = path.join(logsDir, "combined.log");
+      fs.appendFileSync(combinedLogFile, jsonLog + "\n", { encoding: "utf-8" });
+    } catch (_) {
+      logsDirWritable = false;
+    }
   }
 
   /**
@@ -196,11 +209,22 @@ class StructuredLogger {
       res.set("X-Correlation-ID", correlationId);
 
       // Track request metadata
+      let ipHash;
+      if (req.ip) {
+        try {
+          ipHash = require("../services/auditService").hashIp(String(req.ip));
+        } catch (_) {
+          ipHash = undefined;
+        }
+      }
       this.setRequestMetadata({
         method: req.method,
         path: req.path,
-        ip: req.ip,
-        userAgent: req.get("user-agent"),
+        ...(ipHash ? { ipHash } : {}),
+        userAgent:
+          typeof req.get === "function"
+            ? req.get("user-agent")
+            : req.headers?.["user-agent"],
       });
 
       // Log request start

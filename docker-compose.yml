@@ -17,7 +17,7 @@ services:
       test: ["CMD-SHELL", "pg_isready -U chesster_user -d chesster_db"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
   redis:
     image: redis:7-alpine
@@ -32,7 +32,7 @@ services:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 10
 
   backend:
     build:
@@ -44,22 +44,31 @@ services:
       PORT: 3001
       NODE_ENV: development
       CORS_ORIGIN: "http://localhost:3090"
+      AUTH_ALLOWED_ORIGINS: "http://localhost:3090"
       DATABASE_URL: "postgresql://chesster_user:chesster_password@postgres:5432/chesster_db"
+      DIRECT_URL: "postgresql://chesster_user:chesster_password@postgres:5432/chesster_db"
+      DATABASE_SSL: "false"
       REDIS_URL: "redis://redis:6379"
+      JWT_SECRET: "${JWT_SECRET:-compose-smoke-jwt-secret-change-me}"
+      AUDIT_SIGNING_SECRET: "${AUDIT_SIGNING_SECRET:-compose-smoke-audit-secret-change-me}"
+      SOROBAN_RPC_URL: "${SOROBAN_RPC_URL:-https://soroban-testnet.stellar.org}"
+      STELLAR_RPC_URL: "${STELLAR_RPC_URL:-https://soroban-testnet.stellar.org}"
+      STELLAR_NETWORK_PASSPHRASE: "Test SDF Network ; September 2015"
+      RATE_LIMIT_MAX: "10000"
     ports:
       - "3001:3001"
     healthcheck:
       test:
-        [
-          "CMD",
-          "node",
-          "-e",
-          "require('http').get('http://127.0.0.1:3001/health', response => process.exit(response.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))",
-        ]
-      interval: 30s
+        - CMD
+        - node
+        - -e
+        - >-
+          require('http').get('http://127.0.0.1:3001/health', (response) =>
+          process.exit(response.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))
+      interval: 10s
       timeout: 5s
-      start_period: 5s
-      retries: 3
+      start_period: 20s
+      retries: 6
     volumes:
       - ./backend:/app
       - /app/node_modules
@@ -77,8 +86,15 @@ services:
     restart: unless-stopped
     environment:
       VITE_BACKEND_URL: "http://localhost:3001"
+      VITE_CONTRACT_ID: "CA4OPJENMO3ZL2AEJ4IZD4ZQI3TRWK5ES6NTWZUGRUWSTSVYT5H46I4Y"
     ports:
       - "3090:3090"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3090/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      start_period: 15s
+      retries: 6
     volumes:
       - ./frontend:/app
       - /app/node_modules

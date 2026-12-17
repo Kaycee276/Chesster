@@ -945,6 +945,16 @@ pub struct MatchTimeoutClaimedEvent {
     pub claimant: Address,
 }
 
+/// Published when a player raises a dispute on an active match.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeRaisedEvent {
+    pub game_code: String,
+    pub raised_by: Address,
+    pub created_at: u64,
+    pub release_at: u64,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Published when the coordinator records a player's Elo rating.
@@ -6277,16 +6287,31 @@ impl ChessterEscrow {
         }
 
         let created_at = env.ledger().timestamp();
+        let release_at = created_at + DISPUTE_TIMELOCK_SECS;
         let dispute = Dispute {
             game_code: game_code.clone(),
-            raised_by: player,
+            raised_by: player.clone(),
             created_at,
-            release_at: created_at + DISPUTE_TIMELOCK_SECS,
+            release_at,
             status: DisputeStatus::Locked,
         };
 
         env.storage().persistent().set(&key, &dispute);
         Self::bump_entry_ttl(&env, &key);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "v1"),
+                symbol_short!("dispute"),
+                game_code.clone(),
+            ),
+            DisputeRaisedEvent {
+                game_code,
+                raised_by: player,
+                created_at,
+                release_at,
+            },
+        );
     }
 
     /// Retrieves dispute details for a match.
