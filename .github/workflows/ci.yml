@@ -237,6 +237,30 @@ jobs:
       - name: Build & Optimize Contract
         run: make optimize
 
+      - name: Generate WASM SHA-256 Checksum
+        run: |
+          WASM_FILE="target/wasm32-unknown-unknown/release/escrow.optimized.wasm"
+          test -f "$WASM_FILE"
+          (cd "$(dirname "$WASM_FILE")" && sha256sum "$(basename "$WASM_FILE")") > "${WASM_FILE}.sha256"
+          cat "${WASM_FILE}.sha256"
+          CHECKSUM="$(cut -d' ' -f1 "${WASM_FILE}.sha256")"
+          {
+            echo "### Soroban WASM Artifact"
+            echo ""
+            echo "- File: \`escrow.optimized.wasm\`"
+            echo "- SHA-256: \`${CHECKSUM}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Soroban WASM Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: soroban-escrow-wasm
+          path: |
+            contracts/soroban/target/wasm32-unknown-unknown/release/escrow.optimized.wasm
+            contracts/soroban/target/wasm32-unknown-unknown/release/escrow.optimized.wasm.sha256
+          retention-days: 14
+          if-no-files-found: error
+
       - name: Verify WASM Size Budget & Output Metrics
         run: ./scripts/check-wasm-size.sh target/wasm32-unknown-unknown/release/escrow.wasm
 
