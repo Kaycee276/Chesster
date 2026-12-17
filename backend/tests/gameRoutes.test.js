@@ -329,6 +329,58 @@ describe("game and escrow route integration", () => {
     expect(response.body).toMatchObject({ success: true, txHash: "tx1", blockNumber: 12 });
   });
 
+  test.each([
+    [{ winner: "draw" }, /gameCode/],
+    [{ gameCode: "", winner: "draw" }, /gameCode/],
+    [{ gameCode: "BAD CODE!", winner: "draw" }, /gameCode/],
+    [{ gameCode: "A".repeat(33), winner: "draw" }, /gameCode/],
+  ])("POST /api/escrow/resolve rejects invalid gameCode payload %j", async (body, pattern) => {
+    const response = await request(app).post("/api/escrow/resolve").send(body);
+
+    expect(response.status).toBe(400);
+    expect(response.body.success).toBe(false);
+    expect(response.body.error).toMatch(pattern);
+    expect(response.body.details.length).toBeGreaterThan(0);
+    expect(escrowService.resolveMatch).not.toHaveBeenCalled();
+  });
+
+  test.each(["not-an-address", "GBELXTVUSO745", "gbelxtvuso745sbil6oine3fr3yb4btxkol5by7lk6gc5aoqjczovmbx"])(
+    "POST /api/escrow/resolve rejects invalid winner %s",
+    async (winner) => {
+      const response = await request(app)
+        .post("/api/escrow/resolve")
+        .send({ gameCode: "ABCD12", winner });
+
+      expect(response.status).toBe(400);
+      expect(response.body.success).toBe(false);
+      expect(response.body.error).toMatch(/winner/);
+      expect(escrowService.resolveMatch).not.toHaveBeenCalled();
+    }
+  );
+
+  test("POST /api/escrow/resolve accepts a Stellar winner address", async () => {
+    const winner = "GBELXTVUSO745SBIL6OINE3FR3YB4BTXKOL5BY7LK6GC5AOQJCZOVMBX";
+    escrowService.resolveMatch.mockResolvedValue({ hash: "tx2", blockNumber: 13 });
+
+    const response = await request(app)
+      .post("/api/escrow/resolve")
+      .send({ gameCode: "  ABCD12  ", winner });
+
+    expect(response.status).toBe(200);
+    expect(escrowService.resolveMatch).toHaveBeenCalledWith("ABCD12", winner);
+  });
+
+  test.each([null, ""])("POST /api/escrow/resolve maps %p to the contract draw address", async (winner) => {
+    escrowService.resolveMatch.mockResolvedValue({ hash: "tx3", blockNumber: 14 });
+
+    const response = await request(app)
+      .post("/api/escrow/resolve")
+      .send({ gameCode: "ABCD12", winner });
+
+    expect(response.status).toBe(200);
+    expect(escrowService.resolveMatch).toHaveBeenCalledWith("ABCD12", "GDRAW");
+  });
+
   test("POST /api/games enforces rate limiting after 5 match creations per IP (Issue #151)", async () => {
     const game = { game_code: "RATE12", status: "waiting", current_turn: "white" };
     gameModel.createGame.mockResolvedValue(game);

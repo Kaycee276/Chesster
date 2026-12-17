@@ -17,6 +17,133 @@ function escapePgnTag(value) {
 	return String(value).replace(/[\x00-\x1f\x7f]/g, " ").replaceAll("\\", "\\\\").replaceAll('"', '\\"');
 }
 
+const STANDARD_VARIANT_NAMES = new Set(["standard", "chess", "classical", "standard_chess"]);
+const VARIANT_TAG_NAMES = {
+	chess960: "Chess960",
+	chess_960: "Chess960",
+	fischer_random: "Chess960",
+	fischerrandom: "Chess960",
+	king_of_the_hill: "King of the Hill",
+	kingofthehill: "King of the Hill",
+	three_check: "Three-check",
+	threecheck: "Three-check",
+	three_check_chess: "Three-check",
+	blindfold: "Blindfold",
+	fog_of_war: "Fog of War",
+	fogofwar: "Fog of War",
+};
+
+/** PGN TimeControl tag: "base+increment" in seconds, "-" when untimed. */
+function formatTimeControlTag(seconds, increment = 0) {
+	const base = Number(seconds);
+	if (!Number.isFinite(base) || base <= 0) return "-";
+	const inc = Number(increment);
+	return `${base}+${Number.isFinite(inc) && inc >= 0 ? inc : 0}`;
+}
+
+/** PGN Variant tag for non-standard games; null means standard chess. */
+function formatVariantTag(variant) {
+	if (variant === null || variant === undefined) return null;
+	const raw = String(variant).trim();
+	if (!raw) return null;
+	const key = raw.toLowerCase().replace(/[\s-]+/g, "_");
+	if (STANDARD_VARIANT_NAMES.has(key)) return null;
+	return VARIANT_TAG_NAMES[key] || raw;
+}
+
+function formatEloTag(value) {
+	if (value === null || value === undefined || value === "") return "?";
+	const rating = Number(value);
+	return Number.isFinite(rating) ? String(rating) : "?";
+}
+
+/** Maps Chesster end reasons onto the PGN standard Termination values. */
+function formatTerminationTag(game = {}) {
+	if (game.status && game.status !== "finished" && game.status !== "completed") return "unterminated";
+	const reason = String(game.end_reason || game.endReason || "").toLowerCase();
+	if (["time", "timeout", "flag", "flag_fall", "time_forfeit"].includes(reason)) return "time forfeit";
+	if (["disconnect", "abandonment", "abandoned"].includes(reason)) return "abandoned";
+	return "normal";
+}
+
+function getTimeControlValue(game = {}) {
+	const raw = game.timeControl ?? game.time_control;
+	if (typeof raw === "string") {
+		const trimmed = raw.trim();
+		if (/^\d+\+\d+$/.test(trimmed)) return trimmed;
+		if (/^\d+$/.test(trimmed) && game.time_control_seconds === undefined && game.timeControlSeconds === undefined) {
+			return formatTimeControlTag(trimmed, game.time_increment_seconds ?? game.timeIncrementSeconds ?? 0);
+		}
+	}
+	const base = game.time_control_seconds ?? game.timeControlSeconds
+		?? (typeof raw === "number" ? raw : raw?.base ?? raw?.initial);
+	const increment = game.time_increment_seconds ?? game.timeIncrementSeconds
+		?? (raw && typeof raw === "object" ? raw.increment : 0);
+	return formatTimeControlTag(base, increment ?? 0);
+}
+
+function pickPlayerRating(game, color, ratings) {
+	const capital = color === "white" ? "White" : "Black";
+	const playerRecord = game[`${color}Player`] || game.players?.[color] || game[`player_${color}`];
+	const player = playerRecord && typeof playerRecord === "object" ? playerRecord : null;
+	const candidates = [
+		ratings?.[color],
+		ratings?.[capital],
+		ratings?.[`${color}Elo`],
+		ratings?.[`${color}_elo`],
+		game.ratings?.[color],
+		game.ratings?.[capital],
+		game.playerRatings?.[color],
+		game.playerRatings?.[capital],
+		game[`${color}_elo`],
+		game[`${color}Elo`],
+		game[`player_${color}_elo`],
+		game[`player_${color}_rating`],
+		game[`player_${color}_elo_rating`],
+		player ? player.elo_rating ?? player.eloRating ?? player.rating ?? player.elo : null,
+	];
+	for (const candidate of candidates) {
+		if (candidate === null || candidate === undefined || candidate === "") continue;
+		const rating = Number(candidate);
+		if (Number.isFinite(rating)) return rating;
+	}
+	return null;
+}
+
+function getPgnRatings(game = {}, ratings = {}) {
+	return {
+		white: pickPlayerRating(game, "white", ratings),
+		black: pickPlayerRating(game, "black", ratings),
+	};
+}
+
+/** Supplemental PGN headers: Elo, clock, variant and termination metadata. */
+function buildSupplementalPgnTags(game = {}, { ratings = {}, timeControl, termination, variant } = {}) {
+	const elo = getPgnRatings(game, ratings);
+	const tags = [
+		["WhiteElo", formatEloTag(elo.white)],
+		["BlackElo", formatEloTag(elo.black)],
+	];
+	const clock = timeControl === undefined ? getTimeControlValue(game) : String(timeControl || "-");
+	tags.push(["TimeControl", clock]);
+	const variantTag = formatVariantTag(
+		variant ?? game.variant ?? game.variantName ?? game.chessVariant ?? game.gameType ?? game.game_type
+	);
+	if (variantTag) tags.push(["Variant", variantTag]);
+	tags.push(["Termination", termination ?? formatTerminationTag(game)]);
+	return tags;
+}
+
+function formatPgnHeaders(game = {}, options = {}) {
+	const headers = [
+		...Object.entries(getSevenTagRoster(game)),
+		...buildSupplementalPgnTags(game, options),
+	];
+	if (options.annotator) headers.push(["Annotator", options.annotator]);
+	for (const [name, value] of Object.entries(options.extraTags || {})) headers.push([name, value]);
+	return headers.map(([name, value]) => `[${name} "${escapePgnTag(value)}"]`).join("\n");
+}
+
 function isValidPgnDate(value) {
 	if (!/^\d{4}\.\d{2}\.\d{2}$/.test(value)) return false;
 	const iso = value.replaceAll(".", "-");
@@ -290,6 +417,14 @@ function getPgnDownloadHeaders(game = {}) {
 module.exports = {
 	STR_TAGS,
 	escapePgnTag,
+	formatTimeControlTag,
+	getTimeControlValue,
+	formatVariantTag,
+	formatTerminationTag,
+	pgnTermination: formatTerminationTag,
+	getPgnRatings,
+	buildSupplementalPgnTags,
+	formatPgnHeaders,
 	getSevenTagRoster,
 	formatSevenTagRoster,
 	validateSevenTagRoster,

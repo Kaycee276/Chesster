@@ -909,12 +909,16 @@ class ChessEngine {
    * `evaluationCp`/`centipawns`; missing telemetry is intentionally omitted.
    */
   generateRichPgn(moves = [], metadata = {}) {
-    const { getSevenTagRoster, escapePgnTag } = require("./pgnService");
-    const headers = {
-      ...getSevenTagRoster(metadata),
-      TimeControl: metadata.timeControl || "-",
-      Termination: metadata.termination || "normal",
-    };
+    const { getSevenTagRoster, escapePgnTag, buildSupplementalPgnTags } = require("./pgnService");
+    const headers = { ...getSevenTagRoster(metadata) };
+    for (const [name, value] of buildSupplementalPgnTags(metadata, {
+      ratings: metadata.ratings || {},
+      timeControl: metadata.timeControl,
+      termination: metadata.termination,
+      variant: metadata.variant,
+    })) {
+      headers[name] = value;
+    }
     const tagText = Object.entries(headers)
       .map(([name, value]) => `[${name} "${escapePgnTag(value)}"]`)
       .join("\n");

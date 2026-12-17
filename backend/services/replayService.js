@@ -1,6 +1,12 @@
 const { restoreArchivedMoves } = require("./moveArchive");
 const chessEngine = require("./chessEngine");
-const { getSevenTagRoster, escapePgnTag } = require("./pgnService");
+const {
+	getSevenTagRoster,
+	escapePgnTag,
+	buildSupplementalPgnTags,
+	getTimeControlValue,
+	formatTerminationTag,
+} = require("./pgnService");
 const { boardToFEN } = require("./botService");
 
 /**
@@ -179,19 +185,12 @@ function formatEvalComment(move = {}) {
 
 /** PGN TimeControl tag: "base+increment" in seconds, "-" when untimed. */
 function formatTimeControl(game = {}) {
-	const base = Number(game.time_control_seconds);
-	if (!Number.isFinite(base) || base <= 0) return "-";
-	const increment = Number(game.time_increment_seconds) || 0;
-	return `${base}+${increment}`;
+	return getTimeControlValue(game);
 }
 
 /** Maps Chesster end reasons onto the PGN standard Termination values. */
 function pgnTermination(game = {}) {
-	if (game.status && game.status !== "finished" && game.status !== "completed") return "unterminated";
-	const reason = String(game.end_reason || "").toLowerCase();
-	if (["time", "timeout", "flag", "flag_fall", "time_forfeit"].includes(reason)) return "time forfeit";
-	if (["disconnect", "abandonment", "abandoned"].includes(reason)) return "abandoned";
-	return "normal";
+	return formatTerminationTag(game);
 }
 
 function isOwnPiece(piece, color) {
@@ -262,7 +261,7 @@ function moveToSan(board, move, after) {
  * @param {string} [options.event] - Event tag override
  * @param {string} [options.round] - Round tag override
  */
-function formatPgn(game, moves = [], { ratings = {}, event, round } = {}) {
+function formatPgn(game, moves = [], { ratings = {}, event, round, timeControl, termination, variant } = {}) {
 	const ordered = [...restoreArchivedMoves(game, moves)].sort((a, b) => a.move_number - b.move_number);
 	const frames = buildReplayFrames(game, ordered);
 	const clockEnabled = Number(game.time_control_seconds) > 0;
@@ -271,10 +270,12 @@ function formatPgn(game, moves = [], { ratings = {}, event, round } = {}) {
 
 	const headers = [
 		...Object.entries(roster),
-		["WhiteElo", Number.isFinite(ratings.white) ? ratings.white : "?"],
-		["BlackElo", Number.isFinite(ratings.black) ? ratings.black : "?"],
-		["TimeControl", formatTimeControl(game)],
-		["Termination", pgnTermination(game)],
+		...buildSupplementalPgnTags(game, {
+			ratings,
+			timeControl: timeControl ?? formatTimeControl(game),
+			termination: termination ?? pgnTermination(game),
+			variant,
+		}),
 		["Annotator", PGN_ANNOTATOR],
 	];
 	const txId = game.escrow_tx_hash || game.escrow_resolve_tx;
@@ -422,7 +423,8 @@ async function generateTournamentPgnArchive(tournamentId, db = require("../confi
 			black: game.player_black_address || match.player_black || match.player_two || "?",
 			result,
 			createdAt: game.created_at,
-			timeControl: game.time_control_seconds ? String(game.time_control_seconds) : "-",
+			timeControl: formatTimeControl(game),
+			variant: game.variant,
 		}));
 	}
 	return games.join("\n\n");

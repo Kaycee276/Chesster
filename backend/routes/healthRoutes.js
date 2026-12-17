@@ -14,6 +14,53 @@ const { Keypair, rpc, Networks } = require("@stellar/stellar-sdk");
 const RPC_URL = process.env.STELLAR_RPC_URL || "https://soroban-testnet.stellar.org";
 const NETWORK_PASSPHRASE = process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET;
 
+const MATCHMAKING_QUEUE_STREAM = "stream:matchmaking:queue";
+const MATCHMAKING_CONSUMER_GROUP = "group:matchmakers";
+const MATCHMAKING_DEAD_LETTER_STREAM = "stream:matchmaking:dead-letter";
+
+function emptyMatchmakingMetrics() {
+  return { queueDepth: null, pendingCount: null, deadLetterCount: null };
+}
+
+function toMetricCount(value, fallback = 0) {
+  if (value === null || value === undefined || value === "") return fallback;
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric : fallback;
+}
+
+function extractPendingCount(summary) {
+  if (Array.isArray(summary)) return toMetricCount(summary[0]);
+  if (summary && typeof summary === "object") {
+    return toMetricCount(summary.pending ?? summary.count ?? summary.total);
+  }
+  return toMetricCount(summary);
+}
+
+async function getMatchmakingStreamMetrics() {
+  if (!process.env.REDIS_URL) return emptyMatchmakingMetrics();
+
+  try {
+    const redis = await redisConfig.getRedisConnection(2000);
+    if (!redis) return emptyMatchmakingMetrics();
+
+    const [queueDepth, deadLetterCount, pendingSummary] = await Promise.all([
+      Promise.resolve().then(() => redis.xlen(MATCHMAKING_QUEUE_STREAM)).catch(() => 0),
+      Promise.resolve().then(() => redis.xlen(MATCHMAKING_DEAD_LETTER_STREAM)).catch(() => 0),
+      Promise.resolve()
+        .then(() => redis.xpending(MATCHMAKING_QUEUE_STREAM, MATCHMAKING_CONSUMER_GROUP))
+        .catch(() => [0]),
+    ]);
+
+    return {
+      queueDepth: toMetricCount(queueDepth),
+      pendingCount: extractPendingCount(pendingSummary),
+      deadLetterCount: toMetricCount(deadLetterCount),
+    };
+  } catch {
+    return emptyMatchmakingMetrics();
+  }
+}
+
 /**
  * Verify Neon PostgreSQL database connectivity
  * @returns {object} Database health status
@@ -202,10 +249,11 @@ router.get(["/health/readiness", "/readiness"], async (req, res) => {
 router.get(["/health/detailed", "/detailed"], async (req, res) => {
   try {
     const startTime = Date.now();
-    const [databaseHealth, redisHealth, stellarRpcHealth] = await Promise.all([
+    const [databaseHealth, redisHealth, stellarRpcHealth, matchmaking] = await Promise.all([
       checkDbHealth({ timeoutMs: 2000 }),
       checkRedisHealth(2000),
       checkStellarRpcHealth(),
+      getMatchmakingStreamMetrics(),
     ]);
 
     const overallHealth =
@@ -226,6 +274,7 @@ router.get(["/health/detailed", "/detailed"], async (req, res) => {
         redis: redisHealth,
         stellarRpc: stellarRpcHealth,
       },
+      matchmaking,
       durationMs: Date.now() - startTime,
     });
   } catch (error) {
