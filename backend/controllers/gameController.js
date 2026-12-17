@@ -83,6 +83,69 @@ class GameController {
 		leaderboardService.syncPlayerStats(game).catch(() => {});
 	}
 
+	/** Build the public lobby payload emitted over HTTP and Socket.IO. */
+	_buildOpenChallenge(game, profile = null) {
+		const wagerAmount = Number(game?.wager_amount) || 0;
+		const creatorElo = Number(profile?.elo_rating);
+		return {
+			gameCode: game.game_code,
+			creatorAddress: game.player_white_address || null,
+			creatorUsername: profile?.username || null,
+			creatorElo: Number.isFinite(creatorElo) && creatorElo > 0 ? creatorElo : 1200,
+			timeControlSeconds: Number(game.time_control_seconds) || 600,
+			timeIncrementSeconds: Number(game.time_increment_seconds) || 0,
+			variant: game.variant || game.game_type || "standard",
+			wagerAmount,
+			tokenAddress: game.token_address || null,
+			tokenSymbol:
+				typeof analyticsService.resolveAssetSymbol === "function"
+					? analyticsService.resolveAssetSymbol(game.token_address)
+					: game.token_address ? "TOKEN" : "XLM",
+			createdAt: game.created_at || new Date().toISOString(),
+		};
+	}
+
+	_emitLobbyEvent(io, event, payload) {
+		if (!io || typeof io.to !== "function") return;
+		io.to("lobby:feed").emit(event, payload);
+	}
+
+	async _profileMapForGames(games) {
+		const addresses = [...new Set((games || []).map((game) => game?.player_white_address).filter(Boolean))];
+		if (addresses.length === 0 || typeof userModel.getLobbyProfiles !== "function") {
+			return new Map();
+		}
+		try {
+			const profiles = await userModel.getLobbyProfiles(addresses);
+			return profiles instanceof Map ? profiles : new Map(Object.entries(profiles || {}));
+		} catch (error) {
+			console.warn("[Lobby] Could not load creator profiles:", error.message);
+			return new Map();
+		}
+	}
+
+	_emitChallengeCreated(io, game) {
+		const challenge = this._buildOpenChallenge(game);
+		this._emitLobbyEvent(io, "lobby:challenge_created", challenge);
+
+		// A live Socket.IO server can enrich the event with the creator's
+		// display name and rating without delaying the REST response.
+		if (io?.sockets && (game?.player_white_address || game?.token_address)) {
+			this._profileMapForGames([game])
+				.then((profiles) => {
+					const profile = profiles.get(game.player_white_address);
+					if (profile && (profile.username || profile.elo_rating)) {
+						this._emitLobbyEvent(
+							io,
+							"lobby:challenge_created",
+							this._buildOpenChallenge(game, profile),
+						);
+					}
+				})
+				.catch(() => {});
+		}
+	}
+
 	async createGame(req, res) {
 		try {
 			const {
@@ -104,6 +167,9 @@ class GameController {
 				timeControlPreset || null,
 				timeIncrementSeconds || 0,
 			);
+			if (game?.status === "waiting") {
+				this._emitChallengeCreated(req.app.get("io"), game);
+			}
 			res.status(201).json({ success: true, data: game });
 		} catch (error) {
 			res.status(500).json({ success: false, error: error.message });
@@ -141,10 +207,20 @@ class GameController {
 
 			const io = req.app.get("io");
 			io.to(gameCode).emit("game-update", { ...game, clock });
+			if (game.status === "active") {
+				this._emitLobbyEvent(io, "lobby:challenge_removed", {
+					gameCode,
+					reason: "matched",
+				});
+				this._emitLobbyEvent(io, "lobby:challenge_matched", {
+					gameCode,
+					matchedBy: playerAddress || null,
+				});
+			}
 
 			res.json({ success: true, data: { ...game, clock } });
 		} catch (error) {
-			res.status(400).json({ success: false, error: error.message });
+			res.status(error.statusCode || 400).json({ success: false, error: error.message });
 		}
 	}
 
@@ -162,9 +238,31 @@ class GameController {
 	async getPendingGames(req, res) {
 		try {
 			const games = await gameModel.getPendingGames();
-			res.json({ success: true, data: games });
+			const profiles = await this._profileMapForGames(games);
+			res.json({
+				success: true,
+				data: games.map((game) =>
+					this._buildOpenChallenge(game, profiles.get(game.player_white_address))
+				),
+			});
 		} catch (error) {
 			res.status(500).json({ success: false, error: error.message });
+		}
+	}
+
+	async cancelPendingGame(req, res) {
+		try {
+			const { gameCode } = req.params;
+			const { playerAddress } = req.body || {};
+			const game = await gameModel.cancelPendingGame(gameCode, playerAddress);
+			this._emitLobbyEvent(req.app.get("io"), "lobby:challenge_removed", {
+				gameCode,
+				reason: "cancelled",
+			});
+			res.json({ success: true, data: game });
+		} catch (error) {
+			const status = error.statusCode || (error.message === "Game not found" ? 404 : 400);
+			res.status(status).json({ success: false, error: error.message });
 		}
 	}
 

@@ -13,6 +13,20 @@ function waitFor(socket, event, timeout = 5000) {
   });
 }
 
+function joinGame(socket, payload) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`join-game acknowledgement not received within 5000ms`)),
+      5000
+    );
+    socket.emit("join-game", payload, (ack) => {
+      clearTimeout(timer);
+      if (ack?.error) reject(new Error(ack.error));
+      else resolve(ack);
+    });
+  });
+}
+
 async function createSocketHarness() {
   const httpServer = http.createServer();
   const io = new Server(httpServer, { cors: { origin: "*" } });
@@ -124,8 +138,7 @@ describe("Spectator Chat (Issue #304)", () => {
 
       await Promise.all([waitFor(spectator1, "connect"), waitFor(spectator2, "connect")]);
 
-      spectator1.emit("join-game", "GAME1");
-      spectator2.emit("join-game", "GAME1");
+      await Promise.all([joinGame(spectator1, "GAME1"), joinGame(spectator2, "GAME1")]);
 
       const msg1 = waitFor(spectator1, "new_spectator_message");
       const msg2 = waitFor(spectator2, "new_spectator_message");
@@ -152,8 +165,10 @@ describe("Spectator Chat (Issue #304)", () => {
 
       await Promise.all([waitFor(player, "connect"), waitFor(spectator, "connect")]);
 
-      player.emit("join-game", { gameCode: "GAME1", playerColor: "white" });
-      spectator.emit("join-game", "GAME1");
+      await Promise.all([
+        joinGame(player, { gameCode: "GAME1", playerColor: "white" }),
+        joinGame(spectator, "GAME1"),
+      ]);
 
       // Player should NOT receive new_spectator_message events
       const playerReceivesSpectatorMsg = new Promise((resolve) => {
@@ -178,8 +193,10 @@ describe("Spectator Chat (Issue #304)", () => {
 
       await Promise.all([waitFor(player, "connect"), waitFor(spectator, "connect")]);
 
-      player.emit("join-game", { gameCode: "GAME1", playerColor: "white" });
-      spectator.emit("join-game", "GAME1");
+      await Promise.all([
+        joinGame(player, { gameCode: "GAME1", playerColor: "white" }),
+        joinGame(spectator, "GAME1"),
+      ]);
 
       // Spectator should NOT receive chat-message events (player room broadcasts)
       const spectatorReceivesPlayerMsg = new Promise((resolve) => {
@@ -210,9 +227,9 @@ describe("Spectator Chat (Issue #304)", () => {
       ]);
 
       await Promise.all([
-        new Promise((res) => spec1_g1.emit("join-game", "GAME1", res)),
-        new Promise((res) => spec2_g1.emit("join-game", "GAME1", res)),
-        new Promise((res) => spec1_g2.emit("join-game", "GAME2", res)),
+        joinGame(spec1_g1, "GAME1"),
+        joinGame(spec2_g1, "GAME1"),
+        joinGame(spec1_g2, "GAME2"),
       ]);
 
       const msg1g1 = waitFor(spec1_g1, "new_spectator_message");
@@ -241,7 +258,7 @@ describe("Spectator Chat (Issue #304)", () => {
       clients.push(spectator);
 
       await waitFor(spectator, "connect");
-      spectator.emit("join-game", "GAME1");
+      await joinGame(spectator, "GAME1");
 
       // First message succeeds
       const msg1 = waitFor(spectator, "new_spectator_message");
@@ -265,7 +282,7 @@ describe("Spectator Chat (Issue #304)", () => {
       clients.push(spectator);
 
       await waitFor(spectator, "connect");
-      spectator.emit("join-game", "GAME1");
+      await joinGame(spectator, "GAME1");
 
       // First message
       const msg1 = waitFor(spectator, "new_spectator_message");
@@ -293,7 +310,7 @@ describe("Spectator Chat (Issue #304)", () => {
       clients.push(spectator);
 
       await waitFor(spectator, "connect");
-      spectator.emit("join-game", "GAME1");
+      await joinGame(spectator, "GAME1");
 
       const msg = waitFor(spectator, "new_spectator_message");
       spectator.emit("spectator_message", { gameCode: "GAME1", message: "This is a fuck move" });
@@ -310,7 +327,7 @@ describe("Spectator Chat (Issue #304)", () => {
       clients.push(spectator);
 
       await waitFor(spectator, "connect");
-      spectator.emit("join-game", "GAME1");
+      await joinGame(spectator, "GAME1");
 
       const shouldReceiveError = new Promise((resolve) => {
         spectator.once("chat_error", () => resolve(true));
@@ -343,7 +360,7 @@ describe("Spectator Chat (Issue #304)", () => {
       clients.push(spectator);
 
       await waitFor(spectator, "connect");
-      spectator.emit("join-game", "GAME1");
+      await joinGame(spectator, "GAME1");
 
       const msg = waitFor(spectator, "new_spectator_message");
       spectator.emit("spectator_message", {
@@ -391,8 +408,10 @@ describe("Spectator Chat (Issue #304)", () => {
 
       await Promise.all([waitFor(player, "connect"), waitFor(spectator, "connect")]);
 
-      player.emit("join-game", { gameCode: "GAME1", playerColor: "white" });
-      spectator.emit("join-game", "GAME1");
+      await Promise.all([
+        joinGame(player, { gameCode: "GAME1", playerColor: "white" }),
+        joinGame(spectator, "GAME1"),
+      ]);
 
       const playerReceivedOwnMsg = waitFor(player, "chat-message");
       const spectatorShouldNotReceive = new Promise((resolve) => {
@@ -419,7 +438,7 @@ describe("Spectator Chat (Issue #304)", () => {
       clients.push(spectator);
 
       await waitFor(spectator, "connect");
-      spectator.emit("join-game", "GAME1");
+      await joinGame(spectator, "GAME1");
 
       // Only spectators in spectator_chat:GAME1 should receive this
       const msg = waitFor(spectator, "new_spectator_message");
@@ -434,7 +453,7 @@ describe("Spectator Chat (Issue #304)", () => {
       clients.push(player);
 
       await waitFor(player, "connect");
-      player.emit("join-game", { gameCode: "GAME1", playerColor: "white" });
+      await joinGame(player, { gameCode: "GAME1", playerColor: "white" });
 
       // Player should not receive spectator messages
       const shouldNotReceive = new Promise((resolve) => {

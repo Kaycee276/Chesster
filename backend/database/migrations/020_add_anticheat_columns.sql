@@ -15,7 +15,9 @@ ALTER TABLE games
 CREATE TABLE IF NOT EXISTS player_flags (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   player_address VARCHAR(255) NOT NULL,
-  game_id UUID NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+  -- games is partitioned by created_at since migration 012, so referential
+  -- integrity is enforced at the application layer rather than with a FK.
+  game_id UUID NOT NULL,
   anomaly_score NUMERIC(5, 4) NOT NULL CHECK (anomaly_score BETWEEN 0 AND 1),
   reasons JSONB NOT NULL DEFAULT '[]',
   status VARCHAR(20) NOT NULL DEFAULT 'pending'

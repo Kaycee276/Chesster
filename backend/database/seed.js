@@ -329,6 +329,7 @@ async function ensurePlayers() {
       .from("users")
       .insert({
         wallet_address: walletAddress,
+        referral_code: `SEED${String(i + 1).padStart(4, "0")}`,
         username: p.username,
         bio: p.bio,
         country: p.country,
@@ -360,6 +361,7 @@ async function upsertGame(game, players) {
   const blackIdx = game.black != null ? game.black : 1;
   const whitePlayer = players[whiteIdx] || players[0];
   const blackPlayer = players[blackIdx] || players[1];
+  const wagerAmount = game.wager != null ? game.wager : game.wager_amount;
 
   const payload = {
     game_code: game.code || game.game_code,
@@ -368,16 +370,12 @@ async function upsertGame(game, players) {
     board_state: game.board_state || INITIAL_BOARD,
     current_turn: game.current_turn || "white",
     status: game.status || (game.wager != null ? "completed" : "waiting"),
-    wager_amount: game.wager != null ? game.wager : game.wager_amount,
+    wager_amount: wagerAmount,
     time_control_preset: game.preset || game.time_control_preset || "rapid",
     time_control_seconds: game.time_control_seconds || 600,
     time_increment_seconds: game.time_increment_seconds || 0,
     pgn: game.pgn || null,
-    is_draw: game.is_draw || false,
-    draw_reason: game.draw_reason || null,
-    end_reason: game.end_reason || null,
     game_started_at: game.game_started_at || null,
-    ended_at: game.ended_at || null,
   };
 
   if (game.status === "completed" || game.winner) {
@@ -388,7 +386,7 @@ async function upsertGame(game, players) {
     payload.player_white = true;
     payload.player_black = true;
     payload.move_count = game.move_count || 5;
-    payload.escrow_status = game.wager != null ? { state: "resolved" } : game.escrow_status || null;
+    payload.escrow_status = wagerAmount != null ? { state: "resolved" } : null;
   } else {
     payload.player_white_address = whitePlayer.wallet_address;
     payload.player_white = true;

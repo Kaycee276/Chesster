@@ -10,6 +10,7 @@ import { MemoryRouter } from "react-router-dom";
 import AnalysisPage from "./AnalysisPage";
 import { useToastStore } from "../store/toastStore";
 import { useStockfishEvaluation } from "../hooks/useStockfishEvaluation";
+import { INITIAL_FEN } from "../utils/variationTree";
 
 vi.mock("../hooks/useStockfishEvaluation", () => ({
 	useStockfishEvaluation: vi.fn(() => ({ status: "ready", evaluation: null, variations: [] })),
@@ -240,4 +241,182 @@ describe("AnalysisPage PGN drag-and-drop (#318)", () => {
 		expect(saved.hashSizeMb).toBe(64);
 		expect(saved.targetDepth).toBeGreaterThanOrEqual(18);
 	});
+});
+
+describe("AnalysisPage variation tree (#847)", () => {
+	async function loadSingleGame() {
+		renderPage();
+		fireEvent.click(screen.getByRole("button", { name: /paste pgn/i }));
+		fireEvent.change(screen.getByPlaceholderText(/1\. e4 e5/), {
+			target: { value: SINGLE_GAME },
+		});
+		fireEvent.click(screen.getByRole("button", { name: /^import$/i }));
+		await screen.findByText(/Alice vs Bob · 1-0/);
+	}
+
+	function moveButton(label: string) {
+		return screen.getByRole("button", { name: `View move ${label}` });
+	}
+
+	function moveNode(label: string) {
+		return moveButton(label).closest("[data-mainline]") as HTMLElement;
+	}
+
+	function latestEngineFen() {
+		return vi.mocked(useStockfishEvaluation).mock.calls.at(-1)?.[0] ?? "";
+	}
+
+	it("creates a selectable variation from a historical node without changing the main line", async () => {
+		await loadSingleGame();
+
+		fireEvent.click(moveButton("1. e4"));
+		fireEvent.click(screen.getByTestId("analysis-square-c7"));
+		fireEvent.click(screen.getByTestId("analysis-square-c5"));
+
+		const variation = await screen.findByRole("button", { name: "View move 1... c5" });
+		expect(moveNode("1... c5")).toHaveAttribute("data-mainline", "false");
+
+		await waitFor(() =>
+			expect(latestEngineFen().split(" ").slice(0, 2).join(" ")).toBe(
+				"rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w",
+			),
+		);
+
+		// The original main line remains intact beside the new branch.
+		expect(moveButton("1... e5")).toBeInTheDocument();
+		expect(moveButton("5. O-O")).toBeInTheDocument();
+
+		// Selecting an earlier mainline node updates the engine request again.
+		fireEvent.click(moveButton("1. e4"));
+		await waitFor(() =>
+			expect(latestEngineFen().split(" ").slice(0, 2).join(" ")).toBe(
+				"rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b",
+			),
+		);
+
+		fireEvent.click(variation);
+		await waitFor(() =>
+			expect(latestEngineFen().split(" ").slice(0, 2).join(" ")).toBe(
+				"rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w",
+			),
+		);
+
+		// Variations can be collapsed and expanded without affecting selection.
+		fireEvent.click(screen.getByRole("button", { name: "Collapse variation starting c5" }));
+		expect(
+			screen.queryByRole("button", { name: "View move 1... c5" }),
+		).not.toBeInTheDocument();
+		fireEvent.click(screen.getByRole("button", { name: "Expand variation starting c5" }));
+		expect(moveButton("1... c5")).toBeInTheDocument();
+	}, 15000);
+
+	it("navigates with arrow keys and cycles sibling variations", async () => {
+		await loadSingleGame();
+
+		fireEvent.click(moveButton("1. e4"));
+		fireEvent.click(screen.getByTestId("analysis-square-c7"));
+		fireEvent.click(screen.getByTestId("analysis-square-c5"));
+		await screen.findByRole("button", { name: "View move 1... c5" });
+
+		const activeLabel = () =>
+			document.querySelector('[aria-current="true"]')?.getAttribute("aria-label");
+
+		await waitFor(() => expect(activeLabel()).toBe("View move 1... c5"));
+
+		fireEvent.keyDown(window, { key: "ArrowLeft" });
+		await waitFor(() => expect(activeLabel()).toBe("View move 1. e4"));
+
+		fireEvent.keyDown(window, { key: "ArrowRight" });
+		await waitFor(() => expect(activeLabel()).toBe("View move 1... e5"));
+
+		fireEvent.keyDown(window, { key: "ArrowDown" });
+		await waitFor(() => expect(activeLabel()).toBe("View move 1... c5"));
+		expect(latestEngineFen()).toContain("2p5/4P3");
+
+		fireEvent.keyDown(window, { key: "ArrowUp" });
+		await waitFor(() => expect(activeLabel()).toBe("View move 1... e5"));
+
+		fireEvent.keyDown(window, { key: "End" });
+		await waitFor(() => expect(activeLabel()).toBe("View move 5. O-O"));
+
+		fireEvent.keyDown(window, { key: "Home" });
+		await waitFor(() => expect(latestEngineFen()).toBe(INITIAL_FEN));
+	}, 15000);
+
+	it("promotes a variation to the main line and exports full tree PGN", async () => {
+		const writeText = vi.fn().mockResolvedValue(undefined);
+		Object.defineProperty(navigator, "clipboard", {
+			value: { writeText },
+			configurable: true,
+		});
+
+		await loadSingleGame();
+
+		fireEvent.click(moveButton("1. e4"));
+		fireEvent.click(screen.getByTestId("analysis-square-c7"));
+		fireEvent.click(screen.getByTestId("analysis-square-c5"));
+		await screen.findByRole("button", { name: "View move 1... c5" });
+
+		fireEvent.click(screen.getByRole("button", { name: "Move actions for c5" }));
+		fireEvent.click(screen.getByRole("menuitem", { name: /promote to mainline/i }));
+
+		await waitFor(() => {
+			expect(moveNode("1... c5")).toHaveAttribute("data-mainline", "true");
+			expect(moveNode("1... e5")).toHaveAttribute("data-mainline", "false");
+		});
+
+		fireEvent.click(screen.getByRole("button", { name: /copy pgn to clipboard/i }));
+		await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+
+		const exported = writeText.mock.calls[0][0] as string;
+		expect(exported).toContain("1. e4 c5");
+		expect(exported).toContain(
+			"(1... e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O)",
+		);
+		expect(exported).toContain("1-0");
+	}, 15000);
+
+	it("deletes only variation branches and persists comments in exported PGN", async () => {
+		const writeText = vi.fn().mockResolvedValue(undefined);
+		Object.defineProperty(navigator, "clipboard", {
+			value: { writeText },
+			configurable: true,
+		});
+
+		await loadSingleGame();
+
+		fireEvent.click(moveButton("1. e4"));
+		fireEvent.click(screen.getByTestId("analysis-square-c7"));
+		fireEvent.click(screen.getByTestId("analysis-square-c5"));
+		await screen.findByRole("button", { name: "View move 1... c5" });
+
+		// Mainline moves cannot be deleted as variations.
+		fireEvent.click(screen.getByRole("button", { name: "Move actions for e5" }));
+		const deleteMainline = screen.getByRole("menuitem", { name: /delete variation/i });
+		expect(deleteMainline).toBeDisabled();
+		fireEvent.click(deleteMainline);
+		expect(moveButton("1... e5")).toBeInTheDocument();
+
+		// Right-clicking the active variation removes only that branch.
+		fireEvent.contextMenu(moveButton("1... c5"));
+		fireEvent.click(screen.getByRole("menuitem", { name: /delete variation/i }));
+		await waitFor(() =>
+			expect(
+				screen.queryByRole("button", { name: "View move 1... c5" }),
+			).not.toBeInTheDocument(),
+		);
+		expect(moveButton("1... e5")).toBeInTheDocument();
+
+		fireEvent.click(screen.getByRole("button", { name: "Move actions for e4" }));
+		fireEvent.click(screen.getByRole("menuitem", { name: /add comment/i }));
+		const input = screen.getByRole("textbox", { name: "Comment for move e4" });
+		fireEvent.change(input, { target: { value: "King pawn opening" } });
+		fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+
+		expect(await screen.findByText("King pawn opening")).toBeInTheDocument();
+
+		fireEvent.click(screen.getByRole("button", { name: /copy pgn to clipboard/i }));
+		await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+		expect(writeText.mock.calls[0][0]).toContain("{King pawn opening}");
+	}, 15000);
 });

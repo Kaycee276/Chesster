@@ -101,7 +101,7 @@ END;
 $$ LANGUAGE plpgsql;
 
 -- Drop existing trigger if it exists (to allow re-running migrations)
-DROP TRIGGER IF NOT EXISTS audit_log_hash_chain_trigger ON match_audit_logs;
+DROP TRIGGER IF EXISTS audit_log_hash_chain_trigger ON match_audit_logs;
 
 -- Create trigger that fires before insert
 CREATE TRIGGER audit_log_hash_chain_trigger

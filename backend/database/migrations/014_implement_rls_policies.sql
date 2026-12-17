@@ -2,6 +2,62 @@
 -- Safe to run on any database state (checks if tables exist before applying policies).
 
 -- ==========================================
+-- 0. SUPABASE AUTH COMPATIBILITY
+-- ==========================================
+-- Supabase provides the auth schema, auth.jwt(), auth.role(), and the service_role
+-- role. Plain PostgreSQL environments (including CI) need lightweight equivalents
+-- so the RLS policies below can be created and evaluated consistently.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'auth') THEN
+    EXECUTE 'CREATE SCHEMA auth';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'auth' AND p.proname = 'jwt' AND p.pronargs = 0
+  ) THEN
+    EXECUTE $fn$
+      CREATE FUNCTION auth.jwt() RETURNS jsonb
+      LANGUAGE sql STABLE
+      AS $body$
+        SELECT COALESCE(
+          NULLIF(current_setting('request.jwt.claims', true), ''),
+          '{}'
+        )::jsonb
+      $body$
+    $fn$;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'auth' AND p.proname = 'role' AND p.pronargs = 0
+  ) THEN
+    EXECUTE $fn$
+      CREATE FUNCTION auth.role() RETURNS text
+      LANGUAGE sql STABLE
+      AS $body$
+        SELECT COALESCE(
+          NULLIF(current_setting('request.jwt.claim.role', true), ''),
+          auth.jwt() ->> 'role'
+        )
+      $body$
+    $fn$;
+  END IF;
+END $$;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    CREATE ROLE service_role NOLOGIN;
+  END IF;
+END $$;
+
+-- ==========================================
 -- 1. GAMES TABLE
 -- ==========================================
 ALTER TABLE public.games ENABLE ROW LEVEL SECURITY;

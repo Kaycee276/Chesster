@@ -310,6 +310,18 @@ function broadcastSpectatorCount(gameCode) {
 io.on("connection", (socket) => {
   socket.use(socketEventGuard.forSocket(socket));
   metricsRoutes.setConnectedClients(io.engine.clientsCount);
+
+  // Public open-challenges lobby feed. Clients receive challenge_created,
+  // challenge_removed and challenge_matched events for this room and fall
+  // back to polling GET /api/games/pending while disconnected.
+  socket.on("join-lobby-feed", () => {
+    socket.join("lobby:feed");
+  });
+
+  socket.on("leave-lobby-feed", () => {
+    socket.leave("lobby:feed");
+  });
+
   // Accepts either a bare gameCode string (spectator join) or
   // { gameCode, playerColor } so we can track presence / handle reconnects.
   socket.on(

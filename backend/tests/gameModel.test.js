@@ -98,6 +98,53 @@ describe("Game Model", () => {
       const result = await gameModel.joinGame("GAME123", "black", "PLAYER2");
       expect(result.status).toBe("waiting");
     });
+
+    it("marks an already taken color as a 409 conflict", async () => {
+      await expect(gameModel.joinGame("GAME123", "white", "PLAYER3")).rejects.toMatchObject({
+        message: "Player color already taken",
+        statusCode: 409,
+      });
+    });
+
+    it("returns 409 when a concurrent join wins the update race", async () => {
+      const supabase = require("../config/supabase");
+      supabase._mockQuery.single
+        .mockResolvedValueOnce({
+          data: {
+            id: 1,
+            game_code: "GAME123",
+            status: "waiting",
+            player_white: true,
+            player_black: false,
+            player_white_address: "PLAYER1",
+          },
+          error: null,
+        })
+        .mockResolvedValueOnce({
+          data: null,
+          error: { code: "PGRST116", message: "JSON object requested, multiple (or no) rows returned" },
+        });
+
+      await expect(gameModel.joinGame("GAME123", "black", "PLAYER2")).rejects.toMatchObject({
+        message: "Challenge is no longer available",
+        statusCode: 409,
+      });
+    });
+  });
+
+  describe("cancelPendingGame", () => {
+    it("returns 404 when the challenge does not exist", async () => {
+      const supabase = require("../config/supabase");
+      supabase._mockQuery.single.mockResolvedValueOnce({
+        data: null,
+        error: { code: "PGRST116", message: "JSON object requested, multiple (or no) rows returned" },
+      });
+
+      await expect(gameModel.cancelPendingGame("MISSING", "PLAYER1")).rejects.toMatchObject({
+        message: "Game not found",
+        statusCode: 404,
+      });
+    });
   });
 
   describe("assertValidStellarAddress (SQL/filter injection guard)", () => {

@@ -44,5 +44,6 @@ CREATE POLICY hourly_metrics_read_policy ON hourly_platform_metrics
 
 DROP POLICY IF EXISTS hourly_metrics_write_policy ON hourly_platform_metrics;
 CREATE POLICY hourly_metrics_write_policy ON hourly_platform_metrics
-    FOR INSERT, UPDATE, DELETE
-    USING (true);
+    FOR ALL
+    USING (true)
+    WITH CHECK (true);

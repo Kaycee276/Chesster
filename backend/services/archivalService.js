@@ -101,11 +101,25 @@ class SupabaseArchiveRepository {
 }
 
 class ArchivalService {
-  constructor({ repository, s3Client, now, db = supabase } = {}) {
+  constructor({ repository, s3Client, now, db = supabase, coldStorageService = null } = {}) {
     this.repository = repository || new SupabaseArchiveRepository();
     this.s3Client = s3Client || null;
     this.now = now || (() => new Date());
     this.db = db;
+    this.coldStorageService = coldStorageService;
+  }
+
+  async offloadArchivedGames(options = {}) {
+    const service = this.coldStorageService || require("./coldStorageService");
+    return service.exportArchivedGames(options);
+  }
+
+  async maybeOffloadArchivedGames(offloadToColdStorage, options) {
+    const shouldOffload =
+      offloadToColdStorage === true ||
+      (offloadToColdStorage === undefined && Boolean(this.coldStorageService));
+    if (!shouldOffload) return null;
+    return this.offloadArchivedGames(options);
   }
 
   /** Provision current + two upcoming UTC months, including December rollover. */
@@ -161,7 +175,13 @@ class ArchivalService {
   }
 
   /** Preserve move rows on the parent before pruning old terminal games. */
-  async archiveOldGameMoves({ olderThanDays = 90, batchSize = 500, dryRun = false } = {}) {
+  async archiveOldGameMoves({
+    olderThanDays = 90,
+    batchSize = 500,
+    dryRun = false,
+    offloadToColdStorage,
+    coldStorageOptions = {},
+  } = {}) {
     if (!Number.isInteger(olderThanDays) || olderThanDays < 1 || olderThanDays > 36500) {
       throw new Error("olderThanDays must be an integer from 1 to 36500");
     }
@@ -188,7 +208,21 @@ class ArchivalService {
       movesPruned += result.movesPruned;
       skipped += result.skipped;
     }
-    return { candidates: rows.length, processed, movesPruned, skipped, dryRun };
+    const coldStorage = dryRun
+      ? null
+      : await this.maybeOffloadArchivedGames(offloadToColdStorage, {
+          olderThanDays: 180,
+          batchSize: Math.min(batchSize, 500),
+          ...coldStorageOptions,
+        });
+    return {
+      candidates: rows.length,
+      processed,
+      movesPruned,
+      skipped,
+      dryRun,
+      ...(coldStorage ? { coldStorage } : {}),
+    };
   }
 
   async archiveMoveGame(pool, gameId, cutoff, archivedAt) {
@@ -247,7 +281,7 @@ class ArchivalService {
     return this.s3Client;
   }
 
-  async archiveOldGames(cutoffDate) {
+  async archiveOldGames(cutoffDate, options = {}) {
     if (!(cutoffDate instanceof Date) || Number.isNaN(cutoffDate.valueOf())) {
       throw new Error("A valid archival cutoff date is required");
     }
@@ -296,7 +330,17 @@ class ArchivalService {
       if (games.length < ARCHIVE_BATCH_SIZE) break;
     }
 
-    return { success: true, archived, archives };
+    const coldStorage = await this.maybeOffloadArchivedGames(options.offloadToColdStorage, {
+      cutoffDate,
+      batchSize: ARCHIVE_BATCH_SIZE,
+      ...(options.coldStorageOptions || {}),
+    });
+    return {
+      success: true,
+      archived,
+      archives,
+      ...(coldStorage ? { coldStorage } : {}),
+    };
   }
 
   async purgeExpiredSoftDeletedGames(retentionDays = 90, batchSize = 500) {

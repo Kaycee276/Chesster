@@ -110,6 +110,9 @@ BEGIN
     ADD CONSTRAINT uq_games_game_code_created_at UNIQUE (game_code, created_at);
 
   -- 5. Explicit indexes for query performance.
+  DROP INDEX IF EXISTS idx_games_code;
+  DROP INDEX IF EXISTS idx_games_created_at;
+  DROP INDEX IF EXISTS idx_games_status_created;
   CREATE INDEX idx_games_code          ON games_partitioned (game_code, created_at);
   CREATE INDEX idx_games_created_at    ON games_partitioned (created_at);
   CREATE INDEX idx_games_status_created ON games_partitioned (status, created_at);
@@ -149,6 +152,7 @@ BEGIN
       FROM pg_constraint
       WHERE contype = 'f'
         AND confrelid = 'games'::regclass
+        AND conparentid = 0
     LOOP
       EXECUTE format(
         'ALTER TABLE %I DROP CONSTRAINT %I',
