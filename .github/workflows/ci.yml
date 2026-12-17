@@ -129,12 +129,12 @@ jobs:
             echo "| Asset | Raw Size | Gzip Size |"
             echo "|---|---|---|"
             # Largest 20 JS/CSS/WASM assets, biggest first.
-            for f in $(ls -S dist/assets/*.js dist/assets/*.css dist/assets/*.wasm 2>/dev/null | head -n 20); do
-              [ -f "$f" ] || continue
-              raw=$(wc -c < "$f")
-              gz=$(gzip -c "$f" | wc -c)
-              echo "| $(basename "$f") | ${raw} B | ${gz} B |"
-            done
+            find dist/assets -type f \( -name '*.js' -o -name '*.css' -o -name '*.wasm' \) -printf '%s %p\n' \
+              | sort -rn | head -n 20 \
+              | while read -r raw f; do
+                  gz=$(gzip -c "$f" | wc -c)
+                  echo "| $(basename "$f") | ${raw} B | ${gz} B |"
+                done
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify Bundle Size Budgets
