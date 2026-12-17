@@ -145,3 +145,45 @@ CREATE POLICY "Allow all operations on users" ON users FOR ALL USING (true);
 -- Migration: undo/takeback request support (feat #54)
 ALTER TABLE games ADD COLUMN IF NOT EXISTS undo_request VARCHAR(10);
 ALTER TABLE games ADD COLUMN IF NOT EXISTS undo_request_at TIMESTAMP WITH TIME ZONE;
+
+-- Migration 036: hot operational partial indexes
+-- Guarded so this base schema remains runnable before later migrations add the
+-- referenced tables and columns; re-running it after migrations is idempotent.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'games'
+      AND column_name = 'deleted_at'
+  ) THEN
+    CREATE INDEX IF NOT EXISTS idx_games_open_lobbies
+      ON games (created_at DESC)
+      WHERE status = 'waiting' AND deleted_at IS NULL;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'games'
+      AND column_name = 'escrow_refund_status'
+  ) THEN
+    CREATE INDEX IF NOT EXISTS idx_games_pending_escrow_refund
+      ON games (updated_at ASC)
+      WHERE escrow_refund_status IN ('none', 'failed') AND wager_amount > 0;
+  END IF;
+
+  IF to_regclass('public.player_flags') IS NOT NULL THEN
+    CREATE INDEX IF NOT EXISTS idx_player_flags_pending_review
+      ON player_flags (anomaly_score DESC, created_at ASC)
+      WHERE status = 'pending';
+  END IF;
+
+  IF to_regclass('public.webhook_dead_letter_queue') IS NOT NULL THEN
+    CREATE INDEX IF NOT EXISTS idx_webhook_dlq_pending_retry
+      ON webhook_dead_letter_queue (next_retry_at ASC)
+      WHERE status = 'pending';
+  END IF;
+END $$;
