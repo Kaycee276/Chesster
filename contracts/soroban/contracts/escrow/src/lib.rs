@@ -686,12 +686,16 @@ pub struct MatchCreatedEvent {
     pub token: Address,
     /// Per-player amount locked for the match.
     pub wager_amount: i128,
+    /// Maximum match duration in seconds before the match expires.
+    pub max_duration_seconds: u64,
 }
 
 /// Published immediately after the joining player's wager has been deposited.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MatchJoinedEvent {
+    /// Identifier supplied by the client for this match.
+    pub game_code: String,
     /// The match nonce, shared with the existing match lifecycle topics.
     pub match_id: u64,
     pub token: Address,
@@ -1297,8 +1301,8 @@ pub fn emit_match_settled(env: &Env, match_id: u64, winner: &Address, payout: i1
 }
 
 /// Reentrancy guard that locks guarded escrow functions for the duration of a
-/// transaction, preventing cross-contract re-entry. The lock is set
-/// on entry via `acquire_reentrancy` or `ReentrancyGuard::new` and cleared on exit.
+/// transaction, preventing cross-contract re-entry. The lock is set on entry and
+/// cleared on exit by `Drop`, so every return path releases it automatically.
 struct ReentrancyGuard<'a> {
     env: &'a Env,
 }
@@ -1326,25 +1330,6 @@ impl<'a> Drop for ReentrancyGuard<'a> {
             .instance()
             .set(&symbol_short!("reentr"), &false);
     }
-}
-
-fn acquire_reentrancy(env: &Env) {
-    let key = symbol_short!("reentr");
-    if env
-        .storage()
-        .instance()
-        .get::<_, bool>(&key)
-        .unwrap_or(false)
-    {
-        panic_with_error!(env, EscrowError::ReentrancyGuard);
-    }
-    env.storage().instance().set(&key, &true);
-}
-
-fn release_reentrancy(env: &Env) {
-    env.storage()
-        .instance()
-        .set(&symbol_short!("reentr"), &false);
 }
 
 /// Overflow-checked addition of two i128 token/fee amounts. Panics with
@@ -4352,7 +4337,7 @@ impl ChessterEscrow {
         amount: i128,
         max_duration_seconds: u64,
     ) {
-        acquire_reentrancy(&env);
+        let _guard = ReentrancyGuard::new(&env);
         player1.require_auth();
 
         if let Err(err) = Self::validate_identifier(&game_code) {
@@ -4445,9 +4430,9 @@ impl ChessterEscrow {
                 player1,
                 token,
                 wager_amount: amount,
+                max_duration_seconds,
             },
         );
-        release_reentrancy(&env);
     }
 
     /// Joins an existing pending match and deposits Player 2's wager.
@@ -4461,7 +4446,7 @@ impl ChessterEscrow {
     }
 
     fn join_match_internal(env: Env, game_code: String, player2: Address) {
-        acquire_reentrancy(&env);
+        let _guard = ReentrancyGuard::new(&env);
         player2.require_auth();
 
         Self::require_not_paused(&env);
@@ -4507,8 +4492,13 @@ impl ChessterEscrow {
 
         Self::deposit_wager(&env, &m.token, &player2, m.wager_amount);
         env.events().publish(
-            (Symbol::new(&env, "match_joined"), m.nonce),
+            (
+                Symbol::new(&env, "v1"),
+                symbol_short!("joined"),
+                game_code.clone(),
+            ),
             MatchJoinedEvent {
+                game_code: game_code.clone(),
                 match_id: m.nonce,
                 token: m.token.clone(),
                 player_black: player2.clone(),
@@ -4562,7 +4552,6 @@ impl ChessterEscrow {
                 total_staked: m.total_staked,
             },
         );
-        release_reentrancy(&env);
     }
 
     /// Places a spectator side bet backing one player of a match (Issues #35, #459).
@@ -5975,7 +5964,7 @@ impl ChessterEscrow {
         amount: i128,
     ) {
         sponsor.require_auth();
-        acquire_reentrancy(&env);
+        let _guard = ReentrancyGuard::new(&env);
 
         Self::require_not_paused(&env);
 
@@ -6151,6 +6140,7 @@ impl ChessterEscrow {
                     player1: player.clone(),
                     token,
                     wager_amount: amount,
+                    max_duration_seconds: MATCH_EXPIRATION_SECS,
                 },
             );
 
@@ -6168,8 +6158,6 @@ impl ChessterEscrow {
                 },
             );
         }
-
-        release_reentrancy(&env);
     }
 
     /// Returns cumulative sponsored deposit amount received by a player (Issue #289).
