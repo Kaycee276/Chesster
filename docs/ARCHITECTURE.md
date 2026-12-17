@@ -36,7 +36,7 @@ sequenceDiagram
   W->>C: create_match (wallet authorization)
   K->>B: Join game
   K->>C: join_match (wallet authorization)
-  C-->>C: Match becomes Active; both wagers are locked
+  C-->>C: Match becomes Active, both wagers are locked
   loop Each move
     W->>B: Submit move
     B-->>W: Validated game state
@@ -50,6 +50,111 @@ sequenceDiagram
 ```
 
 The backend should resolve a game only after it has determined a final game result. A client must not treat a backend game update as proof of an on-chain settlement; it should observe the submitted Soroban transaction result.
+
+## Real-time move pipeline
+
+A move reaches the backend by one of two paths. Both end in `gameModel.makeMove`, which validates the move with `chessEngine` and persists it to the Supabase (PostgreSQL) `games` and `moves` tables.
+
+- **Socket.IO `make-move`** (hyphenated on the wire; the rate limiter budgets it as `make_move`). This is the server-authoritative path: `backend/socket/moveAuthority.js` checks the sender's seat, turn and timing, and queued premoves run here.
+- **REST `POST /api/games/:gameCode/move`**, handled by `gameController.makeMove`. The web client currently uses this path. It does not call `moveAuthority` and does not run premoves; it applies the clock and emits `game-update` to the player room itself.
+
+The diagram follows the Socket.IO path. The sender must already have joined with `join-game` using a JWT that matches the wallet registered for that colour.
+
+```mermaid
+sequenceDiagram
+  participant Client
+  participant SocketIO as Socket.IO (server.js)
+  participant Authority as moveAuthority
+  participant Model as gameModel
+  participant Engine as chessEngine
+  participant DB as Supabase (PostgreSQL)
+  participant Timer as timerService
+
+  Client->>SocketIO: make-move (gameCode, from, to, promotion, premove)
+  Note over SocketIO: socketEventGuard applies the make_move budget
+  SocketIO->>Model: getGame(gameCode)
+  Model->>DB: select from games
+  SocketIO->>Authority: authorizeMove(game, boundColor)
+  SocketIO->>Authority: checkMoveTiming(gameCode, boundColor)
+  alt Not allowed or too fast
+    SocketIO-->>Client: move-rejected
+  else Allowed
+    SocketIO->>Authority: cancelPremove(mover)
+    SocketIO->>Model: makeMove(gameCode, from, to, promotion)
+    Model->>Engine: isValidVariantMove, then makeMove
+    Model->>DB: update games
+    Model->>DB: insert into moves
+    Model->>DB: update games.move_count
+    Model-->>SocketIO: updated game
+    Note over SocketIO: commitMoveAndRunPremoves
+    SocketIO->>Authority: recordMoveCompleted
+    SocketIO->>Timer: applyMove(gameCode, moverColor)
+    SocketIO-->>Client: game-update to players and spectators
+    opt Game still active and opponent has a premove queued
+      SocketIO->>Authority: tryExecutePremove
+      Note over SocketIO,Authority: Runs commitMoveAndRunPremoves again, or emits premove_cancelled
+    end
+  end
+```
+
+A rejected or illegal move is answered with `move-rejected` and leaves the board unchanged. When the game ends, `commitMoveAndRunPremoves` clears timers and premoves, and `gameModel.makeMove` starts escrow settlement for wagered games without blocking the move.
+
+`broadcastMoveWithPipeline` in `backend/services/socketService.js` is **not yet part of this pipeline**: no server code calls it. When called, it writes `game:{gameId}:state` and `game:{gameId}:last_move_at` in one Redis pipeline (plus `player:{playerId}:stats` and `player:{playerId}:presence` when a player ID is given). It emits no Socket.IO events despite its name.
+
+| Module                             | Responsibility in a move                                                                       |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `backend/server.js`                | Socket handlers, `commitMoveAndRunPremoves`, and `game-update` fan-out with board masking.     |
+| `backend/socket/moveAuthority.js`  | Seat and turn checks, burst timing, and the premove queue (`game:{gameCode}:premove:{color}`). |
+| `backend/models/gameModel.js`      | Applies the move, decides the result, and persists it.                                         |
+| `backend/services/chessEngine.js`  | Move legality, board updates, check, mate, and draw detection.                                 |
+| `backend/services/timerService.js` | Server clocks and `timer_sync`.                                                                |
+
+## Distributed matchmaking
+
+`backend/services/matchmakingService.js` contains a Redis Streams queue that lets several replicas share one matchmaking pool. It is **not yet wired into the running server**: `server.js` and the routes do not load it, so the flow below describes the service's methods as a caller would drive them (`enqueueTicket`, then `startStreamWorker`).
+
+```mermaid
+sequenceDiagram
+  participant Caller
+  participant Worker as MatchmakingService worker
+  participant Redis
+
+  Caller->>Worker: enqueueTicket(ticket)
+  Worker->>Redis: XADD stream:matchmaking:queue
+
+  loop startStreamWorker tick
+    Worker->>Redis: XGROUP CREATE group:matchmakers (ignores BUSYGROUP)
+    Worker->>Redis: XREADGROUP new tickets
+    Note over Worker,Redis: Invalid tickets are dead-lettered
+    Worker->>Redis: XPENDING and XRANGE to load the waiting pool
+    Note over Worker: Pair compatible tickets, closest rating gap first
+    Worker->>Redis: SET lock:matchmaking:wallet:{wallet} NX PX 10000 (both wallets)
+    alt Both claims taken and both tickets still pending
+      Worker->>Redis: XACK both stream IDs in one call
+      alt Both acknowledged
+        Worker-->>Caller: onMatch(match)
+      else Partial acknowledgement
+        Worker->>Redis: DEL claims, XADD both tickets again
+      end
+    else Claim refused or ticket gone
+      Worker->>Redis: DEL any claim taken
+    end
+    Worker->>Redis: XPENDING, then XCLAIM tickets idle for 60 s
+    Worker->>Redis: XADD stream:matchmaking:dead-letter, then XACK
+    Worker-->>Caller: onExpired(ticket, reason)
+  end
+```
+
+Tickets stay in the group's pending list while they wait, so `XACK` marks the moment a ticket leaves the pool. Two tickets pair only when wager tier, wager asset, wager amount and time control match and the rating gap fits both players' windows (±50, widening to ±400 at 45 s). After a successful match the wallet claims are left to expire, which blocks a duplicate ticket from the same wallet for up to 10 seconds. A worker only starts pairs that include at least one ticket it consumed.
+
+| Redis key or group                 | Purpose                                                 |
+| ---------------------------------- | ------------------------------------------------------- |
+| `stream:matchmaking:queue`         | Waiting tickets, written with `XADD`.                   |
+| `group:matchmakers`                | Consumer group that delivers each ticket to one worker. |
+| `lock:matchmaking:wallet:{wallet}` | 10-second `SET NX` claim that prevents double booking.  |
+| `stream:matchmaking:dead-letter`   | Invalid tickets and tickets that expired unmatched.     |
+
+The same module also keeps a single-process in-memory queue (`addToQueue`, `processQueue`, `startQueueWorker`) that applies the same pairing rules except the wager amount match.
 
 ## Escrow state transitions
 
