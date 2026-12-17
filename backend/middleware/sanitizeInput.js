@@ -2,6 +2,7 @@
  * Input sanitization middleware.
  *
  * Walks `req.body`, `req.query`, and `req.params`, and:
+ *   - removes keys that could be used for prototype pollution,
  *   - rejects the request with a 400 when any string value contains a payload
  *     that looks like an XSS, SQL-injection, or NoSQL-injection attempt, and
  *   - strips benign HTML tags from every other string value in place.
@@ -31,6 +32,9 @@ const DANGEROUS_PATTERNS = [
 	/\$regex\b/i,
 ];
 
+// Keys that can reach an object's prototype when a payload is later merged.
+const PROTOTYPE_POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 /**
  * Return true when a string looks like a malicious payload. Non-string input is
  * never dangerous (returns false).
@@ -56,6 +60,10 @@ function sanitizeContainer(container) {
 	if (!container || typeof container !== "object") return false;
 
 	for (const key of Object.keys(container)) {
+		if (PROTOTYPE_POLLUTION_KEYS.has(key)) {
+			delete container[key];
+			continue;
+		}
 		const value = container[key];
 
 		if (typeof value === "string") {
