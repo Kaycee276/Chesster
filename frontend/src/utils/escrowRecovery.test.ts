@@ -4,6 +4,7 @@ import {
   EMERGENCY_TIMEOUT_SECONDS,
   MATCH_STATUS,
   computeRecoveryState,
+  normalizeDispute,
   formatCountdown,
   type EscrowMatchSnapshot,
 } from "./escrowRecovery";
@@ -60,5 +61,19 @@ describe("formatCountdown", () => {
     expect(formatCountdown(259_199)).toBe("71h 59m 59s");
     expect(formatCountdown(0)).toBe("00h 00m 00s");
     expect(formatCountdown(-5)).toBe("00h 00m 00s");
+  });
+});
+
+describe("normalizeDispute", () => {
+  it("maps the backend dispute payload and the none case", () => {
+    expect(normalizeDispute({ status: 0, statusLabel: "locked", raisedBy: "G1", releaseAt: 5 })).toEqual({
+      disputed: true,
+      raisedBy: "G1",
+      releaseAt: 5,
+      status: "Locked",
+    });
+    expect(normalizeDispute({ status: 1, statusLabel: "settled" }).status).toBe("Settled");
+    expect(normalizeDispute({ disputed: false })).toEqual({ disputed: false });
+    expect(normalizeDispute(null)).toEqual({ disputed: false });
   });
 });

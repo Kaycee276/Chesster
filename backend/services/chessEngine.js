@@ -1,3 +1,28 @@
+const MAX_FEN_LENGTH = 128;
+
+/**
+ * Lightweight structural pre-validation for FEN strings. Runs before any
+ * parsing so oversized or malformed input is rejected cheaply.
+ * @param {*} fen - Candidate FEN string
+ * @returns {boolean} true when the FEN has a valid overall structure
+ */
+function isValidFenStructure(fen) {
+  if (typeof fen !== 'string' || fen.length === 0 || fen.length > MAX_FEN_LENGTH) {
+    return false;
+  }
+  const tokens = fen.trim().split(/\s+/);
+  if (tokens.length !== 6) return false;
+
+  const [placement, activeColor, castling, enPassant, halfmove, fullmove] = tokens;
+  if (placement.split('/').length !== 8) return false;
+  if (activeColor !== 'w' && activeColor !== 'b') return false;
+  if (!/^[KQRBNPkqrbnp1-8/]+$/.test(placement)) return false;
+  if (!/^([KQkq]{1,4}|-)$/.test(castling)) return false;
+  if (!/^([a-h][36]|-)$/.test(enPassant)) return false;
+  if (!/^\d{1,5}$/.test(halfmove) || !/^\d{1,5}$/.test(fullmove)) return false;
+  return true;
+}
+
 class ChessEngine {
   constructor() {
     this.initBoard();
@@ -398,6 +423,9 @@ class ChessEngine {
    * @returns {object} { board, currentColor, moveCount, fullmoveNumber }
    */
   fenToBoard(fen) {
+    if (!isValidFenStructure(fen)) {
+      throw new Error('Invalid FEN structure');
+    }
     const parts = fen.trim().split(/\s+/);
     const position = parts[0];
     const currentColor = parts[1] === 'w' ? 'white' : 'black';
@@ -456,12 +484,257 @@ class ChessEngine {
     return this.boardToFen(masked, turn, moveCount, fullmoveNumber);
   }
 
-  isValidVariantMove(board, from, to, turn, variant = 'standard', lastMove = null) {
+  isValidVariantMove(board, from, to, turn, variant = 'standard', lastMove = null, castlingRights = null) {
+    if (variant === 'chess960') {
+      const piece = board?.[from[0]]?.[from[1]];
+      const target = board?.[to[0]]?.[to[1]];
+      const ownRook = turn === 'white' ? 'R' : 'r';
+      if (piece && piece.toLowerCase() === 'k' && target === ownRook) {
+        return this.isValidChess960Castle(board, from, to, turn, castlingRights);
+      }
+      return this.isValidMove(board, from, to, turn, lastMove);
+    }
     if (!['blindfold', 'fog_of_war'].includes(variant)) return this.isValidMove(board, from, to, turn, lastMove);
     const target = board[to[0]][to[1]];
     const isEnemyKing = target && target.toLowerCase() === 'k' && ((turn === 'white' && target === 'k') || (turn === 'black' && target === 'K'));
     const result = this.isValidMove(board, from, to, turn, lastMove);
     return isEnemyKing && result.valid ? { ...result, kingCaptured: true } : result;
+  }
+
+  /**
+   * Returns true if `color`'s King occupies one of the four central hill squares
+   * (`d4`, `e4`, `d5`, `e5` -> rows 3..4, cols 3..4) for King of the Hill (Issue #835).
+   */
+  isKingOnHill(board, color) {
+    const kingPiece = color === 'white' ? 'K' : 'k';
+    for (let r = 3; r <= 4; r++) {
+      for (let c = 3; c <= 4; c++) {
+        if (board?.[r]?.[c] === kingPiece) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Counts cumulative checks delivered by White and Black from move history (Issue #835).
+   */
+  countChecksFromHistory(moveHistory = []) {
+    let whiteChecks = 0;
+    let blackChecks = 0;
+    for (const m of moveHistory) {
+      const isCheck = Boolean(m?.is_check ?? m?.isCheck);
+      if (!isCheck) continue;
+      const mover = m?.player ?? m?.color;
+      if (mover === 'white') whiteChecks += 1;
+      else if (mover === 'black') blackChecks += 1;
+    }
+    return { whiteChecks, blackChecks };
+  }
+
+  /**
+   * Evaluates variant-specific immediate victory conditions (Issue #835).
+   * Supports `king_of_the_hill` and `three_check`.
+   */
+  evaluateVariantVictory(board, variant, state = {}) {
+    if (variant === 'king_of_the_hill') {
+      if (this.isKingOnHill(board, 'white')) {
+        return { isOver: true, winner: 'white', endReason: 'king_of_the_hill' };
+      }
+      if (this.isKingOnHill(board, 'black')) {
+        return { isOver: true, winner: 'black', endReason: 'king_of_the_hill' };
+      }
+    }
+
+    if (variant === 'three_check') {
+      const counts = state.moveHistory
+        ? this.countChecksFromHistory(state.moveHistory)
+        : {
+            whiteChecks: Number(state.whiteChecks || 0),
+            blackChecks: Number(state.blackChecks || 0),
+          };
+      if (counts.whiteChecks >= 3) {
+        return { isOver: true, winner: 'white', endReason: 'three_check' };
+      }
+      if (counts.blackChecks >= 3) {
+        return { isOver: true, winner: 'black', endReason: 'three_check' };
+      }
+    }
+
+    return { isOver: false, winner: null, endReason: null };
+  }
+
+  /**
+   * Generate a Chess960 (Fischer Random) back rank using the Scharnagl SP-ID algorithm (0..959).
+   * @param {number} positionId - Integer from 0 to 959 (518 is standard chess).
+   * @returns {string[]} 8-element array of uppercase piece letters.
+   */
+  generateChess960BackRank(positionId) {
+    if (!Number.isInteger(positionId) || positionId < 0 || positionId > 959) {
+      throw new Error('Chess960 position ID must be an integer between 0 and 959');
+    }
+
+    const rank = Array(8).fill(null);
+
+    // 1. Light-square bishop (files b=1, d=3, f=5, h=7)
+    const b1 = positionId % 4;
+    rank[b1 * 2 + 1] = 'B';
+
+    // 2. Dark-square bishop (files a=0, c=2, e=4, g=6)
+    let q = Math.floor(positionId / 4);
+    const b2 = q % 4;
+    rank[b2 * 2] = 'B';
+
+    // 3. Queen on queenIdx-th empty square
+    q = Math.floor(q / 4);
+    const queenIdx = q % 6;
+    const emptyAfterBishops = [];
+    for (let i = 0; i < 8; i++) {
+      if (rank[i] === null) emptyAfterBishops.push(i);
+    }
+    rank[emptyAfterBishops[queenIdx]] = 'Q';
+
+    // 4. Knights via 10-combo table on remaining 5 empty squares
+    const kCombo = Math.floor(q / 6);
+    const KNIGHT_COMBOS = [
+      [0, 1], [0, 2], [0, 3], [0, 4],
+      [1, 2], [1, 3], [1, 4],
+      [2, 3], [2, 4],
+      [3, 4],
+    ];
+    const emptyAfterQueen = [];
+    for (let i = 0; i < 8; i++) {
+      if (rank[i] === null) emptyAfterQueen.push(i);
+    }
+    const [n1, n2] = KNIGHT_COMBOS[kCombo];
+    rank[emptyAfterQueen[n1]] = 'N';
+    rank[emptyAfterQueen[n2]] = 'N';
+
+    // 5. Remaining 3 empty squares get R, K, R in order
+    const remaining = [];
+    for (let i = 0; i < 8; i++) {
+      if (rank[i] === null) remaining.push(i);
+    }
+    rank[remaining[0]] = 'R';
+    rank[remaining[1]] = 'K';
+    rank[remaining[2]] = 'R';
+
+    return rank;
+  }
+
+  /**
+   * Create a full 8x8 Chess960 starting board and castling rook-file metadata.
+   * @param {number} positionId - Integer from 0 to 959.
+   */
+  createChess960Board(positionId = Math.floor(Math.random() * 960)) {
+    const whiteRank = this.generateChess960BackRank(positionId);
+    const blackRank = whiteRank.map((p) => p.toLowerCase());
+    const board = [
+      blackRank,
+      Array(8).fill('p'),
+      Array(8).fill('.'),
+      Array(8).fill('.'),
+      Array(8).fill('.'),
+      Array(8).fill('.'),
+      Array(8).fill('P'),
+      whiteRank,
+    ];
+    const kingFile = whiteRank.indexOf('K');
+    const queensideRookFile = whiteRank.indexOf('R');
+    const kingsideRookFile = whiteRank.lastIndexOf('R');
+    const qFileChar = String.fromCharCode(65 + queensideRookFile);
+    const kFileChar = String.fromCharCode(65 + kingsideRookFile);
+
+    return {
+      board,
+      positionId,
+      kingFile,
+      castlingRooks: {
+        queenside: queensideRookFile,
+        kingside: kingsideRookFile,
+      },
+      shredderFenCastling: `${kFileChar}${qFileChar}${kFileChar.toLowerCase()}${qFileChar.toLowerCase()}`,
+    };
+  }
+
+  /**
+   * Validate Chess960 castling encoded as "King captures own Rook" (kingFile -> rookFile).
+   */
+  isValidChess960Castle(board, from, to, turn, castlingRights = null) {
+    const [fromRow, fromCol] = from;
+    const [toRow, toCol] = to;
+    const homeRow = turn === 'white' ? 7 : 0;
+    const expectedKing = turn === 'white' ? 'K' : 'k';
+    const expectedRook = turn === 'white' ? 'R' : 'r';
+
+    if (fromRow !== homeRow || toRow !== homeRow) {
+      return { valid: false, reason: 'Castling must occur on home rank' };
+    }
+    if (board[fromRow][fromCol] !== expectedKing || board[toRow][toCol] !== expectedRook) {
+      return { valid: false, reason: 'Invalid king or rook for Chess960 castling' };
+    }
+    if (fromCol === toCol) {
+      return { valid: false, reason: 'King and rook cannot share a square' };
+    }
+
+    const isKingside = toCol > fromCol;
+    const side = isKingside ? 'kingside' : 'queenside';
+
+    if (castlingRights) {
+      const colorRights = castlingRights[turn] || castlingRights;
+      if (colorRights && colorRights[side] !== undefined && colorRights[side] !== toCol) {
+        return { valid: false, reason: `Castling right not available on ${side}` };
+      }
+      if (colorRights && colorRights[side] === false) {
+        return { valid: false, reason: `Castling right revoked on ${side}` };
+      }
+    }
+
+    const kingDestCol = isKingside ? 6 : 2; // g-file or c-file
+    const rookDestCol = isKingside ? 5 : 3; // f-file or d-file
+
+    // All squares between King origin & destination, and Rook origin & destination,
+    // must be empty except for the castling King and Rook themselves.
+    const checkClearRange = (colA, colB) => {
+      const minC = Math.min(colA, colB);
+      const maxC = Math.max(colA, colB);
+      for (let c = minC; c <= maxC; c++) {
+        if (c === fromCol || c === toCol) continue;
+        if (board[homeRow][c] !== '.') {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (!checkClearRange(fromCol, kingDestCol) || !checkClearRange(toCol, rookDestCol)) {
+      return { valid: false, reason: 'Castling transit squares are obstructed' };
+    }
+
+    // King's origin, transit, and destination squares must not be under attack.
+    const testBoard = board.map((r) => [...r]);
+    testBoard[homeRow][fromCol] = '.';
+    const minKing = Math.min(fromCol, kingDestCol);
+    const maxKing = Math.max(fromCol, kingDestCol);
+    for (let c = minKing; c <= maxKing; c++) {
+      const saved = testBoard[homeRow][c];
+      testBoard[homeRow][c] = expectedKing;
+      const inCheck = this.isKingInCheck(testBoard, turn);
+      testBoard[homeRow][c] = saved;
+      if (inCheck) {
+        return { valid: false, reason: 'King cannot castle through or into check' };
+      }
+    }
+
+    return {
+      valid: true,
+      isCastle: true,
+      chess960: true,
+      side,
+      kingDest: [homeRow, kingDestCol],
+      rookDest: [homeRow, rookDestCol],
+    };
   }
 
   /**
@@ -636,12 +909,16 @@ class ChessEngine {
    * `evaluationCp`/`centipawns`; missing telemetry is intentionally omitted.
    */
   generateRichPgn(moves = [], metadata = {}) {
-    const { getSevenTagRoster, escapePgnTag } = require("./pgnService");
-    const headers = {
-      ...getSevenTagRoster(metadata),
-      TimeControl: metadata.timeControl || "-",
-      Termination: metadata.termination || "normal",
-    };
+    const { getSevenTagRoster, escapePgnTag, buildSupplementalPgnTags } = require("./pgnService");
+    const headers = { ...getSevenTagRoster(metadata) };
+    for (const [name, value] of buildSupplementalPgnTags(metadata, {
+      ratings: metadata.ratings || {},
+      timeControl: metadata.timeControl,
+      termination: metadata.termination,
+      variant: metadata.variant,
+    })) {
+      headers[name] = value;
+    }
     const tagText = Object.entries(headers)
       .map(([name, value]) => `[${name} "${escapePgnTag(value)}"]`)
       .join("\n");
@@ -744,4 +1021,7 @@ class ChessEngine {
   }
 }
 
-module.exports = new ChessEngine();
+const chessEngine = new ChessEngine();
+chessEngine.isValidFenStructure = isValidFenStructure;
+
+module.exports = chessEngine;

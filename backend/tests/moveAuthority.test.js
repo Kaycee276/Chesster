@@ -256,3 +256,232 @@ describe("reconcileGameState", () => {
 		expect(result.fen).toBe("MASKED_FEN");
 	});
 });
+
+describe("server-authoritative premove queue (Issue #890)", () => {
+	const chessEngine = require("../services/chessEngine");
+	const {
+		queuePremove,
+		getQueuedPremove,
+		cancelPremove,
+		tryExecutePremove,
+		toBoardSquare,
+		premoveKey,
+		checkMoveTiming,
+		recordMoveCompleted,
+		clearMoveTimingState,
+	} = require("../socket/moveAuthority");
+
+	function startingBoard() {
+		return [
+			["r", "n", "b", "q", "k", "b", "n", "r"],
+			["p", "p", "p", "p", "p", "p", "p", "p"],
+			[".", ".", ".", ".", ".", ".", ".", "."],
+			[".", ".", ".", ".", ".", ".", ".", "."],
+			[".", ".", ".", ".", ".", ".", ".", "."],
+			[".", ".", ".", ".", ".", ".", ".", "."],
+			["P", "P", "P", "P", "P", "P", "P", "P"],
+			["R", "N", "B", "Q", "K", "B", "N", "R"],
+		];
+	}
+
+	function createFakeRedis() {
+		const store = new Map();
+		return {
+			store,
+			set: jest.fn(async (key, value) => {
+				store.set(key, value);
+				return "OK";
+			}),
+			get: jest.fn(async (key) => store.get(key) ?? null),
+			del: jest.fn(async (key) => (store.delete(key) ? 1 : 0)),
+		};
+	}
+
+	function createGameModel(game) {
+		const state = { game };
+		return {
+			state,
+			getGame: jest.fn(async () => state.game),
+			makeMove: jest.fn(async (code, from, to, promotion) => {
+				const board = state.game.board_state.map((row) => [...row]);
+				const piece = board[from[0]][from[1]];
+				board[to[0]][to[1]] = promotion ? (piece === piece.toUpperCase() ? promotion.toUpperCase() : promotion) : piece;
+				board[from[0]][from[1]] = ".";
+				state.game = {
+					...state.game,
+					board_state: board,
+					current_turn: state.game.current_turn === "white" ? "black" : "white",
+					last_move: { from, to, piece },
+				};
+				return state.game;
+			}),
+		};
+	}
+
+	const CODE = "PREMOVE1";
+
+	it("normalizes algebraic and [row, col] squares", () => {
+		expect(toBoardSquare("e4")).toEqual([4, 4]);
+		expect(toBoardSquare("a8")).toEqual([0, 0]);
+		expect(toBoardSquare([6, 4])).toEqual([6, 4]);
+		expect(toBoardSquare("z9")).toBeNull();
+		expect(toBoardSquare([8, 0])).toBeNull();
+	});
+
+	it("stores a premove in Redis under game:<code>:premove:<color>", async () => {
+		const redis = createFakeRedis();
+		const game = { status: "active", current_turn: "white", board_state: startingBoard() };
+		const result = await queuePremove({ redis }, CODE, game, "black", { from: "e7", to: "e5" });
+
+		expect(result.ok).toBe(true);
+		expect(redis.set).toHaveBeenCalledWith(premoveKey(CODE, "black"), expect.any(String), "EX", expect.any(Number));
+		expect(await getQueuedPremove({ redis }, CODE, "black")).toMatchObject({ from: [1, 4], to: [3, 4] });
+	});
+
+	it("falls back to in-memory storage without Redis", async () => {
+		const game = { status: "active", current_turn: "white", board_state: startingBoard() };
+		await queuePremove({ redis: null }, "MEM1", game, "black", { from: "d7", to: "d5" });
+		expect(await getQueuedPremove({ redis: null }, "MEM1", "black")).toMatchObject({ from: [1, 3], to: [3, 3] });
+		await cancelPremove({ redis: null }, "MEM1", "black");
+	});
+
+	it("refuses a premove from the player whose turn it is", async () => {
+		const game = { status: "active", current_turn: "white", board_state: startingBoard() };
+		const result = await queuePremove({ redis: null }, CODE, game, "white", { from: "e2", to: "e4" });
+		expect(result).toEqual({ ok: false, code: "your-turn" });
+	});
+
+	it("refuses a premove on an inactive game", async () => {
+		const game = { status: "finished", current_turn: "white", board_state: startingBoard() };
+		const result = await queuePremove({ redis: null }, CODE, game, "black", { from: "e7", to: "e5" });
+		expect(result.code).toBe("game-not-active");
+	});
+
+	it("honours the #583 premove timing gate once registered", async () => {
+		const game = { status: "active", current_turn: "white", board_state: startingBoard() };
+		clearMoveTimingState("TIMING1");
+		await queuePremove({ redis: null }, "TIMING1", game, "black", { from: "e7", to: "e5" }, 1000);
+		recordMoveCompleted("TIMING1", "white", 1100);
+		expect(checkMoveTiming("TIMING1", "black", { isPremove: true, now: 1105 }).ok).toBe(true);
+		await cancelPremove({ redis: null }, "TIMING1", "black");
+		clearMoveTimingState("TIMING1");
+	});
+
+	it("executes a legal premove immediately after the opponent's move", async () => {
+		const redis = createFakeRedis();
+		const board = startingBoard();
+		board[6][4] = ".";
+		board[4][4] = "P"; // white played e4, black to move
+		const gameModel = createGameModel({ status: "active", current_turn: "black", board_state: board, variant: "standard" });
+
+		await queuePremove({ redis }, CODE, { status: "active", current_turn: "white" }, "black", { from: "e7", to: "e5" });
+		const result = await tryExecutePremove({ redis, gameModel, chessEngine }, CODE, "black");
+
+		expect(result.executed).toBe(true);
+		expect(gameModel.makeMove).toHaveBeenCalledWith(CODE, [1, 4], [3, 4], null);
+		expect(result.game.current_turn).toBe("white");
+		expect(await getQueuedPremove({ redis }, CODE, "black")).toBeNull();
+	});
+
+	it("discards an illegal premove without touching game state", async () => {
+		const redis = createFakeRedis();
+		const board = startingBoard();
+		const gameModel = createGameModel({ status: "active", current_turn: "black", board_state: board });
+		const before = JSON.stringify(gameModel.state.game);
+
+		// A knight cannot move like a bishop.
+		await queuePremove({ redis }, CODE, { status: "active", current_turn: "white" }, "black", { from: "b8", to: "d6" });
+		const result = await tryExecutePremove({ redis, gameModel, chessEngine }, CODE, "black");
+
+		expect(result).toMatchObject({ executed: false, reason: "illegal-premove" });
+		expect(gameModel.makeMove).not.toHaveBeenCalled();
+		expect(JSON.stringify(gameModel.state.game)).toBe(before);
+		expect(await getQueuedPremove({ redis }, CODE, "black")).toBeNull();
+	});
+
+	it("discards a premove that would leave the king in check", async () => {
+		const redis = createFakeRedis();
+		// Black king e8 pinned piece: black bishop e7 pinned by white rook e1.
+		const board = Array.from({ length: 8 }, () => Array(8).fill("."));
+		board[0][4] = "k";
+		board[1][4] = "b";
+		board[7][4] = "R";
+		board[7][0] = "K";
+		const gameModel = createGameModel({ status: "active", current_turn: "black", board_state: board });
+
+		await queuePremove({ redis }, CODE, { status: "active", current_turn: "white" }, "black", { from: "e7", to: "d6" });
+		const result = await tryExecutePremove({ redis, gameModel, chessEngine }, CODE, "black");
+
+		expect(result.executed).toBe(false);
+		expect(gameModel.makeMove).not.toHaveBeenCalled();
+	});
+
+	it("discards a premove whose piece was captured by the opponent's move", async () => {
+		const redis = createFakeRedis();
+		const board = startingBoard();
+		board[1][4] = "."; // the pawn on e7 is gone
+		const gameModel = createGameModel({ status: "active", current_turn: "black", board_state: board });
+
+		await queuePremove({ redis }, CODE, { status: "active", current_turn: "white" }, "black", { from: "e7", to: "e5" });
+		const result = await tryExecutePremove({ redis, gameModel, chessEngine }, CODE, "black");
+		expect(result).toMatchObject({ executed: false, reason: "illegal-premove" });
+	});
+
+	it("does not replay a premove when two commits race", async () => {
+		const redis = createFakeRedis();
+		const board = startingBoard();
+		const gameModel = createGameModel({ status: "active", current_turn: "black", board_state: board });
+		await queuePremove({ redis }, CODE, { status: "active", current_turn: "white" }, "black", { from: "e7", to: "e5" });
+
+		const queued = await getQueuedPremove({ redis }, CODE, "black");
+		const first = await tryExecutePremove({ redis, gameModel, chessEngine }, CODE, "black", queued);
+		const second = await tryExecutePremove({ redis, gameModel, chessEngine }, CODE, "black");
+
+		expect(first.executed).toBe(true);
+		expect(second).toMatchObject({ executed: false, reason: "no-premove" });
+		expect(gameModel.makeMove).toHaveBeenCalledTimes(1);
+	});
+
+	it("explicit cancel removes the queued premove", async () => {
+		const redis = createFakeRedis();
+		await queuePremove({ redis }, CODE, { status: "active", current_turn: "white" }, "black", { from: "e7", to: "e5" });
+		expect(await cancelPremove({ redis }, CODE, "black")).toBe(true);
+		expect(await getQueuedPremove({ redis }, CODE, "black")).toBeNull();
+		expect(await cancelPremove({ redis }, CODE, "black")).toBe(false);
+	});
+
+	it("auto-queens a premoved promotion when no piece was given", async () => {
+		const redis = createFakeRedis();
+		const board = Array.from({ length: 8 }, () => Array(8).fill("."));
+		board[0][0] = "k";
+		board[7][7] = "K";
+		board[6][3] = "p"; // black pawn on d2 about to promote
+		const gameModel = createGameModel({ status: "active", current_turn: "black", board_state: board });
+
+		await queuePremove({ redis }, CODE, { status: "active", current_turn: "white" }, "black", { from: "d2", to: "d1" });
+		const result = await tryExecutePremove({ redis, gameModel, chessEngine }, CODE, "black");
+		expect(result.executed).toBe(true);
+		expect(gameModel.makeMove).toHaveBeenCalledWith(CODE, [6, 3], [7, 3], "q");
+	});
+});
+
+describe("premove socket schemas (Issue #890)", () => {
+	const { RegisterPremoveSchema, CancelPremoveSchema } = require("../validators/socketSchemas");
+
+	it("accepts algebraic and tuple squares", () => {
+		expect(RegisterPremoveSchema.safeParse({ gameCode: "G", from: "e7", to: "e5" }).success).toBe(true);
+		expect(RegisterPremoveSchema.safeParse({ gameCode: "G", from: [1, 4], to: [3, 4], promotion: "q" }).success).toBe(true);
+	});
+
+	it("rejects malformed premove payloads", () => {
+		expect(RegisterPremoveSchema.safeParse({ gameCode: "G", from: "e9", to: "e5" }).success).toBe(false);
+		expect(RegisterPremoveSchema.safeParse({ gameCode: "G", from: [9, 0], to: [3, 4] }).success).toBe(false);
+		expect(RegisterPremoveSchema.safeParse({ gameCode: "G", from: "e7", to: "e5", promotion: "k" }).success).toBe(false);
+		expect(RegisterPremoveSchema.safeParse({ from: "e7", to: "e5" }).success).toBe(false);
+	});
+
+	it("validates cancel_premove", () => {
+		expect(CancelPremoveSchema.safeParse({ gameCode: "G" }).success).toBe(true);
+		expect(CancelPremoveSchema.safeParse({}).success).toBe(false);
+	});
+});

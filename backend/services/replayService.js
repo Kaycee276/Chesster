@@ -1,5 +1,12 @@
+const { restoreArchivedMoves } = require("./moveArchive");
 const chessEngine = require("./chessEngine");
-const { getSevenTagRoster, escapePgnTag } = require("./pgnService");
+const {
+	getSevenTagRoster,
+	escapePgnTag,
+	buildSupplementalPgnTags,
+	getTimeControlValue,
+	formatTerminationTag,
+} = require("./pgnService");
 const { boardToFEN } = require("./botService");
 
 /**
@@ -75,7 +82,7 @@ function capturedPiece(before, after, moverColor) {
  * @param {object[]} moves - moves rows for the game
  */
 function buildReplayFrames(game, moves) {
-	const ordered = [...moves].sort((a, b) => a.move_number - b.move_number);
+	const ordered = [...restoreArchivedMoves(game, moves)].sort((a, b) => a.move_number - b.move_number);
 	const baseMs = Number(game.time_control_seconds) > 0 ? Number(game.time_control_seconds) * 1000 : null;
 	const incrementMs = (Number(game.time_increment_seconds) || 0) * 1000;
 	const clock = baseMs === null ? null : { white: baseMs, black: baseMs };
@@ -178,19 +185,12 @@ function formatEvalComment(move = {}) {
 
 /** PGN TimeControl tag: "base+increment" in seconds, "-" when untimed. */
 function formatTimeControl(game = {}) {
-	const base = Number(game.time_control_seconds);
-	if (!Number.isFinite(base) || base <= 0) return "-";
-	const increment = Number(game.time_increment_seconds) || 0;
-	return `${base}+${increment}`;
+	return getTimeControlValue(game);
 }
 
 /** Maps Chesster end reasons onto the PGN standard Termination values. */
 function pgnTermination(game = {}) {
-	if (game.status && game.status !== "finished" && game.status !== "completed") return "unterminated";
-	const reason = String(game.end_reason || "").toLowerCase();
-	if (["time", "timeout", "flag", "flag_fall", "time_forfeit"].includes(reason)) return "time forfeit";
-	if (["disconnect", "abandonment", "abandoned"].includes(reason)) return "abandoned";
-	return "normal";
+	return formatTerminationTag(game);
 }
 
 function isOwnPiece(piece, color) {
@@ -261,8 +261,8 @@ function moveToSan(board, move, after) {
  * @param {string} [options.event] - Event tag override
  * @param {string} [options.round] - Round tag override
  */
-function formatPgn(game, moves = [], { ratings = {}, event, round } = {}) {
-	const ordered = [...moves].sort((a, b) => a.move_number - b.move_number);
+function formatPgn(game, moves = [], { ratings = {}, event, round, timeControl, termination, variant } = {}) {
+	const ordered = [...restoreArchivedMoves(game, moves)].sort((a, b) => a.move_number - b.move_number);
 	const frames = buildReplayFrames(game, ordered);
 	const clockEnabled = Number(game.time_control_seconds) > 0;
 	const roster = getSevenTagRoster({ ...game, event: event ?? game.event, round: round ?? game.round });
@@ -270,10 +270,12 @@ function formatPgn(game, moves = [], { ratings = {}, event, round } = {}) {
 
 	const headers = [
 		...Object.entries(roster),
-		["WhiteElo", Number.isFinite(ratings.white) ? ratings.white : "?"],
-		["BlackElo", Number.isFinite(ratings.black) ? ratings.black : "?"],
-		["TimeControl", formatTimeControl(game)],
-		["Termination", pgnTermination(game)],
+		...buildSupplementalPgnTags(game, {
+			ratings,
+			timeControl: timeControl ?? formatTimeControl(game),
+			termination: termination ?? pgnTermination(game),
+			variant,
+		}),
 		["Annotator", PGN_ANNOTATOR],
 	];
 	const txId = game.escrow_tx_hash || game.escrow_resolve_tx;
@@ -377,8 +379,10 @@ async function generatePgn(gameId, db = require("../config/supabase")) {
 		.order("move_number", { ascending: true });
 	if (movesError) throw movesError;
 
+	const retainedMoves = restoreArchivedMoves(game, moves || []);
+	if (game.moves_archived_at && typeof game.pgn === "string" && game.pgn) return game.pgn;
 	const ratings = await fetchPlayerRatings(game, db);
-	return formatPgn(game, moves || [], { ratings });
+	return formatPgn(game, retainedMoves, { ratings });
 }
 
 /** Build a multi-game PGN for completed tournament bracket games. */
@@ -412,14 +416,15 @@ async function generateTournamentPgnArchive(tournamentId, db = require("../confi
 		if (movesError) throw movesError;
 
 		const result = game.winner === "white" ? "1-0" : game.winner === "black" ? "0-1" : game.winner === "draw" ? "1/2-1/2" : "*";
-		games.push(chessEngine.generateRichPgn(moves || [], {
+		games.push(chessEngine.generateRichPgn(restoreArchivedMoves(game, moves || []), {
 			event: `Tournament #${tournamentId}`,
 			round: `${match.round}.${match.match_number}`,
 			white: game.player_white_address || match.player_white || match.player_one || "?",
 			black: game.player_black_address || match.player_black || match.player_two || "?",
 			result,
 			createdAt: game.created_at,
-			timeControl: game.time_control_seconds ? String(game.time_control_seconds) : "-",
+			timeControl: formatTimeControl(game),
+			variant: game.variant,
 		}));
 	}
 	return games.join("\n\n");

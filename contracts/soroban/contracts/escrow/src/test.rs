@@ -1,5 +1,3 @@
-#![cfg(test)]
-
 extern crate alloc;
 
 use super::*;
@@ -92,6 +90,31 @@ fn test_create_and_join_match() {
     approve(&env, &token, &player2, &contract_id, 1000);
     client.create_match(&game_code, &player1, &token.address, &100);
 
+    let created_topics: Vec<Val> = (
+        Symbol::new(&env, "v1"),
+        symbol_short!("created"),
+        game_code.clone(),
+    )
+        .into_val(&env);
+    let created_events: alloc::vec::Vec<_> = env
+        .events()
+        .all()
+        .iter()
+        .filter(|(id, topics, _)| id == &contract_id && topics == &created_topics)
+        .collect();
+    assert_eq!(created_events.len(), 1);
+    let created = MatchCreatedEvent::try_from_val(&env, &created_events[0].2).unwrap();
+    assert_eq!(
+        created,
+        MatchCreatedEvent {
+            game_code: game_code.clone(),
+            player1: player1.clone(),
+            token: token.address.clone(),
+            wager_amount: 100,
+            max_duration_seconds: MATCH_EXPIRATION_SECS,
+        }
+    );
+
     assert_eq!(token.balance(&player1), 900);
     assert_eq!(token.balance(&contract_id), 100);
 
@@ -108,8 +131,12 @@ fn test_create_and_join_match() {
     env.ledger().set_timestamp(1234);
     client.join_match(&game_code, &player2);
 
-    let expected_topics: Vec<Val> =
-        (Symbol::new(&env, "match_joined"), match_data.nonce).into_val(&env);
+    let expected_topics: Vec<Val> = (
+        Symbol::new(&env, "v1"),
+        symbol_short!("joined"),
+        game_code.clone(),
+    )
+        .into_val(&env);
     let joined_events: alloc::vec::Vec<_> = env
         .events()
         .all()
@@ -121,6 +148,7 @@ fn test_create_and_join_match() {
     assert_eq!(
         event,
         MatchJoinedEvent {
+            game_code: game_code.clone(),
             match_id: match_data.nonce,
             token: token.address.clone(),
             player_black: player2.clone(),
@@ -1509,7 +1537,7 @@ fn test_disqualification_and_redistribution() {
 
     approve(&env, &token, &player1, &contract_id, 1000);
     approve(&env, &token, &player2, &contract_id, 1000);
-    client.create_tournament(&tournament_id, &100, &8, &2, &0, &token.address);
+    client.create_tournament(&tournament_id, &100, &2, &2, &0, &token.address);
     client.join_tournament(&tournament_id, &player1);
     client.join_tournament(&tournament_id, &player2);
 
@@ -1911,6 +1939,46 @@ fn test_spectator_side_pool_isolates_white_and_black_stakes() {
     assert_eq!(stake(&c, PlayerColor::White), 0);
     // Players' wagers (200) plus all side stakes stay escrowed and segregated per side.
     assert_eq!(s.client.get_escrowed_balance(&s.token.address), 650);
+}
+
+#[test]
+fn test_match_side_bet_summary_reflects_pool_fee_and_closed_state() {
+    let env = Env::default();
+    let s = SideBetMatch::new(&env);
+
+    let empty = s.client.get_match_side_bet_summary(&s.game_code);
+    assert_eq!(
+        empty,
+        SideBetSummary {
+            total_white_bets: 0,
+            total_black_bets: 0,
+            betting_closed: false,
+            fee_bps: 0,
+        }
+    );
+
+    s.client.set_side_bet_fee_bps(&250);
+    let bettor = s.bettor(500);
+    s.bet(&bettor, &s.white, 100);
+    s.bet(&bettor, &s.black, 50);
+
+    let open = s.client.get_match_side_bet_summary(&s.game_code);
+    assert_eq!(
+        open,
+        SideBetSummary {
+            total_white_bets: 100,
+            total_black_bets: 50,
+            betting_closed: false,
+            fee_bps: 250,
+        }
+    );
+
+    s.client.close_side_betting(&s.game_code);
+    let closed = s.client.get_match_side_bet_summary(&s.game_code);
+    assert!(closed.betting_closed);
+    assert_eq!(closed.total_white_bets, 100);
+    assert_eq!(closed.total_black_bets, 50);
+    assert_eq!(closed.fee_bps, 250);
 }
 
 #[test]
@@ -3253,6 +3321,48 @@ fn test_reentrancy_guard_allows_normal_flow() {
 }
 
 #[test]
+fn test_reentrancy_guard_released_after_create_and_join() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let coordinator = Address::generate(&env);
+    let p1 = Address::generate(&env);
+    let p2 = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let (token, token_admin_client) = create_token_contract(&env, &token_admin);
+    token_admin_client.mint(&p1, &1000);
+    token_admin_client.mint(&p2, &1000);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500);
+    client.add_whitelisted_token(&token.address);
+
+    let lock_key = symbol_short!("reentr");
+    let gc = String::from_str(&env, "RAII_GAME");
+    approve(&env, &token, &p1, &contract_id, 1000);
+    approve(&env, &token, &p2, &contract_id, 1000);
+    client.create_match(&gc, &p1, &token.address, &100);
+    env.as_contract(&contract_id, || {
+        assert_eq!(
+            env.storage().instance().get::<_, bool>(&lock_key),
+            Some(false)
+        );
+    });
+
+    client.join_match(&gc, &p2);
+    env.as_contract(&contract_id, || {
+        assert_eq!(
+            env.storage().instance().get::<_, bool>(&lock_key),
+            Some(false)
+        );
+    });
+
+    // The guard's Drop released the lock, so another guarded entrypoint succeeds.
+    let gc2 = String::from_str(&env, "RAII_GAME2");
+    approve(&env, &token, &p1, &contract_id, 1000);
+    client.create_match(&gc2, &p1, &token.address, &100);
+}
+
+#[test]
 fn test_upgrade_requires_coordinator() {
     let env = Env::default();
     let coordinator = Address::generate(&env);
@@ -3814,6 +3924,93 @@ fn test_timelocked_unpause_workflow() {
 }
 
 #[test]
+fn test_cooldown_unpause_confirms_only_after_cooldown() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let guardian = Address::generate(&env);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500);
+    client.set_pause_guardian(&guardian);
+    client.guardian_pause(&guardian);
+    assert!(client.is_paused());
+
+    env.ledger().set_timestamp(1_000);
+    client.request_cooldown_unpause(&coordinator);
+    assert_eq!(
+        client.get_cooldown_unpause_unlock_time(),
+        Some(1_000 + UNPAUSE_COOLDOWN_SECONDS)
+    );
+
+    // One second before the cooldown ends, confirmation is rejected and the contract stays paused.
+    env.ledger()
+        .set_timestamp(1_000 + UNPAUSE_COOLDOWN_SECONDS - 1);
+    assert!(client.try_confirm_cooldown_unpause(&coordinator).is_err());
+    assert!(client.is_paused());
+
+    // Exactly at the unlock time, confirmation restores normal operation.
+    env.ledger().set_timestamp(1_000 + UNPAUSE_COOLDOWN_SECONDS);
+    client.confirm_cooldown_unpause(&coordinator);
+    assert!(!client.is_paused());
+    assert_eq!(client.get_cooldown_unpause_unlock_time(), None);
+}
+
+#[test]
+fn test_cooldown_unpause_can_be_aborted() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let guardian = Address::generate(&env);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500);
+    client.set_pause_guardian(&guardian);
+    client.guardian_pause(&guardian);
+
+    env.ledger().set_timestamp(1_000);
+    client.request_cooldown_unpause(&coordinator);
+    client.abort_cooldown_unpause(&coordinator);
+    assert_eq!(client.get_cooldown_unpause_unlock_time(), None);
+
+    // With the request aborted, confirming even after the cooldown has no effect.
+    env.ledger()
+        .set_timestamp(1_000 + UNPAUSE_COOLDOWN_SECONDS + 1);
+    assert!(client.try_confirm_cooldown_unpause(&coordinator).is_err());
+    assert!(client.is_paused());
+
+    // Aborting again with nothing pending is rejected.
+    assert!(client.try_abort_cooldown_unpause(&coordinator).is_err());
+}
+
+#[test]
+fn test_cooldown_unpause_rejects_non_admin_and_unpaused_contract() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let attacker = Address::generate(&env);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500);
+
+    // A request on a contract that is not paused is rejected.
+    assert!(client.try_request_cooldown_unpause(&coordinator).is_err());
+
+    client.pause();
+    assert!(client.is_paused());
+
+    // Only the coordinator/admin may request, confirm, or abort.
+    assert!(client.try_request_cooldown_unpause(&attacker).is_err());
+    client.request_cooldown_unpause(&coordinator);
+    assert!(client.try_confirm_cooldown_unpause(&attacker).is_err());
+    assert!(client.try_abort_cooldown_unpause(&attacker).is_err());
+    assert!(client.is_paused());
+}
+
+#[test]
 fn test_set_fee_bps_rejects_values_above_100_percent() {
     let env = Env::default();
     env.mock_all_auths();
@@ -4331,7 +4528,7 @@ fn test_batch_resolve_five_matches() {
         token_admin_client.mint(&p1, &1000);
         token_admin_client.mint(&p2, &1000);
 
-        let game_code = String::from_str(&env, &alloc::format!("GAME{}", i));
+        let game_code = String::from_str(&env, &alloc::format!("GAME{i}"));
         approve(&env, &token, &p1, &contract_id, 100);
         approve(&env, &token, &p2, &contract_id, 100);
         client.create_match(&game_code, &p1, &token.address, &100);
@@ -4347,7 +4544,7 @@ fn test_batch_resolve_five_matches() {
     client.batch_resolve_matches(&resolutions);
 
     for i in 0..5 {
-        let game_code = String::from_str(&env, &alloc::format!("GAME{}", i));
+        let game_code = String::from_str(&env, &alloc::format!("GAME{i}"));
         let m = client.get_match(&game_code);
         assert_eq!(m.status, MatchStatus::Resolved);
     }
@@ -6373,7 +6570,7 @@ mod extended_tests {
 
         approve(&env, &token, &player1, &contract_id, 1000);
         approve(&env, &token, &player2, &contract_id, 1000);
-        client.create_tournament(&tournament_id, &100, &8, &2, &0, &token.address);
+        client.create_tournament(&tournament_id, &100, &2, &2, &0, &token.address);
         client.join_tournament(&tournament_id, &player1);
         client.join_tournament(&tournament_id, &player2);
 
@@ -8460,7 +8657,7 @@ mod extended_tests {
             token_admin_client.mint(&p1, &1000);
             token_admin_client.mint(&p2, &1000);
 
-            let game_code = String::from_str(&env, &alloc::format!("GAME{}", i));
+            let game_code = String::from_str(&env, &alloc::format!("GAME{i}"));
             approve(&env, &token, &p1, &contract_id, 100);
             approve(&env, &token, &p2, &contract_id, 100);
             client.create_match(&game_code, &p1, &token.address, &100);
@@ -8476,7 +8673,7 @@ mod extended_tests {
         client.batch_resolve_matches(&resolutions);
 
         for i in 0..5 {
-            let game_code = String::from_str(&env, &alloc::format!("GAME{}", i));
+            let game_code = String::from_str(&env, &alloc::format!("GAME{i}"));
             let m = client.get_match(&game_code);
             assert_eq!(m.status, MatchStatus::Resolved);
         }
@@ -8563,7 +8760,7 @@ mod extended_tests {
 
         let mut streak5_found = false;
         for i in 1..=6 {
-            let game_code = String::from_str(&env, &alloc::format!("STREAK_GAME_{}", i));
+            let game_code = String::from_str(&env, &alloc::format!("STREAK_GAME_{i}"));
             client.create_match(&game_code, &player1, &token.address, &100);
             client.join_match(&game_code, &player2);
             client.resolve_match(&game_code, &Some(player1.clone()));
@@ -10012,6 +10209,81 @@ fn test_cancel_pending_match_emits_match_cancelled_event() {
 }
 
 #[test]
+fn test_creator_cancel_expired_match_refunds_creator_after_window() {
+    let env = Env::default();
+    let s = setup_cancel_event_test(&env);
+    let gc = String::from_str(&env, "CREATOR_EXP1");
+    s.client.create_match(&gc, &s.p1, &s.token.address, &100);
+    let balance_after_deposit = s.token.balance(&s.p1);
+    let created_at = s.client.get_match(&gc).created_at;
+
+    env.ledger()
+        .set_timestamp(created_at + CREATOR_CANCEL_WINDOW_SECS);
+    s.client.creator_cancel_expired_match(&s.p1, &gc);
+    // Events only cover the latest invocation, so read them before any other client call.
+    let events = collect_cancelled_events(&env, &s.contract_id);
+
+    assert_eq!(s.token.balance(&s.p1), balance_after_deposit + 100);
+    assert_eq!(s.client.get_match(&gc).status, MatchStatus::Refunded);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].reason, Symbol::new(&env, "expired"));
+}
+
+#[test]
+fn test_creator_cancel_expired_match_rejects_before_window() {
+    let env = Env::default();
+    let s = setup_cancel_event_test(&env);
+    let gc = String::from_str(&env, "CREATOR_EXP2");
+    s.client.create_match(&gc, &s.p1, &s.token.address, &100);
+    let created_at = s.client.get_match(&gc).created_at;
+
+    env.ledger()
+        .set_timestamp(created_at + CREATOR_CANCEL_WINDOW_SECS - 1);
+    let res = s.client.try_creator_cancel_expired_match(&s.p1, &gc);
+    assert_eq!(
+        res.unwrap_err(),
+        Ok(contract_error(EscrowErrorExt::MatchNotExpired as u32))
+    );
+    assert_eq!(s.client.get_match(&gc).status, MatchStatus::Pending);
+}
+
+#[test]
+fn test_creator_cancel_expired_match_rejects_joined_match() {
+    let env = Env::default();
+    let s = setup_cancel_event_test(&env);
+    let gc = String::from_str(&env, "CREATOR_EXP3");
+    s.client.create_match(&gc, &s.p1, &s.token.address, &100);
+    s.client.join_match(&gc, &s.p2);
+    let created_at = s.client.get_match(&gc).created_at;
+
+    env.ledger()
+        .set_timestamp(created_at + CREATOR_CANCEL_WINDOW_SECS);
+    let res = s.client.try_creator_cancel_expired_match(&s.p1, &gc);
+    assert_eq!(
+        res.unwrap_err(),
+        Ok(contract_error(EscrowError::MatchNotPending as u32))
+    );
+}
+
+#[test]
+fn test_creator_cancel_expired_match_rejects_non_creator() {
+    let env = Env::default();
+    let s = setup_cancel_event_test(&env);
+    let gc = String::from_str(&env, "CREATOR_EXP4");
+    s.client.create_match(&gc, &s.p1, &s.token.address, &100);
+    let created_at = s.client.get_match(&gc).created_at;
+
+    env.ledger()
+        .set_timestamp(created_at + CREATOR_CANCEL_WINDOW_SECS);
+    let res = s.client.try_creator_cancel_expired_match(&s.p2, &gc);
+    assert_eq!(
+        res.unwrap_err(),
+        Ok(contract_error(EscrowError::Unauthorized as u32))
+    );
+    assert_eq!(s.client.get_match(&gc).status, MatchStatus::Pending);
+}
+
+#[test]
 fn test_mutual_cancellation_emits_event_per_refunded_player() {
     let env = Env::default();
     let s = setup_cancel_event_test(&env);
@@ -10346,4 +10618,680 @@ fn test_extend_match_ttl_bumps_instance() {
     client.create_match(&game_code, &player1, &token.address, &100);
 
     client.extend_match_ttl(&game_code);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #738: Emergency Token Recovery (recover_stranded_tokens)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_recover_stranded_tokens_succeeds_for_surplus_and_emits_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let player1 = Address::generate(&env);
+    let player2 = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (token, token_admin_client) = create_token_contract(&env, &token_admin);
+    token_admin_client.mint(&player1, &1000);
+    token_admin_client.mint(&player2, &1000);
+
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500);
+    client.add_whitelisted_token(&token.address);
+
+    // Lock 200 tokens in an active match (100 from each player).
+    let game_code = String::from_str(&env, "RECOVER_SURPLUS_1");
+    approve(&env, &token, &player1, &contract_id, 100);
+    approve(&env, &token, &player2, &contract_id, 100);
+    client.create_match(&game_code, &player1, &token.address, &100);
+    client.join_match(&game_code, &player2);
+
+    // Simulate an accidental direct transfer of 350 tokens to the escrow contract.
+    token_admin_client.mint(&contract_id, &350);
+    assert_eq!(token.balance(&contract_id), 550);
+
+    // Admin recovers the 350 surplus tokens.
+    client.recover_stranded_tokens(&coordinator, &token.address, &recipient, &350);
+
+    // Verify (escrow, recovered) event was emitted with (token, recipient, amount).
+    let expected_topics: Vec<Val> = vec![
+        &env,
+        symbol_short!("escrow").into_val(&env),
+        symbol_short!("recovered").into_val(&env),
+    ];
+    let expected_data = (token.address.clone(), recipient.clone(), 350i128);
+    let found = env.events().all().iter().any(|e| {
+        e.0 == contract_id
+            && e.1 == expected_topics
+            && <(Address, Address, i128)>::try_from_val(&env, &e.2).ok()
+                == Some(expected_data.clone())
+    });
+    assert!(found, "expected (escrow, recovered) event");
+
+    assert_eq!(token.balance(&recipient), 350);
+    assert_eq!(token.balance(&contract_id), 200);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #11)")]
+fn test_recover_stranded_tokens_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let attacker = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (token, token_admin_client) = create_token_contract(&env, &token_admin);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500);
+
+    token_admin_client.mint(&contract_id, &500);
+
+    // Non-admin must fail with EscrowError::Unauthorized (#11).
+    client.recover_stranded_tokens(&attacker, &token.address, &attacker, &100);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #67)")]
+fn test_recover_stranded_tokens_blocks_withdrawing_locked_wagers() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let player1 = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (token, token_admin_client) = create_token_contract(&env, &token_admin);
+    token_admin_client.mint(&player1, &1000);
+
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500);
+    client.add_whitelisted_token(&token.address);
+
+    let game_code = String::from_str(&env, "RECOVER_LOCKED_1");
+    approve(&env, &token, &player1, &contract_id, 500);
+    client.create_match(&game_code, &player1, &token.address, &500);
+
+    // Accidental transfer of 100 tokens; total balance = 600, locked = 500, surplus = 100.
+    token_admin_client.mint(&contract_id, &100);
+
+    // Requesting 101 dips into locked player wager funds -> InsufficientRecoverableBalance (#67).
+    client.recover_stranded_tokens(&coordinator, &token.address, &recipient, &101);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #67)")]
+fn test_recover_stranded_tokens_rejects_non_positive_amount() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (token, token_admin_client) = create_token_contract(&env, &token_admin);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500);
+
+    token_admin_client.mint(&contract_id, &500);
+    client.recover_stranded_tokens(&coordinator, &token.address, &recipient, &0);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #737: ProtocolFeeCollected (fee_paid) Event on Match Settlement
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_resolve_match_emits_fee_paid_event_when_fee_positive() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let player1 = Address::generate(&env);
+    let player2 = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (token, token_admin_client) = create_token_contract(&env, &token_admin);
+    token_admin_client.mint(&player1, &1000);
+    token_admin_client.mint(&player2, &1000);
+
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500); // 5% fee
+    client.add_whitelisted_token(&token.address);
+
+    let game_code = String::from_str(&env, "FEE_EVENT_1");
+    approve(&env, &token, &player1, &contract_id, 1000);
+    approve(&env, &token, &player2, &contract_id, 1000);
+    client.create_match(&game_code, &player1, &token.address, &1000);
+    client.join_match(&game_code, &player2);
+    let m = client.get_match(&game_code);
+
+    client.resolve_match(&game_code, &Some(player1.clone()));
+
+    // Total pot = 2000, 5% fee = 100, recipient = coordinator.
+    let expected_topics: Vec<Val> = vec![
+        &env,
+        symbol_short!("escrow").into_val(&env),
+        symbol_short!("fee_paid").into_val(&env),
+    ];
+    let expected_data = (m.nonce, token.address.clone(), 100i128, coordinator.clone());
+    let found = env.events().all().iter().any(|e| {
+        e.0 == contract_id
+            && e.1 == expected_topics
+            && <(u64, Address, i128, Address)>::try_from_val(&env, &e.2).ok()
+                == Some(expected_data.clone())
+    });
+    assert!(found, "expected (escrow, fee_paid) event with fee payload");
+}
+
+#[test]
+fn test_resolve_match_draw_and_zero_fee_emit_no_fee_paid_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let player1 = Address::generate(&env);
+    let player2 = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (token, token_admin_client) = create_token_contract(&env, &token_admin);
+    token_admin_client.mint(&player1, &2000);
+    token_admin_client.mint(&player2, &2000);
+
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &0); // 0% fee
+    client.add_whitelisted_token(&token.address);
+
+    let fee_topics: Vec<Val> = vec![
+        &env,
+        symbol_short!("escrow").into_val(&env),
+        symbol_short!("fee_paid").into_val(&env),
+    ];
+
+    // 1. Draw resolution emits no fee_paid event.
+    let draw_code = String::from_str(&env, "FEE_DRAW_1");
+    approve(&env, &token, &player1, &contract_id, 1000);
+    approve(&env, &token, &player2, &contract_id, 1000);
+    client.create_match(&draw_code, &player1, &token.address, &1000);
+    client.join_match(&draw_code, &player2);
+    client.resolve_match(&draw_code, &None);
+
+    let has_fee_on_draw = env
+        .events()
+        .all()
+        .iter()
+        .any(|e| e.0 == contract_id && e.1 == fee_topics);
+    assert!(!has_fee_on_draw, "draw must not emit fee_paid event");
+
+    // 2. Zero-fee winner resolution emits no fee_paid event.
+    let zero_code = String::from_str(&env, "FEE_ZERO_1");
+    approve(&env, &token, &player1, &contract_id, 1000);
+    approve(&env, &token, &player2, &contract_id, 1000);
+    client.create_match(&zero_code, &player1, &token.address, &1000);
+    client.join_match(&zero_code, &player2);
+    client.resolve_match(&zero_code, &Some(player1.clone()));
+
+    let has_fee_on_zero = env
+        .events()
+        .all()
+        .iter()
+        .any(|e| e.0 == contract_id && e.1 == fee_topics);
+    assert!(
+        !has_fee_on_zero,
+        "zero-fee resolution must not emit fee_paid event"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #736: Player Match History Pagination (get_player_matches)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_get_player_matches_pagination_and_edge_cases() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let player1 = Address::generate(&env);
+    let player2 = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (token, token_admin_client) = create_token_contract(&env, &token_admin);
+    token_admin_client.mint(&player1, &10_000);
+    token_admin_client.mint(&player2, &10_000);
+
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500);
+    client.add_whitelisted_token(&token.address);
+
+    // Empty history returns empty Vec.
+    assert_eq!(client.get_player_matches(&player1, &0, &10).len(), 0);
+
+    // Create and resolve 5 matches so player1 & player2 accumulate history [1, 2, 3, 4, 5].
+    let codes = ["HIST_1", "HIST_2", "HIST_3", "HIST_4", "HIST_5"];
+    for code in codes {
+        let gc = String::from_str(&env, code);
+        approve(&env, &token, &player1, &contract_id, 100);
+        approve(&env, &token, &player2, &contract_id, 100);
+        client.create_match(&gc, &player1, &token.address, &100);
+        client.join_match(&gc, &player2);
+        client.resolve_match(&gc, &Some(player1.clone()));
+    }
+
+    // Exact slice extraction.
+    let page1 = client.get_player_matches(&player1, &0, &2);
+    assert_eq!(page1, vec![&env, 1u64, 2u64]);
+
+    let page2 = client.get_player_matches(&player1, &2, &2);
+    assert_eq!(page2, vec![&env, 3u64, 4u64]);
+
+    let page3 = client.get_player_matches(&player1, &4, &2);
+    assert_eq!(page3, vec![&env, 5u64]);
+
+    // Player2 also has all 5 match IDs recorded.
+    let p2_all = client.get_player_matches(&player2, &0, &10);
+    assert_eq!(p2_all, vec![&env, 1u64, 2u64, 3u64, 4u64, 5u64]);
+
+    // Offset >= total gracefully returns empty Vec without panicking.
+    assert_eq!(client.get_player_matches(&player1, &5, &10).len(), 0);
+    assert_eq!(client.get_player_matches(&player1, &999, &10).len(), 0);
+}
+
+#[test]
+fn test_get_player_matches_clamps_limit_to_max_page_size() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let player = Address::generate(&env);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500);
+
+    // Seed 65 match IDs directly in persistent storage for player to verify clamping at 50.
+    env.as_contract(&contract_id, || {
+        let mut ids = Vec::new(&env);
+        for i in 1u64..=65u64 {
+            ids.push_back(i);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::PlayerMatches(player.clone()), &ids);
+    });
+
+    // Requesting limit 100 is clamped to MAX_PAGE_SIZE (50).
+    let clamped = client.get_player_matches(&player, &0, &100);
+    assert_eq!(clamped.len(), MAX_PAGE_SIZE);
+    assert_eq!(clamped.get(0), Some(1u64));
+    assert_eq!(clamped.get(49), Some(50u64));
+
+    // Remaining 15 items start at offset 50.
+    let tail = client.get_player_matches(&player, &50, &100);
+    assert_eq!(tail.len(), 15);
+    assert_eq!(tail.get(0), Some(51u64));
+    assert_eq!(tail.get(14), Some(65u64));
+}
+
+#[test]
+fn test_player_tier_calculate_discounted_fee_bps() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let player = Address::generate(&env);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+
+    client.init(&coordinator, &500);
+
+    env.ledger().with_mut(|li| {
+        li.timestamp = 1_000;
+    });
+
+    // No tier set -> baseline
+    assert_eq!(client.get_player_tier(&player), None);
+    assert_eq!(client.calculate_discounted_fee_bps(&player, &500), 500);
+
+    // Standard -> 0% discount (500 bps)
+    client.set_player_tier(&coordinator, &player, &TierLevel::Standard, &2_000);
+    assert_eq!(
+        client.get_player_tier(&player),
+        Some(PlayerTierInfo {
+            tier: TierLevel::Standard,
+            expires_at: 2_000,
+        })
+    );
+    assert_eq!(client.calculate_discounted_fee_bps(&player, &500), 500);
+
+    // Bronze -> 10% discount (450 bps)
+    client.set_player_tier(&coordinator, &player, &TierLevel::Bronze, &2_000);
+    assert_eq!(client.calculate_discounted_fee_bps(&player, &500), 450);
+
+    // Silver -> 25% discount (375 bps)
+    client.set_player_tier(&coordinator, &player, &TierLevel::Silver, &2_000);
+    assert_eq!(client.calculate_discounted_fee_bps(&player, &500), 375);
+
+    // Gold -> 50% discount (250 bps)
+    client.set_player_tier(&coordinator, &player, &TierLevel::Gold, &2_000);
+    assert_eq!(client.calculate_discounted_fee_bps(&player, &500), 250);
+
+    // At exact expiration timestamp (<= expires_at) -> still active
+    env.ledger().with_mut(|li| {
+        li.timestamp = 2_000;
+    });
+    assert_eq!(client.calculate_discounted_fee_bps(&player, &500), 250);
+
+    // After expiration (> expires_at) -> falls back to baseline
+    env.ledger().with_mut(|li| {
+        li.timestamp = 2_001;
+    });
+    assert_eq!(client.calculate_discounted_fee_bps(&player, &500), 500);
+}
+
+#[test]
+fn test_player_tier_fee_discounts_in_resolve_match() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let player1 = Address::generate(&env);
+    let player2 = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let (token, token_admin_client) = create_token_contract(&env, &token_admin);
+    token_admin_client.mint(&player1, &100_000);
+    token_admin_client.mint(&player2, &100_000);
+
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+
+    client.init(&coordinator, &400); // 4% base fee (400 bps)
+    client.add_whitelisted_token(&token.address);
+
+    approve(&env, &token, &player1, &contract_id, 100_000);
+    approve(&env, &token, &player2, &contract_id, 100_000);
+
+    env.ledger().with_mut(|li| {
+        li.timestamp = 1_000;
+    });
+
+    // Each match: wager = 5_000 each -> total_staked = 10_000.
+    // Standard (400 bps): fee = 400
+    // Bronze (360 bps): fee = 360
+    // Silver (300 bps): fee = 300
+    // Gold (200 bps): fee = 200
+    let cases = [
+        ("TIER_STD", TierLevel::Standard, 400i128),
+        ("TIER_BRZ", TierLevel::Bronze, 360i128),
+        ("TIER_SLV", TierLevel::Silver, 300i128),
+        ("TIER_GLD", TierLevel::Gold, 200i128),
+    ];
+
+    let mut expected_coordinator_balance = 0i128;
+    for (code, tier, expected_fee) in cases {
+        client.set_player_tier(&coordinator, &player1, &tier, &5_000);
+        let game_code = String::from_str(&env, code);
+        client.create_match(&game_code, &player1, &token.address, &5_000);
+        client.join_match(&game_code, &player2);
+        client.resolve_match(&game_code, &Some(player1.clone()));
+
+        expected_coordinator_balance += expected_fee;
+        assert_eq!(token.balance(&coordinator), expected_coordinator_balance);
+    }
+
+    // Expired Gold tier falls back to full 400 bps fee (400)
+    env.ledger().with_mut(|li| {
+        li.timestamp = 5_001;
+    });
+    let expired_code = String::from_str(&env, "TIER_EXP");
+    client.create_match(&expired_code, &player1, &token.address, &5_000);
+    client.join_match(&expired_code, &player2);
+    client.resolve_match(&expired_code, &Some(player1.clone()));
+
+    expected_coordinator_balance += 400;
+    assert_eq!(token.balance(&coordinator), expected_coordinator_balance);
+}
+
+#[test]
+fn test_set_player_tier_designated_operator() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let operator = Address::generate(&env);
+    let player = Address::generate(&env);
+
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+
+    client.init(&coordinator, &500);
+    assert_eq!(client.get_tier_operator(), None);
+
+    client.set_tier_operator(&operator);
+    assert_eq!(client.get_tier_operator(), Some(operator.clone()));
+
+    env.ledger().with_mut(|li| {
+        li.timestamp = 1_000;
+    });
+
+    client.set_player_tier(&operator, &player, &TierLevel::Gold, &10_000);
+    assert_eq!(
+        client.get_player_tier(&player),
+        Some(PlayerTierInfo {
+            tier: TierLevel::Gold,
+            expires_at: 10_000,
+        })
+    );
+    assert_eq!(client.calculate_discounted_fee_bps(&player, &500), 250);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #11)")]
+fn test_set_player_tier_rejects_unauthorized_operator() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    let player = Address::generate(&env);
+
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+
+    client.init(&coordinator, &500);
+
+    client.set_player_tier(&outsider, &player, &TierLevel::Gold, &10_000);
+}
+
+#[test]
+fn test_set_arbiters_rejects_non_coordinator() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let attacker = Address::generate(&env);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500);
+
+    let mut arbiters = Vec::new(&env);
+    arbiters.push_back(attacker.clone());
+    let res = client.try_set_arbiters(&attacker, &arbiters, &1);
+    assert_eq!(
+        res,
+        Err(Ok(contract_error(EscrowError::Unauthorized as u32)))
+    );
+}
+
+#[test]
+fn test_set_arbiters_allows_coordinator() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+    client.init(&coordinator, &500);
+
+    let mut arbiters = Vec::new(&env);
+    arbiters.push_back(Address::generate(&env));
+    arbiters.push_back(Address::generate(&env));
+    client.set_arbiters(&coordinator, &arbiters, &2);
+}
+
+#[test]
+fn test_get_tournament_participants_pagination_and_bounds() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(token_admin);
+    let token = token_id.address();
+    let token_client = TokenClient::new(&env, &token);
+    let token_admin_client = TokenAdminClient::new(&env, &token);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+
+    client.init(&coordinator, &500);
+    client.add_whitelisted_token(&token);
+
+    // Missing tournament returns InvalidTournament
+    let missing = String::from_str(&env, "MISSING-TOURN");
+    assert_eq!(
+        client.try_get_tournament_participants(&missing, &0, &10),
+        Err(Ok(EscrowError::InvalidTournament))
+    );
+
+    // Empty tournament returns empty Vec
+    let tourn_id = String::from_str(&env, "TOURN-PAGE");
+    client.create_tournament(&tourn_id, &100, &100, &2, &1000, &token);
+    assert_eq!(
+        client.get_tournament_participants(&tourn_id, &0, &10).len(),
+        0
+    );
+
+    // Register 55 participants (> MAX_PAGE_SIZE = 50)
+    let mut expected = Vec::new(&env);
+    for _ in 0..55 {
+        let p = Address::generate(&env);
+        token_admin_client.mint(&p, &100);
+        token_client.approve(&p, &contract_id, &100, &(env.ledger().sequence() + 100));
+        client.join_tournament(&tourn_id, &p);
+        expected.push_back(p);
+    }
+
+    // limit == 0 returns empty
+    assert_eq!(
+        client.get_tournament_participants(&tourn_id, &0, &0).len(),
+        0
+    );
+
+    // offset past end returns empty
+    assert_eq!(
+        client
+            .get_tournament_participants(&tourn_id, &55, &10)
+            .len(),
+        0
+    );
+    assert_eq!(
+        client
+            .get_tournament_participants(&tourn_id, &100, &10)
+            .len(),
+        0
+    );
+
+    // limit > MAX_PAGE_SIZE (50) is clamped to 50
+    let page1 = client.get_tournament_participants(&tourn_id, &0, &100);
+    assert_eq!(page1.len(), 50);
+    assert_eq!(page1.get(0), expected.get(0));
+    assert_eq!(page1.get(49), expected.get(49));
+
+    // Remaining 5 items + u32::MAX overflow guard
+    let page2 = client.get_tournament_participants(&tourn_id, &50, &u32::MAX);
+    assert_eq!(page2.len(), 5);
+    assert_eq!(page2.get(0), expected.get(50));
+    assert_eq!(page2.get(4), expected.get(54));
+}
+
+#[test]
+fn test_tournament_cancelled_and_refund_claimed_typed_events() {
+    use soroban_sdk::{testutils::Events as _, TryFromVal};
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator = Address::generate(&env);
+    let p1 = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(token_admin);
+    let token = token_id.address();
+    let token_client = TokenClient::new(&env, &token);
+    let token_admin_client = TokenAdminClient::new(&env, &token);
+    let contract_id = env.register(ChessterEscrow, ());
+    let client = ChessterEscrowClient::new(&env, &contract_id);
+
+    client.init(&coordinator, &500);
+    client.add_whitelisted_token(&token);
+    token_admin_client.mint(&p1, &500);
+    token_client.approve(&p1, &contract_id, &500, &(env.ledger().sequence() + 100));
+
+    let tourn_id = String::from_str(&env, "TOURN-EVT");
+    client.create_tournament(&tourn_id, &250, &4, &2, &1000, &token);
+    client.join_tournament(&tourn_id, &p1);
+
+    client.cancel_tournament(&tourn_id);
+    let cancel_events = env.events().all();
+    let mut found_cancel = false;
+    for (_addr, topics, data) in cancel_events.iter() {
+        if topics.len() == 2 {
+            let t0 = soroban_sdk::Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok();
+            let t1 = soroban_sdk::Symbol::try_from_val(&env, &topics.get(1).unwrap()).ok();
+            if t0 == Some(soroban_sdk::symbol_short!("tourn"))
+                && t1 == Some(soroban_sdk::symbol_short!("cancel"))
+            {
+                let evt = TournamentCancelledEvent::try_from_val(&env, &data).unwrap();
+                assert_eq!(evt.tournament_id, tourn_id);
+                assert_eq!(evt.token, token);
+                assert_eq!(evt.participant_count, 1);
+                assert_eq!(evt.total_pool, 250);
+                found_cancel = true;
+            }
+        }
+    }
+    assert!(found_cancel, "TournamentCancelledEvent not emitted");
+
+    client.claim_tournament_refund(&tourn_id, &p1);
+    let refund_events = env.events().all();
+    let mut found_refund = false;
+    for (_addr, topics, data) in refund_events.iter() {
+        if topics.len() == 2 {
+            let t0 = soroban_sdk::Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok();
+            let t1 = soroban_sdk::Symbol::try_from_val(&env, &topics.get(1).unwrap()).ok();
+            if t0 == Some(soroban_sdk::symbol_short!("tourn"))
+                && t1 == Some(soroban_sdk::symbol_short!("refund"))
+            {
+                let evt = TournamentRefundClaimedEvent::try_from_val(&env, &data).unwrap();
+                assert_eq!(evt.tournament_id, tourn_id);
+                assert_eq!(evt.player, p1);
+                assert_eq!(evt.token, token);
+                assert_eq!(evt.amount, 250);
+                found_refund = true;
+            }
+        }
+    }
+    assert!(found_refund, "TournamentRefundClaimedEvent not emitted");
 }

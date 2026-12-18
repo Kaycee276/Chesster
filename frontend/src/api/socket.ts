@@ -8,10 +8,25 @@ export interface ChatMessage {
   createdAt: string;
 }
 
+export interface SpectatorCountEvent {
+	count: number;
+	list?: Array<{ address: string; username?: string | null }>;
+}
+
 export interface SpectatorReaction {
   id: string;
   emoji: string;
   xOffset: number;
+}
+
+/** A spectator currently watching a game, as reported by spectator presence events (#705). */
+export interface SpectatorPresence {
+  address: string;
+  name?: string;
+  rating?: number;
+  /** Unix epoch milliseconds when the spectator joined. */
+  joinedAt?: number;
+  badge?: "master" | "verified" | "organizer";
 }
 
 /** Payload of the server's presence/reconnection events (#317). */
@@ -31,10 +46,47 @@ export interface MatchReadyEvent {
   color: "white" | "black";
 }
 
+/** A waiting public game shown in the open-challenges lobby feed. */
+export interface OpenChallenge {
+  gameCode: string;
+  creatorAddress: string;
+  creatorUsername?: string | null;
+  creatorElo: number;
+  timeControlSeconds: number;
+  timeIncrementSeconds: number;
+  variant: string;
+  wagerAmount: number;
+  tokenSymbol?: string;
+  tokenAddress?: string | null;
+  createdAt: string;
+}
+
+export interface LobbyChallengeRemoved {
+  gameCode: string;
+  reason?: "matched" | "cancelled" | string;
+}
+
+export interface LobbyChallengeMatched extends LobbyChallengeRemoved {
+  matchedBy?: string | null;
+}
+
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || "http://localhost:3000/";
 
 // Latency measurement interval (Issue #401)
 const LATENCY_CHECK_INTERVAL = 10000; // 10 seconds
+
+/** Full tournament refresh pushed to a tournament room (Issue #895). */
+export interface TournamentUpdatedEvent {
+  tournamentId: string;
+  tournament?: Record<string, unknown> & { bracket_matches?: unknown[] };
+  bracket_matches?: unknown[];
+}
+
+/** Single bracket match change pushed to a tournament room (Issue #895). */
+export interface BracketMatchUpdatedEvent {
+  tournamentId: string;
+  match: Record<string, unknown>;
+}
 
 class SocketService {
   private socket: Socket | null = null;
@@ -189,8 +241,63 @@ class SocketService {
     this.socket?.off("spectator:reaction");
   }
 
+  onSpectatorJoined(callback: (data: SpectatorPresence) => void) {
+    this.socket?.off("spectator_joined");
+    this.socket?.on("spectator_joined", callback);
+  }
+
+  onSpectatorLeft(callback: (data: { address: string }) => void) {
+    this.socket?.off("spectator_left");
+    this.socket?.on("spectator_left", callback);
+  }
+
+  offSpectatorPresence() {
+    this.socket?.off("spectator_joined");
+    this.socket?.off("spectator_left");
+  }
+
   offChatMessage() {
     this.socket?.off("chat-message");
+  }
+
+  /** Join the live room for a tournament bracket (Issue #895). */
+  joinTournament(tournamentId: string) {
+    this.socket?.emit("join-tournament", { tournamentId });
+  }
+
+  /** Leave a tournament bracket room. */
+  leaveTournament(tournamentId: string) {
+    this.socket?.emit("leave-tournament", { tournamentId });
+  }
+
+  /**
+   * Subscribe to live bracket updates for a tournament room. Returns an
+   * unsubscribe function that removes exactly these listeners.
+   */
+  onTournamentBracketUpdates(handlers: {
+    onTournamentUpdated?: (data: TournamentUpdatedEvent) => void;
+    onBracketMatchUpdated?: (data: BracketMatchUpdatedEvent) => void;
+    onConnectionChange?: (connected: boolean) => void;
+  }): () => void {
+    const socket = this.socket;
+    if (!socket) return () => {};
+    const handleConnect = () => handlers.onConnectionChange?.(true);
+    const handleDisconnect = () => handlers.onConnectionChange?.(false);
+    const tournamentUpdated = handlers.onTournamentUpdated;
+    const matchUpdated = handlers.onBracketMatchUpdated;
+
+    if (tournamentUpdated) socket.on("tournament_updated", tournamentUpdated);
+    if (matchUpdated) socket.on("bracket_match_updated", matchUpdated);
+    socket.on("connect", handleConnect);
+    socket.on("disconnect", handleDisconnect);
+    handlers.onConnectionChange?.(socket.connected);
+
+    return () => {
+      if (tournamentUpdated) socket.off("tournament_updated", tournamentUpdated);
+      if (matchUpdated) socket.off("bracket_match_updated", matchUpdated);
+      socket.off("connect", handleConnect);
+      socket.off("disconnect", handleDisconnect);
+    };
   }
 
   onTournamentMatchCompleted(callback: (data: unknown) => void) {
@@ -248,6 +355,60 @@ class SocketService {
   offOpponentReconnected() {
     this.socket?.off("player_reconnected");
     this.socket?.off("player-reconnected");
+  }
+
+  onSpectatorCountUpdate(callback: (data: SpectatorCountEvent) => void) {
+    this.socket?.off("spectator_count_update");
+    this.socket?.on("spectator_count_update", callback);
+  }
+
+  offSpectatorCountUpdate() {
+    this.socket?.off("spectator_count_update");
+  }
+
+  // ── Open challenges lobby feed ─────────────────────────────────────────
+  joinLobbyFeed() {
+    this.socket?.emit("join-lobby-feed");
+  }
+
+  leaveLobbyFeed() {
+    this.socket?.emit("leave-lobby-feed");
+  }
+
+  onLobbyConnect(callback: () => void) {
+    this.socket?.on("connect", callback);
+  }
+
+  offLobbyConnect(callback?: () => void) {
+    if (callback) this.socket?.off("connect", callback);
+    else this.socket?.off("connect");
+  }
+
+  onChallengeCreated(callback: (challenge: OpenChallenge) => void) {
+    this.socket?.on("lobby:challenge_created", callback);
+  }
+
+  offChallengeCreated(callback?: (challenge: OpenChallenge) => void) {
+    if (callback) this.socket?.off("lobby:challenge_created", callback);
+    else this.socket?.off("lobby:challenge_created");
+  }
+
+  onChallengeRemoved(callback: (event: LobbyChallengeRemoved) => void) {
+    this.socket?.on("lobby:challenge_removed", callback);
+  }
+
+  offChallengeRemoved(callback?: (event: LobbyChallengeRemoved) => void) {
+    if (callback) this.socket?.off("lobby:challenge_removed", callback);
+    else this.socket?.off("lobby:challenge_removed");
+  }
+
+  onChallengeMatched(callback: (event: LobbyChallengeMatched) => void) {
+    this.socket?.on("lobby:challenge_matched", callback);
+  }
+
+  offChallengeMatched(callback?: (event: LobbyChallengeMatched) => void) {
+    if (callback) this.socket?.off("lobby:challenge_matched", callback);
+    else this.socket?.off("lobby:challenge_matched");
   }
 }
 

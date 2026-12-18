@@ -6,11 +6,13 @@ import { useWalletStore } from "../store/walletStore";
 import { api } from "../api/gameApi";
 import ChessBoard from "../components/ChessBoard";
 import DisconnectBanner from "../components/DisconnectBanner";
+import KeyboardShortcutsModal from "../components/KeyboardShortcutsModal";
 import { useGraceCountdown } from "../hooks/useGraceCountdown";
 import { socketService, type OpponentStatusEvent } from "../api/socket";
 import { depositXLM } from "../services/stellarService";
 import WalletDropdown from "../components/WalletDropdown";
 import EscrowRecoveryModal from "../components/EscrowRecoveryModal";
+import MobileDrawer from "../components/MobileDrawer";
 
 interface GameInfo {
   wager_amount?: number | null;
@@ -184,6 +186,7 @@ export default function GamePage() {
   const [gameInfo, setGameInfo] = useState<GameInfo | null>(null);
   const [fetchingInfo, setFetchingInfo] = useState(true);
   const [joinStep, setJoinStep] = useState<JoinStep>("idle");
+  const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
 
   // Fetch game info on mount (for wager display + validity check)
   useEffect(() => {
@@ -250,13 +253,22 @@ export default function GamePage() {
     }
   };
 
-  // Already a player → show board
+  // Already a player → show board & responsive layout
   if (storedGameCode === gameCode && playerColor) {
     return (
-      <div className="h-dvh max-h-dvh w-dvw overflow-hidden flex flex-col bg-(--bg)">
+      <div className="h-dvh max-h-dvh w-dvw overflow-hidden flex flex-col bg-(--bg) relative">
         {/* Opponent disconnect/reconnect banner above the board (#317). */}
         <OpponentDisconnectBanner />
-        <ChessBoard />
+        <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
+          <ChessBoard onOpenShortcuts={() => setIsShortcutsOpen(true)} />
+        </div>
+        {/* Responsive mobile bottom drawer layout (#684) */}
+        <MobileDrawer />
+        {/* Keyboard shortcut helper (#750) */}
+        <KeyboardShortcutsModal
+          isOpen={isShortcutsOpen}
+          onClose={() => setIsShortcutsOpen(false)}
+        />
         <EscrowRecoveryTrigger gameCode={gameCode!} />
       </div>
     );

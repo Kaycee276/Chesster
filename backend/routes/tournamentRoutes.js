@@ -1,17 +1,40 @@
 const express = require("express");
 const router = express.Router();
 const tournamentController = require("../controllers/tournamentController");
+const { requireAuth } = require("../middleware/authMiddleware");
+const { createRateLimiter } = require("../middleware/rateLimiter");
 const {
 	validate,
 	listTournamentsSchema,
+	createTournamentSchema,
 	tournamentIdSchema,
 	registerPlayerSchema,
+	matchAuditTrailParamsSchema,
 } = require("../middleware/validateTournament");
+
+const createTournamentLimiter = createRateLimiter({
+	windowMs: Number(process.env.TOURNAMENT_CREATE_RATE_LIMIT_WINDOW_MS) || 60 * 1000,
+	max: Number(process.env.TOURNAMENT_CREATE_RATE_LIMIT_MAX) || 10,
+	message: "Too many tournament creation requests, please try again later.",
+});
+
+router.get(
+	"/tournaments/:tournamentId/matches/:matchId/audit-trail",
+	validate(matchAuditTrailParamsSchema, "params"),
+	tournamentController.getMatchAuditTrail,
+);
 
 router.get(
 	"/tournaments",
 	validate(listTournamentsSchema, "query"),
 	tournamentController.listTournaments,
+);
+
+router.post(
+	"/tournaments",
+	createTournamentLimiter,
+	validate(createTournamentSchema, "body"),
+	tournamentController.createTournament,
 );
 
 router.get(
@@ -38,6 +61,12 @@ router.get(
 	tournamentController.getTournamentBracket,
 );
 
+router.get(
+	"/tournaments/:id/standings",
+	validate(tournamentIdSchema, "params"),
+	tournamentController.getTournamentStandings,
+);
+
 router.post(
 	"/tournaments/:id/register",
 	validate(tournamentIdSchema, "params"),
@@ -45,4 +74,12 @@ router.post(
 	tournamentController.registerPlayer,
 );
 
+router.delete(
+	"/tournaments/:id/register",
+	requireAuth,
+	validate(tournamentIdSchema, "params"),
+	tournamentController.withdrawPlayer,
+);
+
 module.exports = router;
+module.exports.createTournamentLimiter = createTournamentLimiter;

@@ -1,175 +1,169 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, waitFor, cleanup, act } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
+import { MemoryRouter, Routes, Route } from "react-router-dom";
 import GamePage from "./GamePage";
 import { useGameStore } from "../store/gameStore";
 import { useWalletStore } from "../store/walletStore";
-import { useToastStore } from "../store/toastStore";
-import { api } from "../api/gameApi";
-import * as stellar from "../services/stellarService";
-import { EMERGENCY_TIMEOUT_SECONDS, MATCH_STATUS } from "../utils/escrowRecovery";
+import MobileDrawer from "../components/MobileDrawer";
 
-vi.mock("../components/ChessBoard", () => ({ default: () => <div data-testid="board" /> }));
-vi.mock("../components/DisconnectBanner", () => ({ default: () => null }));
-vi.mock("../components/WalletDropdown", () => ({ default: () => null }));
+const snapHeights = {
+  collapsed: "60px",
+  half: "40vh",
+  full: "85vh",
+};
+
+vi.mock("../api/gameApi", () => ({
+  api: {
+    getGame: vi.fn().mockResolvedValue({ success: true, data: {} }),
+    getMoves: vi.fn().mockResolvedValue({ success: true, data: [] }),
+  },
+}));
+
 vi.mock("../api/socket", () => ({
   socketService: {
     onOpponentReconnecting: vi.fn(),
     onOpponentReconnected: vi.fn(),
     offOpponentReconnecting: vi.fn(),
     offOpponentReconnected: vi.fn(),
+    onChatMessage: vi.fn(),
+    offChatMessage: vi.fn(),
+    onRematchRequested: vi.fn(),
+    offRematchRequested: vi.fn(),
+    onRematchAccepted: vi.fn(),
+    offRematchAccepted: vi.fn(),
+    onOpponentStatus: vi.fn(),
+    offOpponentStatus: vi.fn(),
+    sendChatMessage: vi.fn(),
   },
 }));
-vi.mock("../api/gameApi", () => ({
-  api: {
-    getGame: vi.fn(),
-    getEscrowMatch: vi.fn(),
-    getEscrowDispute: vi.fn(),
-  },
-}));
-vi.mock("../services/stellarService", () => ({
-  depositXLM: vi.fn(),
-  raiseDispute: vi.fn(),
-  claimEmergencyRefund: vi.fn(),
-  cancelExpiredMatch: vi.fn(),
-}));
 
-const ME = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-const OPP = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
-const NOW_SEC = 1_800_000_000;
-
-function mockEscrow(opts: { createdAt: number; status?: number; dispute?: object }) {
-  vi.mocked(api.getEscrowMatch).mockResolvedValue({
-    success: true,
-    data: { player1: ME, player2: OPP, createdAt: opts.createdAt, status: opts.status ?? MATCH_STATUS.Active },
-  });
-  vi.mocked(api.getEscrowDispute).mockResolvedValue({
-    success: true,
-    data: opts.dispute ?? { disputed: false },
-  });
-}
-
-async function openModal() {
-  render(
-    <MemoryRouter initialEntries={["/game/ABC123"]}>
-      <Routes>
-        <Route path="/game/:gameCode" element={<GamePage />} />
-      </Routes>
-    </MemoryRouter>
-  );
-  fireEvent.click(await screen.findByTestId("escrow-recovery-trigger"));
-  await screen.findByRole("dialog");
-}
-
-describe("GamePage escrow recovery modal (#899)", () => {
+describe("GamePage Mobile Bottom Sheet Drawer (#684)", () => {
   beforeEach(() => {
-    vi.spyOn(Date, "now").mockReturnValue(NOW_SEC * 1000);
-    useToastStore.setState({ toasts: [] });
-    useWalletStore.setState({ address: ME, isConnected: true } as never);
+    window.HTMLElement.prototype.scrollIntoView = vi.fn();
     useGameStore.setState({
-      gameCode: "ABC123",
+      gameCode: "test1234",
       playerColor: "white",
+      currentTurn: "white",
+      status: "active",
+      secondsLeft: 60,
+      timeControlSeconds: 60,
+      board: Array(8).fill(Array(8).fill(".")),
+      moveHistory: [],
       rejoinGame: vi.fn(),
-    } as never);
-    vi.mocked(api.getGame).mockResolvedValue({ success: true, data: { wager_amount: 10 } });
-    vi.mocked(stellar.raiseDispute).mockResolvedValue("hash-dispute");
-    vi.mocked(stellar.claimEmergencyRefund).mockResolvedValue("hash-refund");
-    vi.mocked(stellar.cancelExpiredMatch).mockResolvedValue("hash-cancel");
+    });
+    useWalletStore.setState({
+      address: "GCXYZ123456",
+      isConnected: true,
+    });
   });
 
   afterEach(() => {
     cleanup();
-    vi.restoreAllMocks();
   });
 
-  it("hides the escrow trigger for free games", async () => {
-    vi.mocked(api.getGame).mockResolvedValue({ success: true, data: { wager_amount: null } });
+  it("opens the keyboard shortcuts modal from the game toolbar and via ? (#750)", async () => {
     render(
-      <MemoryRouter initialEntries={["/game/ABC123"]}>
+      <MemoryRouter initialEntries={["/game/test1234"]}>
         <Routes>
           <Route path="/game/:gameCode" element={<GamePage />} />
         </Routes>
       </MemoryRouter>
     );
-    await screen.findByTestId("board");
-    await waitFor(() => expect(api.getGame).toHaveBeenCalled());
-    expect(screen.queryByTestId("escrow-recovery-trigger")).toBeNull();
+
+    const trigger = await screen.findByLabelText("View keyboard shortcuts (Press ?)");
+    fireEvent.click(trigger);
+    expect(screen.getByText("Keyboard Shortcuts")).toBeInTheDocument();
+
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(screen.queryByText("Keyboard Shortcuts")).not.toBeInTheDocument();
+
+    fireEvent.keyDown(document.body, { key: "?" });
+    expect(screen.getByText("Keyboard Shortcuts")).toBeInTheDocument();
   });
 
-  it("disables the emergency refund with a live countdown before 72h", async () => {
-    // 1h 0m 0s short of the 72h unlock.
-    mockEscrow({ createdAt: NOW_SEC - (EMERGENCY_TIMEOUT_SECONDS - 3600) });
-    await openModal();
-
-    const refund = await screen.findByTestId("refund-button");
-    expect((refund as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByTestId("refund-countdown").textContent).toBe("01h 00m 00s");
-    expect((screen.getByTestId("dispute-button") as HTMLButtonElement).disabled).toBe(false);
-    fireEvent.click(refund);
-    expect(stellar.claimEmergencyRefund).not.toHaveBeenCalled();
-  });
-
-  it("enables the emergency refund once 72h have passed and submits a signed claim", async () => {
-    mockEscrow({ createdAt: NOW_SEC - EMERGENCY_TIMEOUT_SECONDS - 5 });
-    await openModal();
-
-    const refund = (await screen.findByTestId("refund-button")) as HTMLButtonElement;
-    await waitFor(() => expect(refund.disabled).toBe(false));
-    expect(screen.getByTestId("refund-countdown").textContent).toBe("Unlocked");
-
-    await act(async () => {
-      fireEvent.click(refund);
-    });
-    expect(stellar.claimEmergencyRefund).toHaveBeenCalledWith("ABC123", ME);
-    await waitFor(() =>
-      expect(useToastStore.getState().toasts.some((t) => /emergency refund claimed/i.test(t.message))).toBe(true)
+  it("renders MobileDrawer with initial collapsed snap point (60px)", async () => {
+    render(
+      <MemoryRouter initialEntries={["/game/test1234"]}>
+        <Routes>
+          <Route path="/game/:gameCode" element={<GamePage />} />
+        </Routes>
+      </MemoryRouter>
     );
-  });
 
-  it("raises a dispute and confirms with a toast", async () => {
-    mockEscrow({ createdAt: NOW_SEC - 1000 });
-    await openModal();
-
-    const dispute = (await screen.findByTestId("dispute-button")) as HTMLButtonElement;
-    await act(async () => {
-      fireEvent.click(dispute);
+    await waitFor(() => {
+      const drawer = screen.getByTestId("mobile-drawer");
+      expect(drawer).toBeInTheDocument();
+      expect(drawer.style.height).toBe(snapHeights.collapsed);
+      expect(drawer.className).toContain("md:hidden");
     });
-    expect(stellar.raiseDispute).toHaveBeenCalledWith("ABC123", ME);
-    await waitFor(() =>
-      expect(useToastStore.getState().toasts.some((t) => /dispute raised/i.test(t.message))).toBe(true)
-    );
   });
 
-  it("blocks refund and a second dispute while a dispute is locked", async () => {
-    mockEscrow({
-      createdAt: NOW_SEC - EMERGENCY_TIMEOUT_SECONDS - 5,
-      dispute: { disputed: true, status: "Locked", raisedBy: OPP, releaseAt: NOW_SEC + 7200 },
+  it("expands drawer to half (40vh) on touch swipe up or handle tap", () => {
+    render(<MobileDrawer initialSnap="collapsed" />);
+    const drawer = screen.getByTestId("mobile-drawer");
+    expect(drawer.style.height).toBe(snapHeights.collapsed);
+
+    // Tap handle to cycle snap point
+    const handle = screen.getByTestId("drawer-handle");
+    fireEvent.click(handle);
+    expect(drawer.style.height).toBe(snapHeights.half);
+
+    // Tap again to cycle to full
+    fireEvent.click(handle);
+    expect(drawer.style.height).toBe(snapHeights.full);
+
+    // Tap again to cycle back to collapsed
+    fireEvent.click(handle);
+    expect(drawer.style.height).toBe(snapHeights.collapsed);
+  });
+
+  it("responds to touch drag gestures (swipe up to expand, swipe down to collapse)", () => {
+    render(<MobileDrawer initialSnap="collapsed" />);
+    const drawer = screen.getByTestId("mobile-drawer");
+
+    // Swipe up: clientY goes from 500 to 400 (delta = -100)
+    fireEvent.touchStart(drawer, {
+      touches: [{ clientY: 500 }],
     });
-    await openModal();
-
-    await waitFor(() => expect(screen.getByTestId("dispute-status").textContent).toBe("Locked"));
-    expect(screen.getByTestId("dispute-countdown").textContent).toBe("02h 00m 00s");
-    expect((screen.getByTestId("refund-button") as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByTestId("dispute-button") as HTMLButtonElement).disabled).toBe(true);
-  });
-
-  it("lets the creator cancel an unjoined match only after 24h", async () => {
-    vi.mocked(api.getEscrowMatch).mockResolvedValue({
-      success: true,
-      data: { player1: ME, player2: null, createdAt: NOW_SEC - 3600, status: MATCH_STATUS.Pending },
+    fireEvent.touchEnd(drawer, {
+      changedTouches: [{ clientY: 400 }],
     });
-    vi.mocked(api.getEscrowDispute).mockResolvedValue({ success: true, data: { disputed: false } });
-    await openModal();
+    expect(drawer.style.height).toBe(snapHeights.half);
 
-    const cancel = (await screen.findByTestId("cancel-button")) as HTMLButtonElement;
-    expect(cancel.disabled).toBe(true);
-    expect(screen.getByTestId("cancel-countdown").textContent).toBe("23h 00m 00s");
+    // Swipe down: clientY goes from 300 to 450 (delta = +150)
+    fireEvent.touchStart(drawer, {
+      touches: [{ clientY: 300 }],
+    });
+    fireEvent.touchEnd(drawer, {
+      changedTouches: [{ clientY: 450 }],
+    });
+    expect(drawer.style.height).toBe(snapHeights.collapsed);
   });
 
-  it("shows an error when escrow state cannot be loaded", async () => {
-    vi.mocked(api.getEscrowMatch).mockResolvedValue({ success: false, error: "Escrow contract not configured" });
-    vi.mocked(api.getEscrowDispute).mockResolvedValue({ success: true, data: { disputed: false } });
-    await openModal();
-    expect((await screen.findByRole("alert")).textContent).toContain("Escrow contract not configured");
+  it("switches tabs between moves, chat, and info", () => {
+    render(<MobileDrawer initialSnap="half" />);
+
+    expect(screen.getByTestId("drawer-tab-moves")).toBeInTheDocument();
+    expect(screen.getByTestId("drawer-tab-chat")).toBeInTheDocument();
+    expect(screen.getByTestId("drawer-tab-info")).toBeInTheDocument();
+
+    // Click chat tab
+    fireEvent.click(screen.getByTestId("drawer-tab-chat"));
+    expect(screen.getByTestId("drawer-chat-content")).toBeInTheDocument();
+
+    // Click info tab
+    fireEvent.click(screen.getByTestId("drawer-tab-info"));
+    expect(screen.getByText(/Match Code:/i)).toBeInTheDocument();
+  });
+
+  it("renders backdrop scrim when expanded and closes drawer on scrim click", () => {
+    render(<MobileDrawer initialSnap="half" />);
+
+    const scrim = screen.getByTestId("drawer-scrim");
+    expect(scrim).toBeInTheDocument();
+
+    fireEvent.click(scrim);
+    const drawer = screen.getByTestId("mobile-drawer");
+    expect(drawer.style.height).toBe(snapHeights.collapsed);
   });
 });

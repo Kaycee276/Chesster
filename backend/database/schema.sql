@@ -145,3 +145,258 @@ CREATE POLICY "Allow all operations on users" ON users FOR ALL USING (true);
 -- Migration: undo/takeback request support (feat #54)
 ALTER TABLE games ADD COLUMN IF NOT EXISTS undo_request VARCHAR(10);
 ALTER TABLE games ADD COLUMN IF NOT EXISTS undo_request_at TIMESTAMP WITH TIME ZONE;
+
+-- Migration 037: player achievement definitions and unlocks
+CREATE TABLE IF NOT EXISTS achievement_definitions (
+  key VARCHAR(64) PRIMARY KEY,
+  title VARCHAR(120) NOT NULL,
+  description TEXT NOT NULL,
+  category VARCHAR(32) NOT NULL,
+  tier VARCHAR(20) NOT NULL,
+  xp_reward INTEGER NOT NULL DEFAULT 0 CHECK (xp_reward >= 0),
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS player_achievements (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  wallet_address VARCHAR(255) NOT NULL,
+  achievement_key VARCHAR(64) NOT NULL REFERENCES achievement_definitions(key) ON DELETE RESTRICT,
+  source_game_id UUID REFERENCES games(id) ON DELETE SET NULL,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  unlocked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (wallet_address, achievement_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_player_achievements_wallet_unlocked
+  ON player_achievements (wallet_address, unlocked_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_player_achievements_achievement_key
+  ON player_achievements (achievement_key);
+
+CREATE INDEX IF NOT EXISTS idx_player_achievements_source_game
+  ON player_achievements (source_game_id)
+  WHERE source_game_id IS NOT NULL;
+
+-- Migration 036: hot operational partial indexes
+-- Guarded so this base schema remains runnable before later migrations add the
+-- referenced tables and columns; re-running it after migrations is idempotent.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'games'
+      AND column_name = 'deleted_at'
+  ) THEN
+    CREATE INDEX IF NOT EXISTS idx_games_open_lobbies
+      ON games (created_at DESC)
+      WHERE status = 'waiting' AND deleted_at IS NULL;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'games'
+      AND column_name = 'escrow_refund_status'
+  ) THEN
+    CREATE INDEX IF NOT EXISTS idx_games_pending_escrow_refund
+      ON games (updated_at ASC)
+      WHERE escrow_refund_status IN ('none', 'failed') AND wager_amount > 0;
+  END IF;
+
+  IF to_regclass('public.player_flags') IS NOT NULL THEN
+    CREATE INDEX IF NOT EXISTS idx_player_flags_pending_review
+      ON player_flags (anomaly_score DESC, created_at ASC)
+      WHERE status = 'pending';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'webhook_dead_letter_queue'
+      AND column_name = 'next_retry_at'
+  ) THEN
+    CREATE INDEX IF NOT EXISTS idx_webhook_dlq_pending_retry
+      ON webhook_dead_letter_queue (next_retry_at ASC)
+      WHERE status = 'pending';
+  END IF;
+END $$;
+
+-- Migration: chess studies and annotated chapters schema (Issue #852)
+CREATE TABLE IF NOT EXISTS public.chess_studies (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  slug VARCHAR(160) NOT NULL UNIQUE DEFAULT ('study-' || replace(gen_random_uuid()::text, '-', '')),
+  owner_wallet VARCHAR(255) NOT NULL,
+  title VARCHAR(160) NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  visibility VARCHAR(16) NOT NULL DEFAULT 'private'
+    CHECK (visibility IN ('private', 'unlisted', 'public')),
+  tags TEXT[] NOT NULL DEFAULT '{}',
+  chapter_count INTEGER NOT NULL DEFAULT 0 CHECK (chapter_count >= 0),
+  views_count INTEGER NOT NULL DEFAULT 0 CHECK (views_count >= 0),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_chess_studies_owner_wallet
+  ON public.chess_studies (owner_wallet);
+CREATE INDEX IF NOT EXISTS idx_chess_studies_visibility_updated_at
+  ON public.chess_studies (visibility, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_chess_studies_search_gin
+  ON public.chess_studies
+  USING GIN (to_tsvector('english', coalesce(title, '') || ' ' || coalesce(description, '')));
+CREATE INDEX IF NOT EXISTS idx_chess_studies_tags_gin
+  ON public.chess_studies
+  USING GIN (tags);
+
+CREATE TABLE IF NOT EXISTS public.study_chapters (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  study_id UUID NOT NULL REFERENCES public.chess_studies(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL CHECK (position >= 0),
+  title VARCHAR(160) NOT NULL,
+  initial_fen TEXT NOT NULL DEFAULT 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+  orientation VARCHAR(10) NOT NULL DEFAULT 'white'
+    CHECK (orientation IN ('white', 'black')),
+  move_tree JSONB NOT NULL DEFAULT '{}'::jsonb,
+  annotations JSONB NOT NULL DEFAULT '{}'::jsonb,
+  pgn TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (study_id, position)
+);
+
+CREATE INDEX IF NOT EXISTS idx_study_chapters_study_id
+  ON public.study_chapters (study_id);
+
+ALTER TABLE public.chess_studies ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.study_chapters ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS chess_studies_select_policy ON public.chess_studies;
+DROP POLICY IF EXISTS chess_studies_insert_policy ON public.chess_studies;
+DROP POLICY IF EXISTS chess_studies_update_policy ON public.chess_studies;
+DROP POLICY IF EXISTS chess_studies_delete_policy ON public.chess_studies;
+DROP POLICY IF EXISTS study_chapters_select_policy ON public.study_chapters;
+DROP POLICY IF EXISTS study_chapters_write_policy ON public.study_chapters;
+
+CREATE POLICY chess_studies_select_policy ON public.chess_studies
+  FOR SELECT
+  USING (
+    visibility IN ('public', 'unlisted')
+    OR owner_wallet = COALESCE(
+      NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'wallet_address',
+      NULLIF(current_setting('request.jwt.claim.wallet_address', true), '')
+    )
+    OR COALESCE(
+      NULLIF(current_setting('request.jwt.claim.role', true), ''),
+      NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'
+    ) = 'service_role'
+  );
+
+CREATE POLICY chess_studies_insert_policy ON public.chess_studies
+  FOR INSERT
+  WITH CHECK (
+    owner_wallet = COALESCE(
+      NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'wallet_address',
+      NULLIF(current_setting('request.jwt.claim.wallet_address', true), '')
+    )
+    OR COALESCE(
+      NULLIF(current_setting('request.jwt.claim.role', true), ''),
+      NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'
+    ) = 'service_role'
+  );
+
+CREATE POLICY chess_studies_update_policy ON public.chess_studies
+  FOR UPDATE
+  USING (
+    owner_wallet = COALESCE(
+      NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'wallet_address',
+      NULLIF(current_setting('request.jwt.claim.wallet_address', true), '')
+    )
+    OR COALESCE(
+      NULLIF(current_setting('request.jwt.claim.role', true), ''),
+      NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'
+    ) = 'service_role'
+  )
+  WITH CHECK (
+    owner_wallet = COALESCE(
+      NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'wallet_address',
+      NULLIF(current_setting('request.jwt.claim.wallet_address', true), '')
+    )
+    OR COALESCE(
+      NULLIF(current_setting('request.jwt.claim.role', true), ''),
+      NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'
+    ) = 'service_role'
+  );
+
+CREATE POLICY chess_studies_delete_policy ON public.chess_studies
+  FOR DELETE
+  USING (
+    owner_wallet = COALESCE(
+      NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'wallet_address',
+      NULLIF(current_setting('request.jwt.claim.wallet_address', true), '')
+    )
+    OR COALESCE(
+      NULLIF(current_setting('request.jwt.claim.role', true), ''),
+      NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'
+    ) = 'service_role'
+  );
+
+CREATE POLICY study_chapters_select_policy ON public.study_chapters
+  FOR SELECT
+  USING (
+    EXISTS (
+      SELECT 1 FROM public.chess_studies s
+      WHERE s.id = study_chapters.study_id
+        AND (
+          s.visibility IN ('public', 'unlisted')
+          OR s.owner_wallet = COALESCE(
+            NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'wallet_address',
+            NULLIF(current_setting('request.jwt.claim.wallet_address', true), '')
+          )
+          OR COALESCE(
+            NULLIF(current_setting('request.jwt.claim.role', true), ''),
+            NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'
+          ) = 'service_role'
+        )
+    )
+  );
+
+CREATE POLICY study_chapters_write_policy ON public.study_chapters
+  FOR ALL
+  USING (
+    EXISTS (
+      SELECT 1 FROM public.chess_studies s
+      WHERE s.id = study_chapters.study_id
+        AND (
+          s.owner_wallet = COALESCE(
+            NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'wallet_address',
+            NULLIF(current_setting('request.jwt.claim.wallet_address', true), '')
+          )
+          OR COALESCE(
+            NULLIF(current_setting('request.jwt.claim.role', true), ''),
+            NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'
+          ) = 'service_role'
+        )
+    )
+  )
+  WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM public.chess_studies s
+      WHERE s.id = study_chapters.study_id
+        AND (
+          s.owner_wallet = COALESCE(
+            NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'wallet_address',
+            NULLIF(current_setting('request.jwt.claim.wallet_address', true), '')
+          )
+          OR COALESCE(
+            NULLIF(current_setting('request.jwt.claim.role', true), ''),
+            NULLIF(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'
+          ) = 'service_role'
+        )
+    )
+  );

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { Coins, Crown, RefreshCw, Search, Trophy, Users, Wallet } from "lucide-react";
+import { Coins, Crown, Plus, RefreshCw, Search, Trophy, Users, Wallet } from "lucide-react";
 import {
   fetchTournaments,
   joinTournament,
@@ -10,6 +10,7 @@ import {
 import { useToastStore } from "../store/toastStore";
 import { useWalletStore } from "../store/walletStore";
 import WalletDropdown from "../components/WalletDropdown";
+import CreateTournamentModal from "../components/CreateTournamentModal";
 
 type TournamentFilter = "all" | "live" | "upcoming" | "past";
 
@@ -267,6 +268,7 @@ export default function TournamentPage() {
   const [joiningId, setJoiningId] = useState<Tournament["id"] | null>(null);
   const [joinedIds, setJoinedIds] = useState<Set<Tournament["id"]>>(new Set());
   const [now, setNow] = useState(() => Date.now());
+  const [showCreateModal, setShowCreateModal] = useState(false);
 
   const { addToast } = useToastStore();
   const { address, isConnected } = useWalletStore();
@@ -371,12 +373,22 @@ export default function TournamentPage() {
       <main className="flex-1 min-h-0 overflow-y-auto">
         <div className="mx-auto flex w-full max-w-6xl flex-col gap-5 px-4 py-6 sm:px-6">
           {/* Title */}
-          <div>
-            <h1 className="text-3xl font-bold">&#127942; Tournaments</h1>
-            <p className="mt-1 text-sm text-(--text-secondary)">
-              Compete in on-chain chess events &#183; entry fees and prize pools are escrowed on
-              Stellar
-            </p>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h1 className="text-3xl font-bold">&#127942; Tournaments</h1>
+              <p className="mt-1 text-sm text-(--text-secondary)">
+                Compete in on-chain chess events &#183; entry fees and prize pools are escrowed on
+                Stellar
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowCreateModal(true)}
+              className="flex shrink-0 items-center gap-2 rounded-xl bg-(--accent-dark) px-4 py-2.5 text-sm font-bold text-white transition-colors hover:bg-(--accent-primary)"
+            >
+              <Plus size={16} />
+              Host Tournament
+            </button>
           </div>
 
           {/* Filters + search */}
@@ -484,6 +496,13 @@ export default function TournamentPage() {
           )}
         </div>
       </main>
+
+      {showCreateModal && (
+        <CreateTournamentModal
+          onClose={() => setShowCreateModal(false)}
+          onCreated={() => setRefreshKey((key) => key + 1)}
+        />
+      )}
     </div>
   );
 }

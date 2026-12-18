@@ -53,9 +53,13 @@ model Game {
   deleted_at             DateTime? @db.Timestamptz(6)
   archived_at            DateTime? @db.Timestamptz(6)
   archival_status        String?   @default("active") @db.VarChar(20)
+  archive_object_key     String?   @db.Text
   // Soft-delete + retention archival (#471):
   // deleted_at covers deletedAt, is_archived covers isArchived.
   is_archived            Boolean   @default(false)
+  pgn                    String?   @db.Text
+  move_archive           String?   @db.Text
+  moves_archived_at      DateTime? @db.Timestamptz(6)
   move_history           Json?     @default("[]") @db.JsonB
   is_draw                Boolean?  @default(false)
   draw_reason            String?   @db.VarChar(50)
@@ -81,6 +85,7 @@ model Game {
   rating_history        PlayerRatingHistory[]
   referral_rewards      ReferralReward[]
   claimable_commissions ClaimableCommissionLedger[]
+  player_achievements   PlayerAchievement[]
 
   @@index([game_code], map: "idx_games_code")
   @@index([variant], map: "idx_games_variant")
@@ -133,28 +138,28 @@ model ChatMessage {
 // ---------------------------------------------------------------------------
 
 model User {
-  id                    String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  wallet_address        String        @unique @db.VarChar(255)
-  username              String?       @db.VarChar(50)
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  wallet_address        String    @unique @db.VarChar(255)
+  username              String?   @db.VarChar(50)
   email                 String?
   avatar_url            String?
-  bio                   String?       @db.VarChar(280)
-  country               String?       @db.VarChar(56)
-  puzzle_rating         Int           @default(0)
-  experience_points     Int           @default(0)
-  puzzle_solve_streak   Int           @default(0)
-  last_puzzle_solved_on DateTime?     @db.Date
-  rating_deviation      Float         @default(350.0)
-  volatility            Float         @default(0.06)
-  referral_code         String?       @unique @db.VarChar(8)
-  referred_by_wallet    String?       @db.VarChar(255)
-  claimable_commission  Decimal       @default(0) @db.Decimal(30, 0)
-  is_deleted            Boolean       @default(false)
-  deleted_at            DateTime?     @db.Timestamptz(6)
+  bio                   String?   @db.VarChar(280)
+  country               String?   @db.VarChar(56)
+  puzzle_rating         Int       @default(0)
+  experience_points     Int       @default(0)
+  puzzle_solve_streak   Int       @default(0)
+  last_puzzle_solved_on DateTime? @db.Date
+  rating_deviation      Float     @default(350.0)
+  volatility            Float     @default(0.06)
+  referral_code         String?   @unique @db.VarChar(8)
+  referred_by_wallet    String?   @db.VarChar(255)
+  claimable_commission  Decimal   @default(0) @db.Decimal(30, 0)
+  is_deleted            Boolean   @default(false)
+  deleted_at            DateTime? @db.Timestamptz(6)
   // Optimistic locking version for concurrent balance/stats updates (#472).
-  version               Int           @default(1)
-  created_at            DateTime      @default(now()) @db.Timestamptz(6)
-  updated_at            DateTime      @default(now()) @db.Timestamptz(6)
+  version               Int       @default(1)
+  created_at            DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at            DateTime  @default(now()) @db.Timestamptz(6)
 
   puzzle_solves PuzzleSolve[]
 
@@ -263,6 +268,29 @@ model EscrowSettlementLedger {
   @@map("escrow_settlement_ledger")
 }
 
+/// Durable fallback for the Soroban event indexer ledger cursor (Issue #889).
+model SorobanIndexerCursor {
+  id           String   @id @db.VarChar(64)
+  last_ledger  Int      @default(0)
+  paging_token String?
+  updated_at   DateTime @default(now()) @db.Timestamptz(6)
+
+  @@map("soroban_indexer_cursor")
+}
+
+/// Contract events already applied by the indexer; guarantees idempotency (Issue #889).
+model SorobanIndexedEvent {
+  event_id     String   @id @db.VarChar(128)
+  event_type   String   @db.VarChar(48)
+  match_id     String?  @db.VarChar(64)
+  ledger       Int
+  tx_hash      String?
+  processed_at DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([match_id], map: "idx_soroban_indexed_events_match")
+  @@map("soroban_indexed_events")
+}
+
 model PlayerFlag {
   id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   player_address String    @db.VarChar(255)
@@ -324,14 +352,34 @@ model Tournament {
   reminder_15m_sent_at DateTime? @db.Timestamptz(6)
   reminder_5m_sent_at  DateTime? @db.Timestamptz(6)
   winner_announced_at  DateTime? @db.Timestamptz(6)
+  cancellation_reason  String?
   created_at           DateTime  @default(now()) @db.Timestamptz(6)
   updated_at           DateTime  @default(now()) @db.Timestamptz(6)
 
   participants    TournamentParticipant[]
   bracket_matches BracketMatch[]
+  refund_ledger   TournamentRefundLedger[]
 
   @@index([status], map: "idx_tournaments_status")
   @@map("tournaments")
+}
+
+model TournamentRefundLedger {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tournament_id  String   @db.Uuid
+  wallet_address String
+  amount         Decimal  @db.Decimal(30, 7)
+  status         String   @default("pending") @db.VarChar(20)
+  tx_hash        String?
+  last_error     String?
+  created_at     DateTime @default(now()) @db.Timestamptz(6)
+  updated_at     DateTime @default(now()) @db.Timestamptz(6)
+
+  tournament Tournament @relation(fields: [tournament_id], references: [id], onDelete: Cascade)
+
+  @@unique([tournament_id, wallet_address])
+  @@index([tournament_id, status], map: "idx_tournament_refund_ledger_status")
+  @@map("tournament_refund_ledger")
 }
 
 model TournamentParticipant {
@@ -505,7 +553,42 @@ model ChessPuzzle {
 }
 
 // ---------------------------------------------------------------------------
-// 7. System & Dead-Letter Queue
+// 7. Player Achievements & Milestone Badges
+// ---------------------------------------------------------------------------
+
+model AchievementDefinition {
+  key         String   @id @db.VarChar(64)
+  title       String   @db.VarChar(120)
+  description String   @db.Text
+  category    String   @db.VarChar(32)
+  tier        String   @db.VarChar(20)
+  xp_reward   Int      @default(0)
+  is_active   Boolean  @default(true)
+  created_at  DateTime @default(now()) @db.Timestamptz(6)
+
+  player_achievements PlayerAchievement[]
+
+  @@map("achievement_definitions")
+}
+
+model PlayerAchievement {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  wallet_address  String   @db.VarChar(255)
+  achievement_key String   @db.VarChar(64)
+  source_game_id  String?  @db.Uuid
+  metadata        Json     @default("{}") @db.JsonB
+  unlocked_at     DateTime @default(now()) @db.Timestamptz(6)
+
+  achievement AchievementDefinition @relation(fields: [achievement_key], references: [key], onDelete: Restrict)
+  source_game Game?                 @relation(fields: [source_game_id], references: [id], onDelete: SetNull)
+
+  @@unique([wallet_address, achievement_key])
+  @@index([wallet_address, unlocked_at(sort: Desc)], map: "idx_player_achievements_wallet_unlocked")
+  @@map("player_achievements")
+}
+
+// ---------------------------------------------------------------------------
+// 8. System & Dead-Letter Queue
 // ---------------------------------------------------------------------------
 
 model WebhookDeadLetterQueue {
@@ -529,4 +612,50 @@ model WebhookDeadLetterQueue {
   @@index([status, next_retry_at], map: "idx_webhook_dlq_status_retry")
   @@index([event_type], map: "idx_webhook_dlq_event_type")
   @@map("webhook_dead_letter_queue")
+}
+
+// ---------------------------------------------------------------------------
+// 8. Chess Studies
+// ---------------------------------------------------------------------------
+
+model ChessStudy {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  slug          String   @unique @default(dbgenerated("('study-'::text || replace(gen_random_uuid()::text, '-'::text, ''::text))")) @db.VarChar(160)
+  owner_wallet  String   @db.VarChar(255)
+  title         String   @db.VarChar(160)
+  description   String   @default("") @db.Text
+  visibility    String   @default("private") @db.VarChar(16)
+  tags          String[] @default([])
+  chapter_count Int      @default(0)
+  views_count   Int      @default(0)
+  created_at    DateTime @default(now()) @db.Timestamptz(6)
+  updated_at    DateTime @default(now()) @db.Timestamptz(6)
+
+  chapters StudyChapter[]
+
+  @@index([owner_wallet], map: "idx_chess_studies_owner_wallet")
+  @@index([visibility, updated_at(sort: Desc)], map: "idx_chess_studies_visibility_updated_at")
+  @@index([tags(ops: ArrayOps)], type: Gin, map: "idx_chess_studies_tags_gin")
+  @@map("chess_studies")
+}
+
+model StudyChapter {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  study_id    String   @db.Uuid
+  position    Int
+  title       String   @db.VarChar(160)
+  initial_fen String   @default("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1") @db.Text
+  orientation String   @default("white") @db.VarChar(10)
+  move_tree   Json     @default("{}") @db.JsonB
+  annotations Json     @default("{}") @db.JsonB
+  pgn         String   @default("") @db.Text
+  notes       String   @default("") @db.Text
+  created_at  DateTime @default(now()) @db.Timestamptz(6)
+  updated_at  DateTime @default(now()) @db.Timestamptz(6)
+
+  study ChessStudy @relation(fields: [study_id], references: [id], onDelete: Cascade)
+
+  @@unique([study_id, position])
+  @@index([study_id], map: "idx_study_chapters_study_id")
+  @@map("study_chapters")
 }

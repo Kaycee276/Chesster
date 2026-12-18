@@ -11,3 +11,7 @@ onlyBuiltDependencies:
   - esbuild
   - secp256k1
   - utf-8-validate
+
+overrides:
+  "ws@>=8.0.0 <8.23.0": "^8.23.0"
+  "ws@>=7.0.0 <7.5.14": "^7.5.14"

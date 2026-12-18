@@ -18,6 +18,9 @@ const healthRoutes = require("./routes/healthRoutes");
 const referralRoutes = require("./routes/referralRoutes");
 const puzzleRoutes = require("./routes/puzzleRoutes");
 const tournamentRoutes = require("./routes/tournamentRoutes");
+const endgameRoutes = require("./routes/endgameRoutes");
+const studyRoutes = require("./routes/studyRoutes");
+const achievementRoutes = require("./routes/achievementRoutes");
 const metricsRoutes = require("./routes/metricsRoutes");
 const chessEngine = require("./services/chessEngine");
 const timerService = require("./services/timerService");
@@ -27,6 +30,7 @@ const cronService = require("./services/cronService");
 const eventConsumer = require("./workers/eventConsumer");
 const supabase = require("./config/supabase");
 const logger = require("./utils/logger");
+const { correlationMiddleware } = require("./middleware/correlationId");
 const { errorHandler, installGlobalHandlers } = require("./middleware/errorHandler");
 const { enforceHttps, enforceSecureSocket } = require("./middleware/enforceHttps");
 const gameModel = require("./models/gameModel");
@@ -41,6 +45,12 @@ const {
   checkMoveTiming,
   recordMoveCompleted,
   clearMoveTimingState,
+  queuePremove,
+  cancelPremove,
+  clearPremoves,
+  getQueuedPremove,
+  tryExecutePremove,
+  PREMOVE_CANCELLED,
 } = require("./socket/moveAuthority");
 const gameController = require("./controllers/gameController");
 const { createRateLimiter } = require("./middleware/rateLimiter");
@@ -53,8 +63,12 @@ const {
   canSpectatorSendMessage,
 } = require("./services/chatService");
 const { JWT_SECRET } = require("./middleware/authMiddleware");
-const { createSocketRateLimiter } = require("./middleware/socketRateLimiter");
-const { csrfProtection, generateSignedToken, setCsrfCookie } = require("./middleware/csrfMiddleware");
+const { createSocketRateLimiter, createSocketEventGuard } = require("./middleware/socketRateLimiter");
+const {
+  csrfProtection,
+  generateSignedToken,
+  setCsrfCookie,
+} = require("./middleware/csrfMiddleware");
 const { fetchMetadataPolicy } = require("./middleware/fetchMetadata");
 const {
   validateSocketPayload,
@@ -66,6 +80,8 @@ const {
   RequestRematchSchema,
   SendChatSchema,
   SpectatorMessageSchema,
+  RegisterPremoveSchema,
+  CancelPremoveSchema,
 } = require("./validators/socketSchemas");
 const swaggerUi = require("swagger-ui-express");
 const YAML = require("js-yaml");
@@ -74,8 +90,11 @@ const swaggerDocument = YAML.load(path.join(__dirname, "docs/openapi.yaml"));
 const app = express();
 const server = http.createServer(app);
 
+// CORS_ORIGIN is "*" or a comma-separated list of origins (the same list the
+// wallet auth service accepts), e.g. "https://chesster.izuaba.xyz,https://chesster-lovat.vercel.app".
 const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
-const corsOrigin = CORS_ORIGIN === "*" ? true : CORS_ORIGIN;
+const corsOrigins = CORS_ORIGIN.split(",").map((origin) => origin.trim()).filter(Boolean);
+const corsOrigin = corsOrigins.includes("*") ? true : corsOrigins;
 
 const io = new Server(server, {
   cors: {
@@ -86,16 +105,16 @@ const io = new Server(server, {
 
 let createAdapter;
 try {
-  createAdapter = require('@socket.io/redis-adapter').createAdapter;
+  createAdapter = require("@socket.io/redis-adapter").createAdapter;
 } catch (e) {
   createAdapter = null;
 }
-const { getPubSubClients } = require('./config/redis');
+const { getPubSubClients, getRedisClient } = require("./config/redis");
 
 const { pubClient, subClient } = getPubSubClients();
 if (createAdapter && pubClient && subClient) {
   io.adapter(createAdapter(pubClient, subClient));
-  console.log('Socket.io Redis adapter connected');
+  console.log("Socket.io Redis adapter connected");
 }
 
 // Rate limit WebSocket handshake/connection attempts per IP to prevent
@@ -105,6 +124,13 @@ const socketHandshakeLimiter = createSocketRateLimiter({
   max: 30,
 });
 io.engine.use(socketHandshakeLimiter);
+
+// Sliding-window per-wallet/per-IP event flood protection (Issue #861).
+const socketEventGuard = createSocketEventGuard({
+  redis: getRedisClient,
+  onFloodDisconnect: metricsRoutes.recordSocketFloodDisconnect,
+  onEventThrottled: metricsRoutes.recordSocketEventThrottled,
+});
 
 const PORT = process.env.PORT || 3001;
 
@@ -123,14 +149,15 @@ const { createCspMiddleware } = require("./middleware/securityHeaders");
 app.use(createCspMiddleware());
 
 // Apply structured logging middleware
-app.use(logger.requestMiddleware());
+app.use(correlationMiddleware);
+    app.use(logger.requestMiddleware());
 
 app.use(
   cors({
     origin: corsOrigin,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
     credentials: true,
-  }),
+  })
 );
 // Webhook ingress is server-to-server: it needs the raw body for HMAC verification
 // and cannot carry CSRF tokens, so it is mounted ahead of the JSON/CSRF middleware
@@ -141,7 +168,7 @@ app.use(
     windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000,
     max: Number(process.env.RATE_LIMIT_MAX) || 300,
   }),
-  webhookRoutes,
+  webhookRoutes
 );
 app.use(express.json());
 app.use(fetchMetadataPolicy);
@@ -155,7 +182,7 @@ app.get("/api/csrf-token", (req, res) => {
 
 // Swagger API documentation (Issue #152)
 const swaggerOptions = {
-	customSiteTitle: swaggerDocument?.info?.title || "Chesster Platform REST API",
+  customSiteTitle: swaggerDocument?.info?.title || "Chesster Platform REST API",
 };
 app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocument, swaggerOptions));
 app.use("/api/docs", swaggerUi.serve, swaggerUi.setup(swaggerDocument, swaggerOptions));
@@ -180,7 +207,11 @@ app.use("/health", healthRoutes);
 app.use("/api/referrals", referralRoutes);
 app.use("/api/puzzles", puzzleRoutes);
 app.use("/api", tournamentRoutes);
+app.use("/api/endgame", endgameRoutes);
+app.use("/api/studies", studyRoutes);
+app.use("/api", achievementRoutes);
 app.use(metricsRoutes);
+app.use("/api", metricsRoutes);
 
 // Root endpoint
 app.get("/", (req, res) => {
@@ -227,14 +258,20 @@ function getPresenceEntry(gameCode) {
 function broadcastPresence(gameCode, color, status) {
   const presence = getPresenceEntry(gameCode);
   presence[color].status = status;
-  io.to(gameCode).to(`spectator_chat:${gameCode}`).emit("presence-update", { gameCode, color, status });
+  io.to(gameCode)
+    .to(`spectator_chat:${gameCode}`)
+    .emit("presence-update", { gameCode, color, status });
 }
 
 function maskGameForViewer(game, playerColor) {
-  if (!game || !['blindfold', 'fog_of_war'].includes(game.variant || game.game_type)) return game;
+  if (!game || !["blindfold", "fog_of_war"].includes(game.variant || game.game_type)) return game;
   const board = Array.isArray(game.board_state) ? game.board_state : null;
   if (!board) return game;
-  return { ...game, board_state: undefined, fen: chessEngine.generateFogOfWarFen(board, playerColor, game.current_turn) };
+  return {
+    ...game,
+    board_state: undefined,
+    fen: chessEngine.generateFogOfWarFen(board, playerColor, game.current_turn),
+  };
 }
 
 function broadcastGameUpdate(gameCode, game) {
@@ -246,98 +283,198 @@ function broadcastGameUpdate(gameCode, game) {
       target?.emit("game-update", maskGameForViewer(game, color || "white"));
     }
   }
-  const spectatorRoom = io.sockets.adapter.rooms.get(`spectator_chat:${gameCode}`);
-  if (spectatorRoom) {
-    for (const socketId of spectatorRoom) {
-      const target = io.sockets.sockets.get(socketId);
-      target?.emit("game-update", maskGameForViewer(game, "white"));
-    }
+  const spectatorRoomName = `spectator_chat:${gameCode}`;
+  const spectatorRoom = io.sockets.adapter.rooms.get(spectatorRoomName);
+  if (spectatorRoom && spectatorRoom.size > 0) {
+    // Compute spectator view once and use Socket.IO's single-encode room broadcast
+    // instead of serializing per-client in an unbounded O(N) loop (Issue #716).
+    const spectatorPayload = maskGameForViewer(game, "white");
+    io.to(spectatorRoomName).emit("game-update", spectatorPayload);
   }
 }
 
+function broadcastSpectatorCount(gameCode) {
+  const spectatorRoom = io.sockets.adapter.rooms.get(`spectator_chat:${gameCode}`);
+  const count = spectatorRoom ? spectatorRoom.size : 0;
+  
+  // Build spectator list with truncated addresses and usernames (if available)
+  const spectatorList = [];
+  if (spectatorRoom) {
+    for (const socketId of spectatorRoom) {
+      const socket = io.sockets.sockets.get(socketId);
+      if (socket?.data?.address) {
+        spectatorList.push({
+          address: socket.data.address,
+          username: socket.data.username || null,
+        });
+      }
+    }
+  }
+
+  // Broadcast to both player room and spectator room so all viewers see the count
+  io.to(gameCode).emit("spectator_count_update", { count, list: spectatorList });
+  io.to(`spectator_chat:${gameCode}`).emit("spectator_count_update", { count, list: spectatorList });
+}
+
+const premoveDeps = { gameModel, chessEngine };
+// Bound the premove chain: each side holds at most one premove, so two
+// consecutive executions is the most that can legitimately happen.
+const MAX_PREMOVE_CHAIN = 2;
+
+/**
+ * Finalize a committed move (snapshot cache, timing, clocks, broadcast), then
+ * play the next player's queued premove in the same server tick if it is
+ * still legal on the new board, or discard it and emit `premove_cancelled`
+ * (Issue #890). Illegal premoves never touch game state.
+ */
+async function commitMoveAndRunPremoves(gameCode, moverColor, updated, depth = 0) {
+  // Invalidate the reconcile/reconnect snapshot cache so a client that
+  // reconciles immediately after this move sees it (Issue #434).
+  gameController.invalidateGameStateSnapshot(gameCode);
+  recordMoveCompleted(gameCode, moverColor);
+
+  let clock = null;
+  if (updated.status === "active") {
+    clock = timerService.applyMove(gameCode, moverColor);
+  } else {
+    clearMoveTimingState(gameCode);
+    await clearPremoves(premoveDeps, gameCode);
+    timerService.clearTimer(gameCode);
+    timerService.clearClock(gameCode);
+  }
+
+  broadcastGameUpdate(gameCode, { ...updated, clock });
+
+  if (updated.status !== "active" || depth >= MAX_PREMOVE_CHAIN) return;
+
+  const nextTurnColor = updated.current_turn || (moverColor === "white" ? "black" : "white");
+  const queued = await getQueuedPremove(premoveDeps, gameCode, nextTurnColor);
+  if (!queued) return;
+
+  const result = await tryExecutePremove(premoveDeps, gameCode, nextTurnColor, queued);
+  if (!result.executed) {
+    io.to(gameCode).emit(PREMOVE_CANCELLED, {
+      gameCode,
+      color: nextTurnColor,
+      reason: result.reason || "illegal-premove",
+    });
+    return;
+  }
+  await commitMoveAndRunPremoves(gameCode, nextTurnColor, result.game, depth + 1);
+}
+
 io.on("connection", (socket) => {
+  socket.use(socketEventGuard.forSocket(socket));
   metricsRoutes.setConnectedClients(io.engine.clientsCount);
+
+  // Public open-challenges lobby feed. Clients receive challenge_created,
+  // challenge_removed and challenge_matched events for this room and fall
+  // back to polling GET /api/games/pending while disconnected.
+  socket.on("join-lobby-feed", () => {
+    socket.join("lobby:feed");
+  });
+
+  socket.on("leave-lobby-feed", () => {
+    socket.leave("lobby:feed");
+  });
+
   // Accepts either a bare gameCode string (spectator join) or
   // { gameCode, playerColor } so we can track presence / handle reconnects.
-  socket.on("join-game", validateSocketPayload(JoinRoomPayload, async (payload, ack) => {
-    const gameCode = typeof payload === "string" ? payload : payload?.gameCode || payload?.gameId;
-    const playerColor = typeof payload === "object" ? payload?.playerColor : null;
-    const requestedColor = playerColor;
-    const token = typeof payload === "object" ? payload?.token : null;
-    if (!gameCode) {
-      if (typeof ack === "function") ack({ error: "missing-game-code" });
-      return;
-    }
-
-    metricsRoutes.markGameConnected(gameCode);
-
-    if (requestedColor && ["white", "black"].includes(requestedColor)) {
-      // Server authority: a socket may only be bound to a player color if a
-      // valid JWT proves it owns the wallet registered for that color in this
-      // game. Without proof the connection is treated as a spectator, so a
-      // spectator or attacker cannot impersonate a player over the socket.
-      let boundColor = null;
-      const claims = verifySocketToken(token);
-      if (claims) {
-        try {
-          const game = await gameModel.getGame(gameCode);
-          boundColor = resolvePlayerColor(game, claims.address);
-        } catch (err) {
-          boundColor = null;
-        }
+  socket.on(
+    "join-game",
+    validateSocketPayload(JoinRoomPayload, async (payload, ack) => {
+      const gameCode = typeof payload === "string" ? payload : payload?.gameCode || payload?.gameId;
+      const playerColor = typeof payload === "object" ? payload?.playerColor : null;
+      const requestedColor = playerColor;
+      const token = typeof payload === "object" ? payload?.token : null;
+      if (!gameCode) {
+        if (typeof ack === "function") ack({ error: "missing-game-code" });
+        return;
       }
 
-      if (boundColor === requestedColor) {
-        socket.join(gameCode);
-        socket.data.gameCode = gameCode;
-        socket.data.playerColor = boundColor;
-        socket.data.address = claims.address;
+      metricsRoutes.markGameConnected(gameCode);
 
-        const presence = getPresenceEntry(gameCode);
-        const wasReconnecting =
-          timerService.isPendingForfeit(gameCode, boundColor) ||
-          sessionService.getDisconnectionGraceStatus(gameCode, claims.address).active;
+      if (requestedColor && ["white", "black"].includes(requestedColor)) {
+        // Server authority: a socket may only be bound to a player color if a
+        // valid JWT proves it owns the wallet registered for that color in this
+        // game. Without proof the connection is treated as a spectator, so a
+        // spectator or attacker cannot impersonate a player over the socket.
+        let boundColor = null;
+        const claims = verifySocketToken(token);
+        if (claims) {
+          try {
+            const game = await gameModel.getGame(gameCode);
+            if (game) {
+              metricsRoutes.markGameConnected(
+                gameCode,
+                game.variant || game.game_type || "standard"
+              );
+            }
+            boundColor = resolvePlayerColor(game, claims.address);
+          } catch (err) {
+            boundColor = null;
+          }
+        }
 
-        // A same-color reconnect within the grace period cancels the pending
-        // auto-forfeit and resumes the game/session normally.
-        timerService.cancelReconnectGrace(gameCode, boundColor);
-        sessionService.cancelDisconnectionGrace(gameCode, claims.address);
+        if (boundColor === requestedColor) {
+          socket.join(gameCode);
+          socket.data.gameCode = gameCode;
+          socket.data.playerColor = boundColor;
+          socket.data.address = claims.address;
 
-        presence[boundColor].socketId = socket.id;
-        broadcastPresence(gameCode, boundColor, "online");
+          const presence = getPresenceEntry(gameCode);
+          const wasReconnecting =
+            timerService.isPendingForfeit(gameCode, boundColor) ||
+            sessionService.getDisconnectionGraceStatus(gameCode, claims.address).active;
 
-        // Start application-level heartbeat monitoring to detect dead mobile connections
-        // (Issue #490: heartbeat ping-pong validation)
-        timerService.startHeartbeat(socket, gameCode, boundColor);
+          // A same-color reconnect within the grace period cancels the pending
+          // auto-forfeit and resumes the game/session normally.
+          timerService.cancelReconnectGrace(gameCode, boundColor);
+          sessionService.cancelDisconnectionGrace(gameCode, claims.address);
 
-        if (wasReconnecting) {
-          socket.to(gameCode).emit("player-reconnected", { gameCode, color: boundColor });
+          presence[boundColor].socketId = socket.id;
+          broadcastPresence(gameCode, boundColor, "online");
+
+          // Start application-level heartbeat monitoring to detect dead mobile connections
+          // (Issue #490: heartbeat ping-pong validation)
+          timerService.startHeartbeat(socket, gameCode, boundColor);
+
+          if (wasReconnecting) {
+            socket.to(gameCode).emit("player-reconnected", { gameCode, color: boundColor });
+          }
+        } else {
+          // Requested a color the caller cannot prove ownership of: stay a
+          // spectator and let the client know the color binding was refused.
+          socket.join(`spectator_chat:${gameCode}`);
+          if (!socket.data?.isSpectator) {
+            metricsRoutes.markSpectatorConnected?.();
+          }
+          socket.data.isSpectator = true;
+          socket.data.gameCode = gameCode;
+          socket.emit("auth-error", { gameCode, reason: "color-authentication-failed" });
         }
       } else {
-        // Requested a color the caller cannot prove ownership of: stay a
-        // spectator and let the client know the color binding was refused.
+        // Spectator: join the spectator_chat room, never the player game room
         socket.join(`spectator_chat:${gameCode}`);
         socket.data.isSpectator = true;
         socket.data.gameCode = gameCode;
-        socket.emit("auth-error", { gameCode, reason: "color-authentication-failed" });
       }
-    } else {
-      // Spectator: join the spectator_chat room, never the player game room
-      socket.join(`spectator_chat:${gameCode}`);
-      socket.data.isSpectator = true;
-      socket.data.gameCode = gameCode;
-    }
 
-    // Let everyone in the room (including the joiner) know the current
-    // presence snapshot so newly-joining spectators see accurate badges.
-    const presence = getPresenceEntry(gameCode);
-    socket.emit("presence-snapshot", {
-      gameCode,
-      white: presence.white.status,
-      black: presence.black.status,
-    });
-    if (typeof ack === "function") ack({ success: true });
-  }));
+      // Let everyone in the room (including the joiner) know the current
+      // presence snapshot so newly-joining spectators see accurate badges.
+      const presence = getPresenceEntry(gameCode);
+      socket.emit("presence-snapshot", {
+        gameCode,
+        white: presence.white.status,
+        black: presence.black.status,
+      });
+
+      // Broadcast updated spectator count to all viewers
+      broadcastSpectatorCount(gameCode);
+
+      if (typeof ack === "function") ack({ success: true });
+    })
+  );
 
   // Server-authoritative move channel. The move is applied only when the socket
   // was bound to a player color via an authenticated join and it is that
@@ -350,6 +487,42 @@ io.on("connection", (socket) => {
     if (!gameCode || !boundColor || socket.data.gameCode !== gameCode) return;
     registerPremove(gameCode, boundColor);
   });
+
+  // Server-authoritative premove queue (Issue #890): the move itself is stored
+  // server-side and played the instant the opponent's move commits, so bullet
+  // and blitz players do not lose clock time to a network round-trip.
+  socket.on(
+    "register_premove",
+    validateSocketPayload(RegisterPremoveSchema, async ({ gameCode, from, to, promotion }, ack) => {
+      const boundColor = socket.data.playerColor;
+      if (!boundColor || socket.data.gameCode !== gameCode) {
+        if (typeof ack === "function") ack({ ok: false, code: "not-a-player" });
+        return;
+      }
+      try {
+        const game = await gameModel.getGame(gameCode);
+        const result = await queuePremove(premoveDeps, gameCode, game, boundColor, { from, to, promotion });
+        if (typeof ack === "function") ack(result.ok ? { ok: true } : { ok: false, code: result.code });
+        if (result.ok) socket.emit("premove_registered", { gameCode, color: boundColor, from, to });
+      } catch (err) {
+        if (typeof ack === "function") ack({ ok: false, code: "premove-failed" });
+      }
+    })
+  );
+
+  socket.on(
+    "cancel_premove",
+    validateSocketPayload(CancelPremoveSchema, async ({ gameCode }, ack) => {
+      const boundColor = socket.data.playerColor;
+      if (!boundColor || socket.data.gameCode !== gameCode) {
+        if (typeof ack === "function") ack({ ok: false, code: "not-a-player" });
+        return;
+      }
+      const existed = await cancelPremove(premoveDeps, gameCode, boundColor);
+      socket.emit(PREMOVE_CANCELLED, { gameCode, color: boundColor, reason: "cancelled" });
+      if (typeof ack === "function") ack({ ok: true, cancelled: existed });
+    })
+  );
 
   socket.on("make-move", async ({ gameCode, from, to, promotion, premove } = {}) => {
     const moveStartedAt = Date.now();
@@ -380,29 +553,20 @@ io.on("connection", (socket) => {
           deltaMs: timing.deltaMs,
           reason: timing.code,
         });
-        socket.emit("move-rejected", { gameCode, reason: timing.code, message: "Move submitted too quickly" });
+        socket.emit("move-rejected", {
+          gameCode,
+          reason: timing.code,
+          message: "Move submitted too quickly",
+        });
         return;
       }
 
       const moverColor = game.current_turn;
+      // A manual move supersedes any premove this player still had queued.
+      await cancelPremove(premoveDeps, gameCode, moverColor);
       const updated = await gameModel.makeMove(gameCode, from, to, promotion);
       metricsRoutes.observeMoveLatency(moveStartedAt);
-      // Invalidate the reconcile/reconnect snapshot cache so a client that
-      // reconciles immediately after this move sees it, not a stale snapshot
-      // (Issue #434).
-      gameController.invalidateGameStateSnapshot(gameCode);
-      recordMoveCompleted(gameCode, moverColor);
-
-      let clock = null;
-      if (updated.status !== "active") clearMoveTimingState(gameCode);
-      if (updated.status === "active") {
-        clock = timerService.applyMove(gameCode, moverColor);
-      } else {
-        timerService.clearTimer(gameCode);
-        timerService.clearClock(gameCode);
-      }
-
-      broadcastGameUpdate(gameCode, { ...updated, clock });
+      await commitMoveAndRunPremoves(gameCode, moverColor, updated);
     } catch (err) {
       socket.emit("move-rejected", { gameCode, reason: "invalid-move", message: err.message });
     }
@@ -411,31 +575,39 @@ io.on("connection", (socket) => {
   socket.on("leave-game", (gameCode) => {
     socket.leave(gameCode);
   });
-  socket.on("leave-game", validateSocketPayload(LeaveGameSchema, (gameCode) => {
-    const code = typeof gameCode === "string" ? gameCode : gameCode?.gameCode || gameCode?.gameId;
-    if (code) {
-      timerService.stopHeartbeat(socket, code);
-      socket.leave(code);
-    }
-  }));
+  socket.on(
+    "leave-game",
+    validateSocketPayload(LeaveGameSchema, (gameCode) => {
+      const code = typeof gameCode === "string" ? gameCode : gameCode?.gameCode || gameCode?.gameId;
+      if (code) {
+        timerService.stopHeartbeat(socket, code);
+        socket.leave(code);
+        // Broadcast updated spectator count after leave
+        broadcastSpectatorCount(code);
+      }
+    })
+  );
 
-  socket.on("spectator:reaction", validateSocketPayload(SpectatorReactionSchema, ({ gameCode, emoji } = {}) => {
-    const allowedEmojis = new Set(["🔥", "👏", "♟️", "🤯", "💀"]);
-    if (!gameCode || !allowedEmojis.has(emoji)) return;
+  socket.on(
+    "spectator:reaction",
+    validateSocketPayload(SpectatorReactionSchema, ({ gameCode, emoji } = {}) => {
+      const allowedEmojis = new Set(["🔥", "👏", "♟️", "🤯", "💀"]);
+      if (!gameCode || !allowedEmojis.has(emoji)) return;
 
-    const now = Date.now();
-    const recentReactions = (socket.data.reactionTimestamps || []).filter(
-      (timestamp) => now - timestamp < 1000,
-    );
-    if (recentReactions.length >= 2) return;
-    socket.data.reactionTimestamps = [...recentReactions, now];
+      const now = Date.now();
+      const recentReactions = (socket.data.reactionTimestamps || []).filter(
+        (timestamp) => now - timestamp < 1000
+      );
+      if (recentReactions.length >= 2) return;
+      socket.data.reactionTimestamps = [...recentReactions, now];
 
-    io.to(gameCode).emit("spectator:reaction", {
-      id: `${socket.id}-${now}`,
-      emoji,
-      xOffset: 10 + Math.floor(Math.random() * 80),
-    });
-  }));
+      io.to(gameCode).emit("spectator:reaction", {
+        id: `${socket.id}-${now}`,
+        emoji,
+        xOffset: 10 + Math.floor(Math.random() * 80),
+      });
+    })
+  );
 
   /**
    * Heartbeat pong handler (Issue #490).
@@ -456,8 +628,17 @@ io.on("connection", (socket) => {
     clearChatRateLimit(socket.id);
     metricsRoutes.setConnectedClients(io.engine.clientsCount);
     metricsRoutes.markGameDisconnected(socket.data?.gameCode);
+    if (socket.data?.isSpectator) {
+      metricsRoutes.markSpectatorDisconnected?.();
+    }
     const { gameCode, playerColor } = socket.data || {};
-    if (!gameCode || !playerColor) return;
+    if (!gameCode || !playerColor) {
+      // Spectator disconnect: just broadcast updated count
+      if (gameCode) {
+        broadcastSpectatorCount(gameCode);
+      }
+      return;
+    }
 
     // Stop heartbeat monitoring when socket disconnects
     timerService.stopHeartbeat(socket, gameCode);
@@ -472,14 +653,24 @@ io.on("connection", (socket) => {
 
     presence[playerColor].socketId = null;
     broadcastPresence(gameCode, playerColor, "reconnecting");
-    io.to(gameCode).emit('player_status', { color: playerColor, status: 'disconnected', graceMs: 60 * 1000 });
-    io.to(gameCode).emit('opponent_disconnected', { gameCode, color: playerColor, graceTimeSeconds: 60 });
+    io.to(gameCode).emit("player_status", {
+      color: playerColor,
+      status: "disconnected",
+      graceMs: 60 * 1000,
+    });
+    io.to(gameCode).emit("opponent_disconnected", {
+      gameCode,
+      color: playerColor,
+      graceTimeSeconds: 60,
+    });
 
     // Give the player a 60-second grace period to reconnect before the
     // match is auto-forfeited on their behalf (Issue #580). On expiry the
     // abandonment forfeit also settles escrow with the coordinator.
-    const playerAddress = playerColor === "white" ? game?.player_white_address : game?.player_black_address;
-    const opponentAddress = playerColor === "white" ? game?.player_black_address : game?.player_white_address;
+    const playerAddress =
+      playerColor === "white" ? game?.player_white_address : game?.player_black_address;
+    const opponentAddress =
+      playerColor === "white" ? game?.player_black_address : game?.player_white_address;
     if (playerAddress && opponentAddress) {
       sessionService.startDisconnectionGrace(gameCode, playerAddress, opponentAddress, {
         onTimeout: () => timerService.forfeitForAbandonment(gameCode, playerColor),
@@ -490,150 +681,152 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("reconnect_game", validateSocketPayload(ReconnectGameSchema, async ({ gameId, walletAddress, token }, ack) => {
-    // Provide a clear ack callback for error/success responses
-    const sendAck = (error, data) => {
-      if (typeof ack === "function") {
-        ack({ error, data });
-      }
-    };
-
-    try {
-      // ── 1. Validate inputs ─────────────────────────────────────────
-      if (!gameId || !walletAddress || !token) {
-        return sendAck("Missing gameId, walletAddress, or token");
-      }
-
-      // ── 2. Verify JWT token ────────────────────────────────────────
-      let decoded;
-      try {
-        decoded = jwt.verify(token, JWT_SECRET);
-      } catch (err) {
-        return sendAck("Invalid or expired token");
-      }
-
-      // Verify the token's address matches the provided walletAddress
-      const tokenAddress = decoded.address || decoded.sub;
-      if (tokenAddress !== walletAddress) {
-        return sendAck("Token does not match wallet address");
-      }
-
-      // ── 3. Fetch game and verify player is part of it ──────────────
-      const gameModel = require("./models/gameModel");
-      let game;
-      try {
-        game = await gameModel.getGame(gameId);
-      } catch (err) {
-        return sendAck("Game not found");
-      }
-
-      if (!game) {
-        return sendAck("Game not found");
-      }
-
-      // Verify the wallet is actually one of the two players
-      const isWhitePlayer = game.player_white_address === walletAddress;
-      const isBlackPlayer = game.player_black_address === walletAddress;
-
-      if (!isWhitePlayer && !isBlackPlayer) {
-        return sendAck("You are not part of this game");
-      }
-
-      const playerColor = isWhitePlayer ? "white" : "black";
-
-      // Verify game is still active
-      if (game.status !== "active") {
-        return sendAck(`Cannot reconnect to ${game.status} game`);
-      }
-
-      // ── 4. Cancel the reconnect grace timer ────────────────────────
-      timerService.cancelReconnectGrace(gameId, playerColor);
-      sessionService.cancelDisconnectionGrace(gameId, walletAddress);
-
-      // ── 5. Rejoin the socket to the game room ─────────────────────
-      socket.join(gameId);
-      socket.data.gameCode = gameId;
-      socket.data.playerColor = playerColor;
-
-      // Update presence
-      const presence = getPresenceEntry(gameId);
-      presence[playerColor].socketId = socket.id;
-      broadcastPresence(gameId, playerColor, "online");
-
-      // ── 6. Compute precise clocks ──────────────────────────────────
-      const clocks = timerService.getPreciseClocks(gameId);
-      if (!clocks) {
-        return sendAck("Clock not initialized for this game");
-      }
-
-      // ── 7. Fetch recent chat messages (last 20) ────────────────────
-      let chatMessages = [];
-      try {
-        const allMessages = await gameModel.getChatMessages(gameId);
-        chatMessages = allMessages.slice(-20); // Last 20 messages
-      } catch (err) {
-        logger.warn("Failed to fetch chat messages on reconnect", { gameId, error: err.message });
-        // Non-critical; proceed without chat history
-      }
-
-      // ── 8. Fetch full move history ─────────────────────────────────
-      let moves = [];
-      try {
-        moves = await gameModel.getMoves(gameId);
-      } catch (err) {
-        logger.warn("Failed to fetch moves on reconnect", { gameId, error: err.message });
-        // Non-critical; proceed without moves
-      }
-
-      // ── 9. Build atomic rehydration payload ────────────────────────
-      const rehydratePayload = {
-        gameId,
-        fen: ['blindfold', 'fog_of_war'].includes(game.variant || game.game_type)
-          ? chessEngine.generateFogOfWarFen(game.board_state, playerColor, game.current_turn)
-          : game.board_state, // FEN representation
-        moveHistory: moves.map(m => ({
-          from: m.from_position,
-          to: m.to_position,
-          piece: m.piece,
-          promotion: m.promotion || null,
-          moveNumber: m.move_number,
-        })),
-        currentTurn: game.current_turn,
-        whiteTimeMs: clocks.whiteMs,
-        blackTimeMs: clocks.blackMs,
-        incrementMs: clocks.incrementMs,
-        preset: clocks.preset,
-        drawOfferedBy: game.draw_offer || null,
-        recentChat: chatMessages.map(m => ({
-          id: m.id,
-          playerColor: m.player_color,
-          message: m.message,
-          createdAt: m.created_at,
-        })),
-        inCheck: game.in_check || false,
-        lastMove: game.last_move || null,
+  socket.on(
+    "reconnect_game",
+    validateSocketPayload(ReconnectGameSchema, async ({ gameId, walletAddress, token }, ack) => {
+      // Provide a clear ack callback for error/success responses
+      const sendAck = (error, data) => {
+        if (typeof ack === "function") {
+          ack({ error, data });
+        }
       };
 
-      // ── 10. Emit atomic game:rehydrated event ──────────────────────
-      socket.emit("game:rehydrated", rehydratePayload);
+      try {
+        // ── 1. Validate inputs ─────────────────────────────────────────
+        if (!gameId || !walletAddress || !token) {
+          return sendAck("Missing gameId, walletAddress, or token");
+        }
 
-      // ── 11. Notify opponent of reconnection ────────────────────────
-      socket.to(gameId).emit("player_reconnected", {
-        gameId,
-        color: playerColor,
-        timestamp: new Date().toISOString(),
-      });
-      socket.to(gameId).emit('player_status', { color: playerColor, status: 'reconnected' });
-      socket.to(gameId).emit('opponent_reconnected', { gameCode: gameId, color: playerColor });
+        // ── 2. Verify JWT token ────────────────────────────────────────
+        let decoded;
+        try {
+          decoded = jwt.verify(token, JWT_SECRET);
+        } catch (err) {
+          return sendAck("Invalid or expired token");
+        }
 
-      // Confirm success via ack
-      sendAck(null, { success: true, gameId, playerColor });
+        // Verify the token's address matches the provided walletAddress
+        const tokenAddress = decoded.address || decoded.sub;
+        if (tokenAddress !== walletAddress) {
+          return sendAck("Token does not match wallet address");
+        }
 
-    } catch (err) {
-      logger.error("reconnect_game handler error", { error: err.message, stack: err.stack });
-      sendAck(err.message || "Reconnection failed");
-    }
-  }));
+        // ── 3. Fetch game and verify player is part of it ──────────────
+        const gameModel = require("./models/gameModel");
+        let game;
+        try {
+          game = await gameModel.getGame(gameId);
+        } catch (err) {
+          return sendAck("Game not found");
+        }
+
+        if (!game) {
+          return sendAck("Game not found");
+        }
+
+        // Verify the wallet is actually one of the two players
+        const isWhitePlayer = game.player_white_address === walletAddress;
+        const isBlackPlayer = game.player_black_address === walletAddress;
+
+        if (!isWhitePlayer && !isBlackPlayer) {
+          return sendAck("You are not part of this game");
+        }
+
+        const playerColor = isWhitePlayer ? "white" : "black";
+
+        // Verify game is still active
+        if (game.status !== "active") {
+          return sendAck(`Cannot reconnect to ${game.status} game`);
+        }
+
+        // ── 4. Cancel the reconnect grace timer ────────────────────────
+        timerService.cancelReconnectGrace(gameId, playerColor);
+        sessionService.cancelDisconnectionGrace(gameId, walletAddress);
+
+        // ── 5. Rejoin the socket to the game room ─────────────────────
+        socket.join(gameId);
+        socket.data.gameCode = gameId;
+        socket.data.playerColor = playerColor;
+
+        // Update presence
+        const presence = getPresenceEntry(gameId);
+        presence[playerColor].socketId = socket.id;
+        broadcastPresence(gameId, playerColor, "online");
+
+        // ── 6. Compute precise clocks ──────────────────────────────────
+        const clocks = timerService.getPreciseClocks(gameId);
+        if (!clocks) {
+          return sendAck("Clock not initialized for this game");
+        }
+
+        // ── 7. Fetch recent chat messages (last 20) ────────────────────
+        let chatMessages = [];
+        try {
+          const allMessages = await gameModel.getChatMessages(gameId);
+          chatMessages = allMessages.slice(-20); // Last 20 messages
+        } catch (err) {
+          logger.warn("Failed to fetch chat messages on reconnect", { gameId, error: err.message });
+          // Non-critical; proceed without chat history
+        }
+
+        // ── 8. Fetch full move history ─────────────────────────────────
+        let moves = [];
+        try {
+          moves = await gameModel.getMoves(gameId);
+        } catch (err) {
+          logger.warn("Failed to fetch moves on reconnect", { gameId, error: err.message });
+          // Non-critical; proceed without moves
+        }
+
+        // ── 9. Build atomic rehydration payload ────────────────────────
+        const rehydratePayload = {
+          gameId,
+          fen: ["blindfold", "fog_of_war"].includes(game.variant || game.game_type)
+            ? chessEngine.generateFogOfWarFen(game.board_state, playerColor, game.current_turn)
+            : game.board_state, // FEN representation
+          moveHistory: moves.map((m) => ({
+            from: m.from_position,
+            to: m.to_position,
+            piece: m.piece,
+            promotion: m.promotion || null,
+            moveNumber: m.move_number,
+          })),
+          currentTurn: game.current_turn,
+          whiteTimeMs: clocks.whiteMs,
+          blackTimeMs: clocks.blackMs,
+          incrementMs: clocks.incrementMs,
+          preset: clocks.preset,
+          drawOfferedBy: game.draw_offer || null,
+          recentChat: chatMessages.map((m) => ({
+            id: m.id,
+            playerColor: m.player_color,
+            message: m.message,
+            createdAt: m.created_at,
+          })),
+          inCheck: game.in_check || false,
+          lastMove: game.last_move || null,
+        };
+
+        // ── 10. Emit atomic game:rehydrated event ──────────────────────
+        socket.emit("game:rehydrated", rehydratePayload);
+
+        // ── 11. Notify opponent of reconnection ────────────────────────
+        socket.to(gameId).emit("player_reconnected", {
+          gameId,
+          color: playerColor,
+          timestamp: new Date().toISOString(),
+        });
+        socket.to(gameId).emit("player_status", { color: playerColor, status: "reconnected" });
+        socket.to(gameId).emit("opponent_reconnected", { gameCode: gameId, color: playerColor });
+
+        // Confirm success via ack
+        sendAck(null, { success: true, gameId, playerColor });
+      } catch (err) {
+        logger.error("reconnect_game handler error", { error: err.message, stack: err.stack });
+        sendAck(err.message || "Reconnection failed");
+      }
+    })
+  );
 
   // Versioned state-reconciliation protocol (Issue #434): a reconnecting
   // client reports the highest move index it has already applied, and the
@@ -642,83 +835,92 @@ io.on("connection", (socket) => {
   // reconnect. Must be called on a socket already bound to a player color via
   // `join-game` (or `reconnect_game`), which performs the JWT-authenticated
   // color binding this handler relies on.
-  socket.on("reconcile_state", validateSocketPayload(ReconcileStateSchema, async (payload, ack) => {
-    const sendAck = (error, data) => {
-      if (typeof ack === "function") ack({ error, data });
-    };
-    const { gameId, lastKnownMoveIndex } = payload;
+  socket.on(
+    "reconcile_state",
+    validateSocketPayload(ReconcileStateSchema, async (payload, ack) => {
+      const sendAck = (error, data) => {
+        if (typeof ack === "function") ack({ error, data });
+      };
+      const { gameId, lastKnownMoveIndex } = payload;
 
-    const boundColor = socket.data.playerColor;
-    if (!boundColor || socket.data.gameCode !== gameId || !socket.data.address) {
-      return sendAck("not-a-player");
-    }
-
-    try {
-      // Re-derive seat ownership and cancel any pending auto-forfeit grace
-      // timer from live game state (not just the socket's cached binding),
-      // before any further await lets the timer race against firing.
-      const reconnect = await handleReconnect(
-        { gameModel, timerService, sessionService },
-        gameId,
-        socket.data.address,
-      );
-      if (!reconnect.ok) {
-        return sendAck(reconnect.message || "not-a-player");
+      const boundColor = socket.data.playerColor;
+      if (!boundColor || socket.data.gameCode !== gameId || !socket.data.address) {
+        return sendAck("not-a-player");
       }
 
-      const reconciled = await reconcileGameState(
-        { gameController, timerService, chessEngine },
-        gameId,
-        lastKnownMoveIndex,
-        reconnect.playerColor,
-      );
-      if (!reconciled) return sendAck("game-not-found");
+      try {
+        // Re-derive seat ownership and cancel any pending auto-forfeit grace
+        // timer from live game state (not just the socket's cached binding),
+        // before any further await lets the timer race against firing.
+        const reconnect = await handleReconnect(
+          { gameModel, timerService, sessionService },
+          gameId,
+          socket.data.address
+        );
+        if (!reconnect.ok) {
+          return sendAck(reconnect.message || "not-a-player");
+        }
 
-      socket.emit("STATE_RECONCILED", reconciled);
-      sendAck(null, { success: true });
-    } catch (err) {
-      logger.error("reconcile_state handler error", { error: err.message, stack: err.stack });
-      sendAck(err.message || "Reconciliation failed");
-    }
-  }));
+        const reconciled = await reconcileGameState(
+          { gameController, timerService, chessEngine },
+          gameId,
+          lastKnownMoveIndex,
+          reconnect.playerColor
+        );
+        if (!reconciled) return sendAck("game-not-found");
+
+        socket.emit("STATE_RECONCILED", reconciled);
+        sendAck(null, { success: true });
+      } catch (err) {
+        logger.error("reconcile_state handler error", { error: err.message, stack: err.stack });
+        sendAck(err.message || "Reconciliation failed");
+      }
+    })
+  );
 
   // Relay a rematch challenge to the opponent (Issue #254). No persisted
   // state — purely a transient notification between the two live sockets.
-  socket.on("request-rematch", validateSocketPayload(RequestRematchSchema, ({ gameCode, playerColor }) => {
-    if (!gameCode || !["white", "black"].includes(playerColor)) return;
-    socket.to(gameCode).emit("rematch-requested", { gameCode, playerColor });
-  }));
+  socket.on(
+    "request-rematch",
+    validateSocketPayload(RequestRematchSchema, ({ gameCode, playerColor }) => {
+      if (!gameCode || !["white", "black"].includes(playerColor)) return;
+      socket.to(gameCode).emit("rematch-requested", { gameCode, playerColor });
+    })
+  );
 
-  socket.on("send-chat", validateSocketPayload(SendChatSchema, async ({ gameCode, gameId, playerColor, message }) => {
-    const code = gameCode || gameId;
-    if (!code || !playerColor || !message) return;
-    if (!["white", "black"].includes(playerColor)) return;
+  socket.on(
+    "send-chat",
+    validateSocketPayload(SendChatSchema, async ({ gameCode, gameId, playerColor, message }) => {
+      const code = gameCode || gameId;
+      if (!code || !playerColor || !message) return;
+      if (!["white", "black"].includes(playerColor)) return;
 
-    // At most 5 messages per rolling 10s window per socket and room (Issue #464).
-    if (!enforceChatRateLimit(socket, code)) return;
+      // At most 5 messages per rolling 10s window per socket and room (Issue #464).
+      if (!enforceChatRateLimit(socket, code)) return;
 
-    const moderation = moderateMessage(message);
-    if (!moderation.accepted) return;
+      const moderation = moderateMessage(message);
+      if (!moderation.accepted) return;
 
-    const { data, error } = await supabase
-      .from("chat_messages")
-      .insert({
-        game_code: code,
-        player_color: playerColor,
-        message: moderation.message,
-      })
-      .select()
-      .single();
+      const { data, error } = await supabase
+        .from("chat_messages")
+        .insert({
+          game_code: code,
+          player_color: playerColor,
+          message: moderation.message,
+        })
+        .select()
+        .single();
 
-    if (!error && data) {
-      io.to(code).emit("chat-message", {
-        id: data.id,
-        playerColor: data.player_color,
-        message: data.message,
-        createdAt: data.created_at,
-      });
-    }
-  }));
+      if (!error && data) {
+        io.to(code).emit("chat-message", {
+          id: data.id,
+          playerColor: data.player_color,
+          message: data.message,
+          createdAt: data.created_at,
+        });
+      }
+    })
+  );
 
   /**
    * Spectator chat message handler (Issue #678).
@@ -732,60 +934,76 @@ io.on("connection", (socket) => {
    * never to the player game room. This ensures active players are shielded from
    * spectator chatter.
    */
-  socket.on("spectator_message", validateSocketPayload(SpectatorMessageSchema, async ({ gameCode, message }) => {
-    if (!gameCode || !message) return;
+  socket.on(
+    "spectator_message",
+    validateSocketPayload(SpectatorMessageSchema, async ({ gameCode, message }) => {
+      if (!gameCode || !message) return;
 
-    // Extract IP from socket.io handshake (matches HTTP rate-limiter convention)
-    const clientIp = socket.handshake.address || socket.ip || "unknown";
+      // Extract IP from socket.io handshake (matches HTTP rate-limiter convention)
+      const clientIp = socket.handshake.address || socket.ip || "unknown";
 
-    // Check Redis-backed throttle (3 seconds per spectator per game, Issue #678)
-    const throttleCheck = await canSpectatorSendMessage(gameCode, clientIp);
-    if (!throttleCheck.allowed) {
-      return socket.emit("chat_error", {
+      // Check Redis-backed throttle (3 seconds per spectator per game, Issue #678)
+      const throttleCheck = await canSpectatorSendMessage(gameCode, clientIp);
+      if (!throttleCheck.allowed) {
+        return socket.emit("chat_error", {
+          gameCode,
+          message: `Please wait ${throttleCheck.nextAvailableIn}s before sending another message.`,
+          error: "spectator_throttle_active",
+          nextAvailableInSeconds: throttleCheck.nextAvailableIn,
+        });
+      }
+
+      // Sanitize message using the existing moderation filter
+      const moderation = moderateMessage(message);
+      if (!moderation.accepted) {
+        return socket.emit("chat_error", {
+          gameCode,
+          message: "Message rejected by content filter",
+          error: "content_filter_rejected",
+        });
+      }
+
+      // Broadcast ONLY to spectator_chat room, never to player game room
+      // This is the core isolation guarantee (Issue #678 acceptance criteria)
+      io.to(`spectator_chat:${gameCode}`).emit("new_spectator_message", {
         gameCode,
-        message: `Please wait ${throttleCheck.nextAvailableIn}s before sending another message.`,
-        error: "spectator_throttle_active",
-        nextAvailableInSeconds: throttleCheck.nextAvailableIn,
+        message: moderation.message,
+        createdAt: new Date().toISOString(),
       });
-    }
-
-    // Sanitize message using the existing moderation filter
-    const moderation = moderateMessage(message);
-    if (!moderation.accepted) {
-      return socket.emit("chat_error", {
-        gameCode,
-        message: "Message rejected by content filter",
-        error: "content_filter_rejected",
-      });
-    }
-
-    // Broadcast ONLY to spectator_chat room, never to player game room
-    // This is the core isolation guarantee (Issue #678 acceptance criteria)
-    io.to(`spectator_chat:${gameCode}`).emit("new_spectator_message", {
-      gameCode,
-      message: moderation.message,
-      createdAt: new Date().toISOString(),
-    });
-  }));
+    })
+  );
 });
 
 app.set("io", io);
 timerService.init(io);
 sessionService.setIo(io);
 const botService = require("./services/botService");
+const { createSorobanEventIndexerFromEnv } = require("./workers/sorobanEventIndexer");
+let sorobanEventIndexer = null;
 if (require.main === module) {
-	for (const signal of ["SIGTERM", "SIGINT"]) {
-		process.on(signal, async () => {
-			try {
-				// Terminate bot workers and kill their Stockfish processes so none are orphaned.
-				await botService.shutdown();
-			} finally {
-				process.exit(0);
-			}
-		}
-		);
-	}
-	eventConsumer.start().catch((error) => logger.error("Event consumer failed to start", { error: error.message }));
+  for (const signal of ["SIGTERM", "SIGINT"]) {
+    process.on(signal, async () => {
+      try {
+        // Stop polling Soroban RPC and let an in-flight page finish (Issue #889).
+        if (sorobanEventIndexer) await sorobanEventIndexer.stop();
+        // Terminate bot workers and kill their Stockfish processes so none are orphaned.
+        await botService.shutdown();
+      } finally {
+        process.exit(0);
+      }
+    });
+  }
+  // Reconcile escrow state changed directly on-chain (disputes, timeout
+  // claims, emergency refunds) back into PostgreSQL (Issue #889).
+  try {
+    sorobanEventIndexer = createSorobanEventIndexerFromEnv();
+    if (sorobanEventIndexer) sorobanEventIndexer.start();
+  } catch (error) {
+    logger.error("Soroban event indexer failed to start", { error: error.message });
+  }
+  eventConsumer
+    .start()
+    .catch((error) => logger.error("Event consumer failed to start", { error: error.message }));
   cronService.start();
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`Chesster backend running on port ${PORT}`);

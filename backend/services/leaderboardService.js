@@ -12,6 +12,18 @@ const ACTIVE_PLAYERS_KEY = "leaderboard:active_players";
 const ACTIVE_PLAYERS_TTL_SECONDS = 15 * 60;
 const ZADD_CHUNK_SIZE = 1000;
 
+const ALLOWED_SORT_FIELDS = Object.freeze({
+	elo: "elo",
+	wins: "wins",
+	gamesPlayed: "gamesPlayed",
+	winRate: "winRate",
+	earnings: "totalEarnings",
+});
+
+const MAX_SEARCH_LENGTH = 64;
+const DEFAULT_WIN_RATE_MIN_GAMES = 5;
+const MAX_MIN_GAMES = 1000;
+
 class LeaderboardService {
 	constructor({ database = db } = {}) {
 		this.db = database;
@@ -289,8 +301,51 @@ class LeaderboardService {
 		return profileMap;
 	}
 
-	async getLeaderboard({ category = "all", limit = 50, offset = 0 } = {}) {
-		const redis = getRedisClient();
+	async getLeaderboard({
+		category = "all",
+		limit = 50,
+		offset = 0,
+		search,
+		sortBy = "elo",
+		order = "desc",
+		minGames,
+	} = {}) {
+		const normalizedSortBy = sortBy === undefined || sortBy === "" ? "elo" : String(sortBy);
+		if (!Object.prototype.hasOwnProperty.call(ALLOWED_SORT_FIELDS, normalizedSortBy)) {
+			const err = new Error(
+				`Invalid sortBy parameter: "${normalizedSortBy}". Allowed values: ${Object.keys(ALLOWED_SORT_FIELDS).join(", ")}`,
+			);
+			err.statusCode = 400;
+			throw err;
+		}
+
+		const normalizedOrder = (order === undefined || order === "" ? "desc" : String(order)).toLowerCase();
+		if (normalizedOrder !== "asc" && normalizedOrder !== "desc") {
+			const err = new Error('Invalid order parameter: must be "asc" or "desc"');
+			err.statusCode = 400;
+			throw err;
+		}
+
+		const trimmedSearch =
+			search !== undefined && search !== null ? String(search).trim().slice(0, MAX_SEARCH_LENGTH) : "";
+
+		let parsedMinGames = 0;
+		if (minGames !== undefined && minGames !== "") {
+			const n = Number.parseInt(minGames, 10);
+			if (!Number.isNaN(n)) {
+				parsedMinGames = Math.min(MAX_MIN_GAMES, Math.max(0, n));
+			}
+		} else if (normalizedSortBy === "winRate") {
+			parsedMinGames = DEFAULT_WIN_RATE_MIN_GAMES;
+		}
+
+		const isDefaultCacheable =
+			!trimmedSearch &&
+			normalizedSortBy === "elo" &&
+			normalizedOrder === "desc" &&
+			parsedMinGames === 0;
+
+		const redis = isDefaultCacheable ? getRedisClient() : null;
 		const cacheKey = this.getCacheKey(category, limit, offset);
 
 		if (redis) {
@@ -388,11 +443,31 @@ class LeaderboardService {
 				p.elo = Math.max(100, 1200 + p.wins * 16 - p.losses * 16);
 			}
 			const gamesPlayed = p.wins + p.losses + p.draws;
+			p.gamesPlayed = gamesPlayed;
 			p.winRate = gamesPlayed > 0 ? Number((p.wins / gamesPlayed).toFixed(4)) : 0;
 			p.totalEarnings = Number(p.totalEarnings.toFixed(2));
 		}
 
-		const sorted = Array.from(playerStats.values()).sort((a, b) => {
+		let entries = Array.from(playerStats.values());
+
+		if (parsedMinGames > 0) {
+			entries = entries.filter((entry) => entry.gamesPlayed >= parsedMinGames);
+		}
+
+		if (trimmedSearch) {
+			const needle = trimmedSearch.toLowerCase();
+			entries = entries.filter((entry) => {
+				const uname = (entry.username || "").toLowerCase();
+				const addr = (entry.address || "").toLowerCase();
+				return uname.includes(needle) || addr.startsWith(needle);
+			});
+		}
+
+		const sortField = ALLOWED_SORT_FIELDS[normalizedSortBy];
+		const dir = normalizedOrder === "asc" ? 1 : -1;
+
+		const sorted = entries.sort((a, b) => {
+			if (a[sortField] !== b[sortField]) return (a[sortField] - b[sortField]) * dir;
 			if (b.elo !== a.elo) return b.elo - a.elo;
 			if (b.wins !== a.wins) return b.wins - a.wins;
 			if (b.winRate !== a.winRate) return b.winRate - a.winRate;
@@ -408,13 +483,14 @@ class LeaderboardService {
 			wins: entry.wins,
 			losses: entry.losses,
 			draws: entry.draws,
+			gamesPlayed: entry.gamesPlayed,
 			winRate: entry.winRate,
 			totalEarnings: entry.totalEarnings,
 		}));
 
 		const result = ranked.slice(offset, offset + limit);
 
-		if (redis) {
+		if (redis && isDefaultCacheable) {
 			try {
 				await redis.setex(cacheKey, LEADERBOARD_CACHE_TTL_SECONDS, JSON.stringify(result));
 			} catch (err) {
@@ -499,4 +575,5 @@ const leaderboardServiceInstance = new LeaderboardService();
 
 module.exports = leaderboardServiceInstance;
 module.exports.LeaderboardService = LeaderboardService;
+module.exports.ALLOWED_SORT_FIELDS = ALLOWED_SORT_FIELDS;
 module.exports.invalidateLeaderboardCache = leaderboardServiceInstance.invalidateLeaderboardCache;

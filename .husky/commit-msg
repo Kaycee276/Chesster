@@ -1,0 +1,7 @@
+if ! pnpm exec commitlint --edit "$1"; then
+  echo ""
+  echo "Commit message does not follow Conventional Commits."
+  echo "Expected format: <type>(<scope>): <subject>"
+  echo "Example: feat(escrow): add fee cap"
+  exit 1
+fi

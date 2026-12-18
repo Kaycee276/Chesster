@@ -1,5 +1,14 @@
+const fs = require("fs");
+const os = require("os");
 const path = require("path");
-const { StockfishPool, PRIORITY, configuredPoolSize, defaultPoolSize } = require("../services/stockfishPool");
+const {
+	StockfishPool,
+	PRIORITY,
+	configuredPoolSize,
+	defaultPoolSize,
+	parseMultiPvInfoLine,
+	parseMultiPvLines,
+} = require("../services/stockfishPool");
 const { BotService } = require("../services/botService");
 
 const TEST_WORKER = path.join(__dirname, "fixtures", "poolTestWorker.js");
@@ -241,5 +250,75 @@ describe("BotService.analyzeFen through the pool", () => {
 			{ kind: "analyze", fen: START_FEN, depth: 12 },
 			expect.objectContaining({ priority: PRIORITY.ANALYSIS }),
 		);
+	});
+});
+
+describe("StockfishPool.analyzePosition MultiPV (Issue #888)", () => {
+	const START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+	let pool;
+	let logFile;
+
+	afterEach(async () => {
+		if (pool) await pool.destroy();
+		pool = null;
+		if (logFile && fs.existsSync(logFile)) {
+			fs.unlinkSync(logFile);
+		}
+		logFile = null;
+	});
+
+	it("parses UCI info lines for cp and mate scores into sorted MultiPV arrays", () => {
+		const raw = [
+			"info depth 10 multipv 2 score cp 15 pv d2d4 d7d5",
+			"info depth 12 multipv 2 score cp 21 pv d2d4 d7d5 c2c4",
+			"info depth 12 multipv 1 score cp 34 pv e2e4 e7e5 g1f3",
+			"info depth 12 multipv 3 score mate 3 pv d1h5 g7g6 h5e5",
+			"info depth 12 currmove e2e4 currmovenumber 1",
+		];
+		expect(parseMultiPvInfoLine("info depth 12 currmove e2e4")).toBeNull();
+		expect(parseMultiPvLines(raw, 3)).toEqual({
+			depth: 12,
+			lines: [
+				{ rank: 1, depth: 12, cp: 34, mate: null, pv: ["e2e4", "e7e5", "g1f3"] },
+				{ rank: 2, depth: 12, cp: 21, mate: null, pv: ["d2d4", "d7d5", "c2c4"] },
+				{ rank: 3, depth: 12, cp: null, mate: 3, pv: ["d1h5", "g7g6", "h5e5"] },
+			],
+		});
+	});
+
+	it("sends setoption name MultiPV value N and returns sorted candidate lines", async () => {
+		logFile = path.join(os.tmpdir(), `chesster-multipv-${Date.now()}-${Math.random().toString(16).slice(2)}.log`);
+		pool = new StockfishPool({
+			size: 1,
+			workerData: { enginePath: process.execPath, engineArgs: [FAKE_ENGINE, "multipv", logFile] },
+		});
+
+		const result = await pool.analyzePosition(START_FEN, { depth: 14, multiPv: 3 });
+
+		expect(result).toEqual({
+			fen: START_FEN,
+			depth: 14,
+			multiPv: 3,
+			bestMove: "e2e4",
+			lines: [
+				{ rank: 1, depth: 14, cp: 34, mate: null, pv: ["e2e4", "e7e5", "g1f3"] },
+				{ rank: 2, depth: 14, cp: 21, mate: null, pv: ["d2d4", "d7d5", "c2c4"] },
+				{ rank: 3, depth: 14, cp: 12, mate: null, pv: ["c2c4", "e7e5", "b1c3"] },
+			],
+		});
+
+		const commands = fs.readFileSync(logFile, "utf8").split(/\r?\n/);
+		expect(commands).toContain("setoption name MultiPV value 3");
+		expect(commands).toContain("go depth 14");
+	});
+
+	it("enforces depth (1..18), multiPv (1..5), and valid FEN bounds", async () => {
+		pool = new StockfishPool({ size: 1, workerData: { enginePath: null } });
+
+		await expect(pool.analyzePosition("invalid-fen")).rejects.toMatchObject({ code: "BOT_INVALID_INPUT" });
+		await expect(pool.analyzePosition(START_FEN, { depth: 0 })).rejects.toMatchObject({ code: "BOT_INVALID_INPUT" });
+		await expect(pool.analyzePosition(START_FEN, { depth: 19 })).rejects.toMatchObject({ code: "BOT_INVALID_INPUT" });
+		await expect(pool.analyzePosition(START_FEN, { multiPv: 0 })).rejects.toMatchObject({ code: "BOT_INVALID_INPUT" });
+		await expect(pool.analyzePosition(START_FEN, { multiPv: 6 })).rejects.toMatchObject({ code: "BOT_INVALID_INPUT" });
 	});
 });

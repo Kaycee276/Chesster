@@ -1,10 +1,12 @@
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useState, useRef, useMemo } from "react";
 import { Link } from "react-router-dom";
+import QRCode from "qrcode";
 import { useWalletStore } from "../store/walletStore";
 import { useToastStore } from "../store/toastStore";
 import { referralApi, type ReferralStats } from "../api/referralApi";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import WalletDropdown from "../components/WalletDropdown";
-import { Copy, QrCode, Users, TrendingUp, Gift } from "lucide-react";
+import { Copy, Download, QrCode, Users, TrendingUp, Gift } from "lucide-react";
 
 function Spinner({ size = 16 }: { size?: number }) {
   return (
@@ -55,39 +57,163 @@ interface QRModalProps {
   referralLink: string;
 }
 
-function QRModal({ isOpen, onClose, referralLink }: QRModalProps) {
+export function QRModal({ isOpen, onClose, referralLink }: QRModalProps) {
+  const modalRef = useRef<HTMLDivElement>(null);
+  const { addToast } = useToastStore();
+  const [pngDataUrl, setPngDataUrl] = useState<string>("");
+
+  useFocusTrap(modalRef, isOpen);
+
+  const qrMatrix = useMemo(() => {
+    if (!isOpen || !referralLink) return null;
+    try {
+      const qr = QRCode.create(referralLink, { errorCorrectionLevel: "M" });
+      const size = qr.modules.size;
+      const cells: Array<{ x: number; y: number }> = [];
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          if (qr.modules.get(x, y)) {
+            cells.push({ x, y });
+          }
+        }
+      }
+      return { size, cells };
+    } catch {
+      return null;
+    }
+  }, [isOpen, referralLink]);
+
+  useEffect(() => {
+    if (!isOpen || !referralLink) return;
+    let cancelled = false;
+    QRCode.toDataURL(referralLink, {
+      width: 512,
+      margin: 2,
+      color: { dark: "#000000", light: "#ffffff" },
+    })
+      .then((url) => {
+        if (!cancelled) setPngDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setPngDataUrl("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, referralLink]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
-  // Simple QR code renderer using a placeholder canvas
-  // In production, this would use a real QR library like qrcode.react
+  const handleDownloadPng = () => {
+    if (!pngDataUrl) return;
+    const link = document.createElement("a");
+    link.href = pngDataUrl;
+    link.download = "chesster-referral-qr.png";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const handleCopyLink = async () => {
+    try {
+      await navigator.clipboard.writeText(referralLink);
+      addToast("Referral link copied to clipboard!", "success");
+    } catch {
+      addToast("Failed to copy link", "error");
+    }
+  };
+
+  const quietZone = 2;
+  const viewBoxSize = qrMatrix ? qrMatrix.size + quietZone * 2 : 0;
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
+        ref={modalRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="qr-modal-title"
         className="w-full max-w-sm mx-4 bg-(--bg-secondary) border border-(--border) rounded-2xl p-6 flex flex-col gap-4 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex flex-col gap-1">
-          <h3 className="text-lg font-bold">Share Your Referral Code</h3>
+          <h3 id="qr-modal-title" className="text-lg font-bold">
+            Share Your Referral Code
+          </h3>
           <p className="text-sm text-(--text-secondary)">
             Scan this QR code to share your referral link
           </p>
         </div>
 
-        {/* QR Code placeholder - would be replaced with actual QR code library */}
-        <div className="bg-(--bg) border-2 border-dashed border-(--border) rounded-lg p-8 flex items-center justify-center">
-          <div className="text-center">
-            <QrCode size={64} className="mx-auto mb-3 text-(--text-tertiary)" />
-            <p className="text-xs text-(--text-tertiary) mb-2">QR Code</p>
-            <p className="text-xs font-mono bg-(--bg-tertiary) p-2 rounded break-all">
-              {referralLink}
-            </p>
+        <div className="flex flex-col items-center gap-3">
+          <div className="p-4 bg-white rounded-xl flex items-center justify-center shadow-inner">
+            {qrMatrix ? (
+              <svg
+                width={200}
+                height={200}
+                viewBox={`0 0 ${viewBoxSize} ${viewBoxSize}`}
+                role="img"
+                aria-label={`QR code for ${referralLink}`}
+                data-testid="qr-code-svg"
+                shapeRendering="crispEdges"
+              >
+                <rect width={viewBoxSize} height={viewBoxSize} fill="#ffffff" />
+                {qrMatrix.cells.map(({ x, y }) => (
+                  <rect
+                    key={`${x}-${y}`}
+                    x={x + quietZone}
+                    y={y + quietZone}
+                    width={1}
+                    height={1}
+                    fill="#000000"
+                  />
+                ))}
+              </svg>
+            ) : (
+              <QrCode size={120} className="text-neutral-800" />
+            )}
           </div>
+          <p className="w-full text-xs font-mono bg-(--bg-tertiary) p-2 rounded break-all text-center">
+            {referralLink}
+          </p>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={handleDownloadPng}
+            disabled={!pngDataUrl}
+            className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-(--border) bg-(--bg) hover:bg-(--bg-tertiary) text-sm font-semibold transition-colors disabled:opacity-50"
+          >
+            <Download size={15} />
+            <span>Download PNG</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleCopyLink}
+            className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-(--border) bg-(--bg) hover:bg-(--bg-tertiary) text-sm font-semibold transition-colors"
+          >
+            <Copy size={15} />
+            <span>Copy Link</span>
+          </button>
         </div>
 
         <button
+          type="button"
           onClick={onClose}
           className="w-full px-4 py-2 rounded-lg bg-(--accent-dark) hover:bg-(--accent-primary) text-white font-semibold transition-colors"
         >

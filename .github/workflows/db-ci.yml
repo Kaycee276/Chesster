@@ -1,0 +1,91 @@
+name: Database CI
+
+on:
+  pull_request:
+    branches: ["dev"]
+    paths:
+      - "backend/prisma/**"
+      - "backend/database/**"
+      - "backend/scripts/check-migration-order.js"
+      - ".github/workflows/db-ci.yml"
+  push:
+    branches: ["dev"]
+    paths:
+      - "backend/prisma/**"
+      - "backend/database/**"
+      - "backend/scripts/check-migration-order.js"
+      - ".github/workflows/db-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  db-verify:
+    name: Prisma Validate & SQL Migration Dry-Run
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./backend
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: chesster_test
+          POSTGRES_PASSWORD: chesster_test_password
+          POSTGRES_DB: chesster_test
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://chesster_test:chesster_test_password@localhost:5432/chesster_test
+      DIRECT_URL: postgresql://chesster_test:chesster_test_password@localhost:5432/chesster_test
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: "backend/.nvmrc"
+          cache: "pnpm"
+          cache-dependency-path: "backend/pnpm-lock.yaml"
+
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check Migration Prefix Order
+        run: node scripts/check-migration-order.js
+
+      - name: Validate Prisma Schema
+        run: pnpm exec prisma validate
+
+      - name: Check Prisma Schema Formatting (Advisory)
+        run: pnpm exec prisma format --check || echo "::warning::Prisma schema formatting differs from prisma format"
+
+      - name: Generate Prisma Client
+        run: pnpm exec prisma generate
+
+      - name: Install PostgreSQL Client
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Apply Base SQL Schema
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/schema.sql
+
+      - name: Run Incremental SQL Migrations
+        run: node database/migrate.js up
+
+      - name: Run Seed Script (First Pass)
+        run: node database/seed.js
+
+      - name: Run Seed Script (Second Pass - Idempotency)
+        run: node database/seed.js

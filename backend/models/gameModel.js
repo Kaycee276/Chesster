@@ -1,3 +1,4 @@
+const { restoreArchivedMoves } = require("../services/moveArchive");
 const supabase = require("../config/supabase");
 const { queryWithRetry } = require("../config/db");
 const chessEngine = require("../services/chessEngine");
@@ -163,8 +164,18 @@ class GameModel {
 		timeIncrementSeconds = 0,
 	) {
 		if (!gameCode) gameCode = this.generateGameCode();
-		const initialBoard = chessEngine.initBoard();
-		const variant = ["standard", "blindfold", "fog_of_war"].includes(gameType) ? gameType : "standard";
+		const variant = [
+			"standard",
+			"blindfold",
+			"fog_of_war",
+			"chess960",
+			"king_of_the_hill",
+			"three_check",
+		].includes(gameType)
+			? gameType
+			: "standard";
+		const initialBoard =
+			variant === "chess960" ? chessEngine.createChess960Board().board : chessEngine.initBoard();
 
 		const insertPayload = {
 			game_code: gameCode,
@@ -225,10 +236,24 @@ class GameModel {
 		joinQuery = applyNotDeleted(joinQuery);
 		const { data: game, error: fetchError } = await joinQuery.single();
 
-		if (fetchError) throw fetchError;
-		if (!game) throw new Error("Game not found");
-		if (game.status !== "waiting" && game.status !== "active")
-			throw new Error("Cannot join game");
+		if (fetchError) {
+			if (fetchError.code === "PGRST116") {
+				const notFound = new Error("Game not found");
+				notFound.statusCode = 404;
+				throw notFound;
+			}
+			throw fetchError;
+		}
+		if (!game) {
+			const notFound = new Error("Game not found");
+			notFound.statusCode = 404;
+			throw notFound;
+		}
+		if (game.status !== "waiting" && game.status !== "active") {
+			const conflict = new Error("Challenge is no longer available");
+			conflict.statusCode = 409;
+			throw conflict;
+		}
 
 		// Prevent the same wallet from joining as both players
 		if (playerAddress) {
@@ -241,14 +266,14 @@ class GameModel {
 			}
 		}
 
-		if (game.player_white === true && game.player_black === true)
-			if (
-				game[playerColor === "white" ? "player_white" : "player_black"] === true
-			)
-				throw new Error("Player color already taken");
-
 		const updateField =
 			playerColor === "white" ? "player_white" : "player_black";
+		if (game[updateField] === true) {
+			const conflict = new Error("Player color already taken");
+			conflict.statusCode = 409;
+			throw conflict;
+		}
+
 		const addressField =
 			playerColor === "white" ? "player_white_address" : "player_black_address";
 		const otherField =
@@ -256,7 +281,7 @@ class GameModel {
 		const bothPlayersJoined = game[otherField] === true;
 
 		const now = new Date().toISOString();
-		const { data, error } = await supabase
+		let updateQuery = supabase
 			.from("games")
 			.update({
 				[updateField]: true,
@@ -268,10 +293,21 @@ class GameModel {
 					: {}),
 			})
 			.eq("game_code", gameCode)
-			.select()
-			.single();
+			.eq("status", game.status);
+		updateQuery =
+			game[updateField] === null || game[updateField] === undefined
+				? updateQuery.is(updateField, null)
+				: updateQuery.eq(updateField, false);
+		const { data, error } = await updateQuery.select().single();
 
-		if (error) throw error;
+		if (error) {
+			if (error.code === "PGRST116") {
+				const conflict = new Error("Challenge is no longer available");
+				conflict.statusCode = 409;
+				throw conflict;
+			}
+			throw error;
+		}
 		return data;
 	}
 
@@ -338,7 +374,9 @@ class GameModel {
 
 		let pendingQuery = supabase
 			.from("games")
-			.select("game_code, created_at, wager_amount, time_control_seconds, player_white_address")
+			.select(
+				"game_code, created_at, wager_amount, time_control_seconds, time_increment_seconds, variant, game_type, token_address, escrow_status, player_white_address"
+			)
 			.eq("status", "waiting")
 			.order("created_at", { ascending: false })
 			.limit(30);
@@ -363,6 +401,75 @@ class GameModel {
 
 		// Return only games still within the 1-hour window
 		return data.filter((g) => g.created_at >= oneHourAgo);
+	}
+
+	/**
+	 * Cancel an open lobby created by `playerAddress`.
+	 *
+	 * Only waiting lobbies may be cancelled, and only by the wallet that
+	 * created them. Wagered lobbies are moved to `expired` with a refund
+	 * marker so the existing cleanup worker can issue the on-chain refund.
+	 */
+	async cancelPendingGame(gameCode, playerAddress) {
+		if (!playerAddress) throw new Error("Player address is required");
+
+		let gameQuery = supabase
+			.from("games")
+			.select("id, game_code, status, wager_amount, escrow_status, player_white_address")
+			.eq("game_code", gameCode);
+		gameQuery = applyNotDeleted(gameQuery);
+		const { data: game, error: fetchError } = await gameQuery.single();
+
+		if (fetchError) {
+			if (fetchError.code === "PGRST116") {
+				const notFound = new Error("Game not found");
+				notFound.statusCode = 404;
+				throw notFound;
+			}
+			throw fetchError;
+		}
+		if (!game) {
+			const notFound = new Error("Game not found");
+			notFound.statusCode = 404;
+			throw notFound;
+		}
+		if (game.status !== "waiting") {
+			const conflict = new Error("Challenge is no longer available");
+			conflict.statusCode = 409;
+			throw conflict;
+		}
+		if (game.player_white_address !== playerAddress) {
+			const forbidden = new Error("Only the challenge creator can cancel it");
+			forbidden.statusCode = 403;
+			throw forbidden;
+		}
+
+		const hasPendingWager = Boolean(game.wager_amount) && game.escrow_status === "pending";
+		const { data, error } = await supabase
+			.from("games")
+			.update({
+				status: hasPendingWager ? "expired" : "cancelled",
+				...(hasPendingWager ? { escrow_refund_status: "none" } : {}),
+			})
+			.eq("game_code", gameCode)
+			.eq("status", "waiting")
+			.select()
+			.single();
+
+		if (error) {
+			if (error.code === "PGRST116") {
+				const conflict = new Error("Challenge is no longer available");
+				conflict.statusCode = 409;
+				throw conflict;
+			}
+			throw error;
+		}
+		if (!data) {
+			const conflict = new Error("Challenge is no longer available");
+			conflict.statusCode = 409;
+			throw conflict;
+		}
+		return data;
 	}
 
 	/**
@@ -698,10 +805,25 @@ class GameModel {
 		let winner = null;
 		let endReason = null;
 
+		let whiteChecks = Number(game.white_checks || 0);
+		let blackChecks = Number(game.black_checks || 0);
+		if (game.variant === "three_check" && isCheck) {
+			if (game.current_turn === "white") whiteChecks += 1;
+			else blackChecks += 1;
+		}
+		const variantVictory = chessEngine.evaluateVariantVictory(newBoard, game.variant, {
+			whiteChecks,
+			blackChecks,
+		});
+
 		if (kingCaptured || isCheckmate) {
 			newStatus = "finished";
 			winner = game.current_turn;
 			endReason = "checkmate";
+		} else if (variantVictory.isOver) {
+			newStatus = "finished";
+			winner = variantVictory.winner;
+			endReason = variantVictory.endReason;
 		} else if (isStalemate) {
 			newStatus = "finished";
 			winner = "draw";
@@ -928,7 +1050,7 @@ class GameModel {
 			.order("move_number", { ascending: true });
 
 		if (error) throw error;
-		return data;
+		return restoreArchivedMoves(game, data || []);
 	}
 
 	async getChatMessages(gameCode) {
@@ -1403,6 +1525,32 @@ class GameModel {
 		const { data, error } = await supabase.from("games").insert(rows).select("id, game_code");
 		if (error) throw error;
 		return data;
+	}
+
+	/**
+	 * Queries completed, non-deleted head-to-head matches between two players (Issue #834).
+	 * Evaluates both color permutations ordered by `ended_at DESC`.
+	 */
+	async getHeadToHeadMatches(playerA, playerB, limit = 10) {
+		const safeLimit = Math.min(25, Math.max(1, Number.parseInt(limit, 10) || 10));
+		const { data, error } = await supabase
+			.from("games")
+			.select(
+				"id, game_code, player_white_address, player_black_address, winner, is_draw, wager_amount, move_count, ended_at, created_at, end_reason, variant, status",
+			)
+			.in("status", ["finished", "completed"])
+			.is("deleted_at", null)
+			.or(
+				`and(player_white_address.eq.${playerA},player_black_address.eq.${playerB}),and(player_white_address.eq.${playerB},player_black_address.eq.${playerA})`,
+			)
+			.order("ended_at", { ascending: false, nullsFirst: false });
+
+		if (error) throw error;
+		const matches = Array.isArray(data) ? data : [];
+		return {
+			matches,
+			recentMatches: matches.slice(0, safeLimit),
+		};
 	}
 }
 

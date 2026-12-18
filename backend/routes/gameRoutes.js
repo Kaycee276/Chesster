@@ -89,6 +89,21 @@ router.get('/leaderboard', gameController.getLeaderboard);
 
 /**
  * @openapi
+ * /api/analytics/volume-24h:
+ *   get:
+ *     summary: Rolling 24-hour wager volume by asset
+ *     description: Returns match count, unique players, total and average wager per token asset for the trailing 24 hours. Cached for 5 minutes.
+ *     tags: [Analytics]
+ *     responses:
+ *       200:
+ *         description: Aggregated volume per asset
+ *       500:
+ *         description: Failed to compute volume
+ */
+router.get('/analytics/volume-24h', gameController.getRolling24HourVolume);
+
+/**
+ * @openapi
  * /api/games/pending:
  *   get:
  *     summary: Get pending open games in lobby
@@ -98,6 +113,70 @@ router.get('/leaderboard', gameController.getLeaderboard);
  *         description: List of pending games awaiting opponent
  */
 router.get('/games/pending', gameController.getPendingGames);
+
+/**
+ * @openapi
+ * /api/games/{gameCode}/cancel:
+ *   post:
+ *     summary: Cancel an open lobby challenge created by the player
+ *     tags: [Games]
+ *     parameters:
+ *       - in: path
+ *         name: gameCode
+ *         required: true
+ *         schema:
+ *           type: string
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [playerAddress]
+ *             properties:
+ *               playerAddress:
+ *                 type: string
+ *     responses:
+ *       200:
+ *         description: Challenge cancelled
+ *       403:
+ *         description: Caller did not create the challenge
+ *       404:
+ *         description: Challenge not found
+ *       409:
+ *         description: Challenge is no longer waiting
+ */
+router.post('/games/:gameCode/cancel', detectTorAndProxy(), gameController.cancelPendingGame);
+
+/**
+ * @openapi
+ * /api/games/h2h:
+ *   get:
+ *     summary: Get head-to-head rivalry statistics between two players
+ *     tags: [Games]
+ *     parameters:
+ *       - in: query
+ *         name: playerA
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: playerB
+ *         required: true
+ *         schema:
+ *           type: string
+ *       - in: query
+ *         name: limit
+ *         schema:
+ *           type: integer
+ *           default: 10
+ *     responses:
+ *       200:
+ *         description: Head-to-head statistics and recent matches
+ *       400:
+ *         description: Invalid or identical player addresses
+ */
+router.get('/games/h2h', gameController.getHeadToHeadStats);
 
 /**
  * @openapi

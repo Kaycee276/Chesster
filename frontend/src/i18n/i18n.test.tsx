@@ -4,6 +4,18 @@ import "@testing-library/jest-dom";
 import { I18nextProvider } from "react-i18next";
 import i18n from "./index";
 import LanguageSelector from "../components/LanguageSelector";
+import enLocale from "./locales/en.json";
+import arLocale from "./locales/ar.json";
+
+function collectKeys(obj: Record<string, unknown>, prefix = ""): string[] {
+  return Object.entries(obj).flatMap(([key, value]) => {
+    const path = prefix ? `${prefix}.${key}` : key;
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return collectKeys(value as Record<string, unknown>, path);
+    }
+    return [path];
+  });
+}
 
 describe("i18n setup", () => {
   beforeEach(() => {
@@ -60,5 +72,35 @@ describe("i18n setup", () => {
     expect(i18n.t("tournament.roundOf64")).toBe("64es de finale");
     expect(i18n.t("tournament.finals")).toBe("Grande finale");
     expect(i18n.t("tournament.findMyMatch")).toBe("Trouver mon match");
+  });
+
+  it("maintains 100% key parity between en.json and ar.json", () => {
+    const enKeys = collectKeys(enLocale).sort();
+    const arKeys = collectKeys(arLocale).sort();
+    expect(arKeys).toEqual(enKeys);
+  });
+
+  it("switches document dir to rtl for Arabic and reverts to ltr for English", async () => {
+    await i18n.changeLanguage("ar");
+    expect(document.documentElement.dir).toBe("rtl");
+    expect(document.documentElement.lang).toBe("ar");
+
+    await i18n.changeLanguage("en");
+    expect(document.documentElement.dir).toBe("ltr");
+    expect(document.documentElement.lang).toBe("en");
+  });
+
+  it("selects Arabic from LanguageSelector and updates direction", () => {
+    render(
+      <I18nextProvider i18n={i18n}>
+        <LanguageSelector />
+      </I18nextProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /language|اللغة/i }));
+    fireEvent.click(screen.getByRole("option", { name: /العربية/i }));
+
+    expect(i18n.language).toBe("ar");
+    expect(document.documentElement.dir).toBe("rtl");
   });
 });

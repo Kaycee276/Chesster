@@ -1,7 +1,66 @@
+const crypto = require("crypto");
 const puzzleModel = require("../models/puzzleModel");
 const userModel = require("../models/userModel");
 
+const DAILY_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=60";
+
+function buildPuzzleEtag(puzzle) {
+	const hash = crypto
+		.createHash("md5")
+		.update(String(puzzle.id || "") + String(puzzle.date || ""))
+		.digest("hex");
+	return `"${hash}"`;
+}
+
+function buildLegacyPuzzleEtag(puzzle) {
+	const hash = crypto
+		.createHash("md5")
+		.update(String(puzzle.id || "") + String(puzzle.fen || "") + String(puzzle.date || ""))
+		.digest("hex");
+	return `"${hash}"`;
+}
+
+// Honors comma-separated lists, weak validators (W/) and the "*" wildcard.
+function etagMatches(header, etag, legacyEtag = null) {
+	if (!header) return false;
+	return header
+		.split(",")
+		.map((candidate) => candidate.trim().replace(/^W\//, ""))
+		.some((candidate) => candidate === "*" || candidate === etag || (legacyEtag && candidate === legacyEtag));
+}
+
+function puzzleCacheControlMiddleware(maxAge = 300, staleWhileRevalidate = 60) {
+	const headerValue = `public, max-age=${maxAge}, stale-while-revalidate=${staleWhileRevalidate}`;
+	return (_req, res, next) => {
+		res.locals.puzzleCacheControl = headerValue;
+		next();
+	};
+}
+
 const UCI_MOVE = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ALLOWED_PUZZLE_THEMES = Object.freeze({
+	fork: "fork",
+	pin: "pin",
+	skewer: "skewer",
+	matein1: "mateIn1",
+	matein2: "mateIn2",
+	matein3: "mateIn3",
+	endgame: "endgame",
+	discoveredattack: "discoveredAttack",
+	doublecheck: "doubleCheck",
+	sacrifice: "sacrifice",
+	deflection: "deflection",
+	attraction: "attraction",
+	backrankmate: "backRankMate",
+	promotion: "promotion",
+	zugzwang: "zugzwang",
+	opening: "opening",
+	middlegame: "middlegame",
+	tactics: "tactics",
+	trappedpiece: "trappedPiece",
+	hangingpiece: "hangingPiece",
+});
 
 function normalizeMoves(moves) {
 	if (!Array.isArray(moves) || moves.length === 0) {
@@ -16,16 +75,84 @@ function normalizeMoves(moves) {
 
 class PuzzleController {
   async getAdaptivePuzzle(req, res) {
-    const targetRating = Number(req.query.targetRating);
+    const targetRating = req.query.targetRating !== undefined ? Number(req.query.targetRating) : undefined;
     const range = req.query.range === undefined ? 100 : Number(req.query.range);
     const excludeId = req.query.excludeId;
-    if (!Number.isFinite(targetRating) || req.query.targetRating === "" ||
-        !Number.isInteger(range) || range < 1 || range > 500 ||
-        (excludeId !== undefined && (typeof excludeId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(excludeId)))) {
+
+    const hasMinRating = req.query.minRating !== undefined && req.query.minRating !== "";
+    const hasMaxRating = req.query.maxRating !== undefined && req.query.maxRating !== "";
+    const rawMinRating = hasMinRating ? Number(req.query.minRating) : undefined;
+    const rawMaxRating = hasMaxRating ? Number(req.query.maxRating) : undefined;
+
+    if (
+      (hasMinRating && !Number.isInteger(rawMinRating)) ||
+      (hasMaxRating && !Number.isInteger(rawMaxRating))
+    ) {
+      return res.status(400).json({ success: false, error: "minRating and maxRating must be integers." });
+    }
+
+    const minRating = rawMinRating !== undefined ? Math.min(3200, Math.max(400, rawMinRating)) : undefined;
+    const maxRating = rawMaxRating !== undefined ? Math.min(3200, Math.max(400, rawMaxRating)) : undefined;
+
+    if (minRating !== undefined && maxRating !== undefined && minRating > maxRating) {
+      return res.status(400).json({ success: false, error: "minRating must be <= maxRating." });
+    }
+
+    let themes = [];
+    if (req.query.theme !== undefined && String(req.query.theme).trim() !== "") {
+      const rawThemes = String(req.query.theme)
+        .split(",")
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .slice(0, 5);
+      for (const raw of rawThemes) {
+        const canonical = ALLOWED_PUZZLE_THEMES[raw.toLowerCase()];
+        if (!canonical) {
+          return res.status(400).json({ success: false, error: `Invalid puzzle theme: ${raw}` });
+        }
+        if (!themes.includes(canonical)) themes.push(canonical);
+      }
+    }
+
+    let excludeIds = [];
+    if (req.query.excludeIds !== undefined && String(req.query.excludeIds).trim() !== "") {
+      excludeIds = String(req.query.excludeIds)
+        .split(",")
+        .map((id) => id.trim())
+        .filter(Boolean)
+        .slice(0, 50);
+      if (excludeIds.some((id) => !UUID_RE.test(id))) {
+        return res.status(400).json({ success: false, error: "excludeIds must be valid UUIDs." });
+      }
+    }
+
+    const effectiveTargetRating =
+      targetRating !== undefined && req.query.targetRating !== ""
+        ? targetRating
+        : minRating !== undefined && maxRating !== undefined
+          ? Math.round((minRating + maxRating) / 2)
+          : minRating ?? maxRating;
+
+    if (
+      !Number.isFinite(effectiveTargetRating) ||
+      !Number.isInteger(range) ||
+      range < 1 ||
+      range > 500 ||
+      (excludeId !== undefined && (typeof excludeId !== "string" || !UUID_RE.test(excludeId)))
+    ) {
       return res.status(400).json({ success: false, error: "Provide a targetRating, range from 1 to 500, and a valid optional excludeId." });
     }
+
+    const hasExtraFilters = themes.length > 0 || minRating !== undefined || maxRating !== undefined || excludeIds.length > 0;
     try {
-      const puzzle = await puzzleModel.getAdaptivePuzzle(targetRating, range, excludeId);
+      const puzzle = hasExtraFilters
+        ? await puzzleModel.getAdaptivePuzzle(effectiveTargetRating, range, excludeId, {
+            themes,
+            minRating,
+            maxRating,
+            excludeIds,
+          })
+        : await puzzleModel.getAdaptivePuzzle(effectiveTargetRating, range, excludeId);
       if (!puzzle) return res.status(404).json({ success: false, error: "No puzzles available in this rating range." });
       const sideToMove = puzzle.side_to_move;
       const solution = normalizeMoves(puzzle.solution_moves).map((move, index) => {
@@ -37,17 +164,34 @@ class PuzzleController {
       });
       // This line serves local practice only. Server rewards still use authenticated verification.
       return res.json({ success: true, data: { id: puzzle.id, fen: puzzle.fen,
-        sideToMove, rating: puzzle.rating, themes: [], solution } });
+        sideToMove, rating: puzzle.rating, themes: puzzle.theme_tags || [], solution } });
     } catch (error) {
       return res.status(500).json({ success: false, error: error.message });
     }
   }
+
+	async getPuzzleThemes(_req, res) {
+		try {
+			const themes = await puzzleModel.getThemes();
+			res.setHeader("Cache-Control", res.locals?.puzzleCacheControl || DAILY_CACHE_CONTROL);
+			return res.json({ success: true, data: themes });
+		} catch (error) {
+			return res.status(500).json({ success: false, error: error.message });
+		}
+	}
 
 	async getDailyPuzzle(req, res) {
 		try {
 			const puzzle = await puzzleModel.getDailyPuzzle(new Date());
 			if (!puzzle) {
 				return res.status(404).json({ success: false, error: "No daily puzzle available" });
+			}
+			const etag = buildPuzzleEtag(puzzle);
+			const legacyEtag = buildLegacyPuzzleEtag(puzzle);
+			res.setHeader("Cache-Control", res.locals?.puzzleCacheControl || DAILY_CACHE_CONTROL);
+			res.setHeader("ETag", etag);
+			if (etagMatches(req.headers["if-none-match"], etag, legacyEtag)) {
+				return res.status(304).end();
 			}
 			return res.json({
 				success: true,
@@ -95,3 +239,6 @@ class PuzzleController {
 
 module.exports = new PuzzleController();
 module.exports.normalizeMoves = normalizeMoves;
+module.exports.buildPuzzleEtag = buildPuzzleEtag;
+module.exports.etagMatches = etagMatches;
+module.exports.puzzleCacheControlMiddleware = puzzleCacheControlMiddleware;

@@ -5,3 +5,7 @@ allowBuilds:
   '@scarf/scarf': true
   prisma: true
   unrs-resolver: true
+
+overrides:
+  "engine.io@<6.6.13": "^6.6.13"
+  "ws@>=8.0.0 <8.23.0": "^8.23.0"

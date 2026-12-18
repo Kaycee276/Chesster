@@ -113,8 +113,10 @@ describe("POST /api/webhooks/ingress (Issue #581)", () => {
     expect(res.status).toBe(401);
   });
 
-  test("rejects every request with 401 when WEBHOOK_SECRET is unset", async () => {
+  test("rejects every request with 401 when no webhook secret is configured", async () => {
     delete process.env.WEBHOOK_SECRET;
+    delete process.env.WEBHOOK_SECRET_PRIMARY;
+    delete process.env.WEBHOOK_SECRET_SECONDARY;
     const res = await post(payload, { "x-chesster-signature": sign(payload) });
     expect(res.status).toBe(401);
   });

@@ -9,7 +9,9 @@ const zlib = require("zlib");
 const REPLAY_HEARTBEAT_MS = 15000;
 const auditService = require("../services/auditService");
 const leaderboardService = require("../services/leaderboardService");
+const analyticsService = require("../services/analyticsService");
 const pgnService = require("../services/pgnService");
+const { getRedisClient } = require("../config/redis");
 
 const AUDIT_FORMATS = new Set(["json", "csv"]);
 
@@ -81,6 +83,69 @@ class GameController {
 		leaderboardService.syncPlayerStats(game).catch(() => {});
 	}
 
+	/** Build the public lobby payload emitted over HTTP and Socket.IO. */
+	_buildOpenChallenge(game, profile = null) {
+		const wagerAmount = Number(game?.wager_amount) || 0;
+		const creatorElo = Number(profile?.elo_rating);
+		return {
+			gameCode: game.game_code,
+			creatorAddress: game.player_white_address || null,
+			creatorUsername: profile?.username || null,
+			creatorElo: Number.isFinite(creatorElo) && creatorElo > 0 ? creatorElo : 1200,
+			timeControlSeconds: Number(game.time_control_seconds) || 600,
+			timeIncrementSeconds: Number(game.time_increment_seconds) || 0,
+			variant: game.variant || game.game_type || "standard",
+			wagerAmount,
+			tokenAddress: game.token_address || null,
+			tokenSymbol:
+				typeof analyticsService.resolveAssetSymbol === "function"
+					? analyticsService.resolveAssetSymbol(game.token_address)
+					: game.token_address ? "TOKEN" : "XLM",
+			createdAt: game.created_at || new Date().toISOString(),
+		};
+	}
+
+	_emitLobbyEvent(io, event, payload) {
+		if (!io || typeof io.to !== "function") return;
+		io.to("lobby:feed").emit(event, payload);
+	}
+
+	async _profileMapForGames(games) {
+		const addresses = [...new Set((games || []).map((game) => game?.player_white_address).filter(Boolean))];
+		if (addresses.length === 0 || typeof userModel.getLobbyProfiles !== "function") {
+			return new Map();
+		}
+		try {
+			const profiles = await userModel.getLobbyProfiles(addresses);
+			return profiles instanceof Map ? profiles : new Map(Object.entries(profiles || {}));
+		} catch (error) {
+			console.warn("[Lobby] Could not load creator profiles:", error.message);
+			return new Map();
+		}
+	}
+
+	_emitChallengeCreated(io, game) {
+		const challenge = this._buildOpenChallenge(game);
+		this._emitLobbyEvent(io, "lobby:challenge_created", challenge);
+
+		// A live Socket.IO server can enrich the event with the creator's
+		// display name and rating without delaying the REST response.
+		if (io?.sockets && (game?.player_white_address || game?.token_address)) {
+			this._profileMapForGames([game])
+				.then((profiles) => {
+					const profile = profiles.get(game.player_white_address);
+					if (profile && (profile.username || profile.elo_rating)) {
+						this._emitLobbyEvent(
+							io,
+							"lobby:challenge_created",
+							this._buildOpenChallenge(game, profile),
+						);
+					}
+				})
+				.catch(() => {});
+		}
+	}
+
 	async createGame(req, res) {
 		try {
 			const {
@@ -102,6 +167,9 @@ class GameController {
 				timeControlPreset || null,
 				timeIncrementSeconds || 0,
 			);
+			if (game?.status === "waiting") {
+				this._emitChallengeCreated(req.app.get("io"), game);
+			}
 			res.status(201).json({ success: true, data: game });
 		} catch (error) {
 			res.status(500).json({ success: false, error: error.message });
@@ -139,10 +207,20 @@ class GameController {
 
 			const io = req.app.get("io");
 			io.to(gameCode).emit("game-update", { ...game, clock });
+			if (game.status === "active") {
+				this._emitLobbyEvent(io, "lobby:challenge_removed", {
+					gameCode,
+					reason: "matched",
+				});
+				this._emitLobbyEvent(io, "lobby:challenge_matched", {
+					gameCode,
+					matchedBy: playerAddress || null,
+				});
+			}
 
 			res.json({ success: true, data: { ...game, clock } });
 		} catch (error) {
-			res.status(400).json({ success: false, error: error.message });
+			res.status(error.statusCode || 400).json({ success: false, error: error.message });
 		}
 	}
 
@@ -160,9 +238,31 @@ class GameController {
 	async getPendingGames(req, res) {
 		try {
 			const games = await gameModel.getPendingGames();
-			res.json({ success: true, data: games });
+			const profiles = await this._profileMapForGames(games);
+			res.json({
+				success: true,
+				data: games.map((game) =>
+					this._buildOpenChallenge(game, profiles.get(game.player_white_address))
+				),
+			});
 		} catch (error) {
 			res.status(500).json({ success: false, error: error.message });
+		}
+	}
+
+	async cancelPendingGame(req, res) {
+		try {
+			const { gameCode } = req.params;
+			const { playerAddress } = req.body || {};
+			const game = await gameModel.cancelPendingGame(gameCode, playerAddress);
+			this._emitLobbyEvent(req.app.get("io"), "lobby:challenge_removed", {
+				gameCode,
+				reason: "cancelled",
+			});
+			res.json({ success: true, data: game });
+		} catch (error) {
+			const status = error.statusCode || (error.message === "Game not found" ? 404 : 400);
+			res.status(status).json({ success: false, error: error.message });
 		}
 	}
 
@@ -225,10 +325,11 @@ class GameController {
 			// Annotated export with per-move [%clk] / [%eval] comments (Issue #463).
 			const ratings = await replayService.fetchPlayerRatings(game);
 			const pgn = pgnService.generateGamePGN(game, moves, { ratings });
-			res.set({
-				"Content-Type": "application/x-chess-pgn",
-				"Content-Disposition": `attachment; filename=game-${game.game_code || game.id}.pgn`,
-			});
+			const headers = pgnService.getPgnDownloadHeaders ? pgnService.getPgnDownloadHeaders(game) : {
+				"Content-Type": "application/x-chess-pgn; charset=utf-8",
+				"Content-Disposition": `attachment; filename="${pgnService.generatePgnFilename ? pgnService.generatePgnFilename(game) : `game-${game.game_code || game.id}.pgn`}"`,
+			};
+			res.set(headers);
 
 			const acceptEncoding = req.headers['accept-encoding'] || '';
 			if (acceptEncoding.includes('gzip')) {
@@ -725,18 +826,199 @@ class GameController {
 
 	async getLeaderboard(req, res) {
 		try {
-			const { category, limit, offset } = req.query;
+			const { category, limit, offset, search, sortBy, order, minGames } = req.query;
 			const leaderboard = await leaderboardService.getLeaderboard({
 				category,
 				limit: limit ? parseInt(limit, 10) : 50,
 				offset: offset ? parseInt(offset, 10) : 0,
+				search,
+				sortBy,
+				order,
+				minGames,
 			});
 			const cacheStatus = leaderboard && leaderboard._cacheHit ? "HIT" : "MISS";
 			res.setHeader("X-Cache", cacheStatus);
 			res.setHeader("Cache-Control", "public, max-age=30, stale-while-revalidate=60");
 			res.json({ success: true, data: leaderboard });
 		} catch (error) {
-			res.status(500).json({ success: false, error: error.message });
+			res.status(error.statusCode || 500).json({ success: false, error: error.message });
+		}
+	}
+
+	async getRolling24HourVolume(req, res) {
+		try {
+			const volume = await analyticsService.getRolling24HourVolume();
+			res.setHeader("Cache-Control", "public, max-age=60");
+			res.json(volume);
+		} catch (error) {
+			res.status(500).json({ success: false, error: "Failed to fetch 24-hour volume" });
+		}
+	}
+
+	/**
+	 * Aggregates head-to-head rivalry statistics for two players (Issue #834).
+	 */
+	_summarizeHeadToHead(matches, playerA, playerB) {
+		let playerAWins = 0;
+		let playerBWins = 0;
+		let draws = 0;
+		let playerAAsWhiteWins = 0;
+		let playerAAsBlackWins = 0;
+		let playerBAsWhiteWins = 0;
+		let playerBAsBlackWins = 0;
+		let netWagerDeltaPlayerA = 0;
+		let totalMoves = 0;
+
+		let streakPlayer = null;
+		let streakCount = 0;
+		let streakEnded = false;
+
+		for (const g of matches) {
+			const aIsWhite = g.player_white_address === playerA;
+			const wager = Number(g.wager_amount || 0);
+			totalMoves += Number(g.move_count || 0);
+
+			let matchWinner = null;
+			if (g.is_draw || g.winner === "draw") {
+				draws += 1;
+			} else if ((aIsWhite && g.winner === "white") || (!aIsWhite && g.winner === "black")) {
+				playerAWins += 1;
+				if (aIsWhite) playerAAsWhiteWins += 1;
+				else playerAAsBlackWins += 1;
+				netWagerDeltaPlayerA += wager;
+				matchWinner = playerA;
+			} else if (g.winner === "white" || g.winner === "black") {
+				playerBWins += 1;
+				if (aIsWhite) playerBAsBlackWins += 1;
+				else playerBAsWhiteWins += 1;
+				netWagerDeltaPlayerA -= wager;
+				matchWinner = playerB;
+			}
+
+			if (!streakEnded) {
+				if (!matchWinner) {
+					streakEnded = true;
+				} else if (streakPlayer === null) {
+					streakPlayer = matchWinner;
+					streakCount = 1;
+				} else if (streakPlayer === matchWinner) {
+					streakCount += 1;
+				} else {
+					streakEnded = true;
+				}
+			}
+		}
+
+		const totalGames = matches.length;
+		return {
+			playerA,
+			playerB,
+			totalGames,
+			playerAWins,
+			playerBWins,
+			draws,
+			playerAAsWhiteWins,
+			playerAAsBlackWins,
+			playerBAsWhiteWins,
+			playerBAsBlackWins,
+			netWagerDeltaPlayerA,
+			averageMoveCount: totalGames > 0 ? Math.round((totalMoves / totalGames) * 10) / 10 : 0,
+			currentStreak: { player: streakPlayer, count: streakCount },
+			recentMatches: matches,
+		};
+	}
+
+	_orientHeadToHead(payload, playerA, playerB, limit) {
+		const recentMatches = (payload.recentMatches || []).slice(0, limit);
+		if (payload.playerA === playerA) {
+			return {
+				playerA,
+				playerB,
+				totalGames: payload.totalGames,
+				playerAWins: payload.playerAWins,
+				playerBWins: payload.playerBWins,
+				draws: payload.draws,
+				playerAAsWhiteWins: payload.playerAAsWhiteWins,
+				playerAAsBlackWins: payload.playerAAsBlackWins,
+				netWagerDeltaPlayerA: payload.netWagerDeltaPlayerA,
+				averageMoveCount: payload.averageMoveCount,
+				currentStreak: payload.currentStreak,
+				recentMatches,
+			};
+		}
+
+		return {
+			playerA,
+			playerB,
+			totalGames: payload.totalGames,
+			playerAWins: payload.playerBWins,
+			playerBWins: payload.playerAWins,
+			draws: payload.draws,
+			playerAAsWhiteWins: payload.playerBAsWhiteWins ?? 0,
+			playerAAsBlackWins: payload.playerBAsBlackWins ?? 0,
+			netWagerDeltaPlayerA: payload.netWagerDeltaPlayerA === 0 ? 0 : -payload.netWagerDeltaPlayerA,
+			averageMoveCount: payload.averageMoveCount,
+			currentStreak: payload.currentStreak,
+			recentMatches,
+		};
+	}
+
+	async getHeadToHeadStats(req, res) {
+		try {
+			const playerA = typeof req.query.playerA === "string" ? req.query.playerA.trim() : "";
+			const playerB = typeof req.query.playerB === "string" ? req.query.playerB.trim() : "";
+			if (!playerA || !playerB) {
+				return res.status(400).json({ success: false, error: "playerA and playerB are required" });
+			}
+			if (playerA === playerB) {
+				return res.status(400).json({ success: false, error: "playerA and playerB must be different" });
+			}
+
+			const rawLimit = Number.parseInt(req.query.limit, 10);
+			const limit = Number.isFinite(rawLimit) ? Math.min(25, Math.max(1, rawLimit)) : 10;
+
+			const [canonicalA, canonicalB] = [playerA, playerB].sort();
+			const cacheKey = `h2h:${canonicalA}:${canonicalB}`;
+			let redis = null;
+			try {
+				redis = getRedisClient();
+			} catch {
+				redis = null;
+			}
+
+			if (redis && typeof redis.get === "function") {
+				try {
+					const cached = await redis.get(cacheKey);
+					if (cached) {
+						const parsed = JSON.parse(cached);
+						return res.json({
+							success: true,
+							data: this._orientHeadToHead(parsed, playerA, playerB, limit),
+						});
+					}
+				} catch {
+					// Cache read failure is non-fatal
+				}
+			}
+
+			const result = await gameModel.getHeadToHeadMatches(canonicalA, canonicalB, 25);
+			const matches = Array.isArray(result) ? result : result?.matches || result?.recentMatches || [];
+			const canonicalPayload = this._summarizeHeadToHead(matches, canonicalA, canonicalB);
+
+			if (redis && typeof redis.set === "function") {
+				try {
+					await redis.set(cacheKey, JSON.stringify(canonicalPayload), "EX", 60);
+				} catch {
+					// Cache write failure is non-fatal
+				}
+			}
+
+			return res.json({
+				success: true,
+				data: this._orientHeadToHead(canonicalPayload, playerA, playerB, limit),
+			});
+		} catch (error) {
+			return res.status(500).json({ success: false, error: error.message });
 		}
 	}
 }

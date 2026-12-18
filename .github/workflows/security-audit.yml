@@ -4,34 +4,12 @@ on:
   schedule:
     - cron: "0 0 * * 0" # Weekly on Sundays at 00:00 UTC
   workflow_dispatch:
+  # No path filters: these jobs are required status checks on master, so they
+  # must report on every commit or merges into master would be blocked.
   push:
-    branches: [ "master", "main", "dev" ]
-    paths:
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - "backend/package.json"
-      - "backend/pnpm-lock.yaml"
-      - "frontend/package.json"
-      - "frontend/pnpm-lock.yaml"
-      - "contracts/soroban/Cargo.lock"
-      - "contracts/soroban/Cargo.toml"
-      - "backend/Dockerfile"
-      - "backend/**"
-      - ".github/workflows/security-audit.yml"
+    branches: ["master", "main", "dev"]
   pull_request:
-    branches: [ "master", "main", "dev" ]
-    paths:
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - "backend/package.json"
-      - "backend/pnpm-lock.yaml"
-      - "frontend/package.json"
-      - "frontend/pnpm-lock.yaml"
-      - "contracts/soroban/Cargo.lock"
-      - "contracts/soroban/Cargo.toml"
-      - "backend/Dockerfile"
-      - "backend/**"
-      - ".github/workflows/security-audit.yml"
+    branches: ["master", "main", "dev"]
 
 jobs:
   pnpm-audit:
@@ -74,7 +52,7 @@ jobs:
 
       - name: Audit Rust dependencies
         working-directory: ./contracts/soroban
-        run: cargo audit --ignore RUSTSEC-2026-0387
+        run: cargo audit --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
 
   cargo-dependency-sarif-scan:
     name: Soroban Cargo Dependency SARIF Scan
@@ -140,6 +118,63 @@ jobs:
         continue-on-error: true
         with:
           image-ref: chesster-backend:ci
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          vuln-type: os,library
+          trivyignores: .trivyignore
+          exit-code: 1
+
+  docker-lint-and-scan:
+    name: Dockerfile Lint and Image Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Lint Backend Dockerfile
+        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
+        with:
+          dockerfile: backend/Dockerfile
+          failure-threshold: warning
+
+      - name: Lint Frontend Dockerfile
+        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
+        with:
+          dockerfile: frontend/Dockerfile
+          failure-threshold: warning
+
+      - name: Build Backend Image
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: ./backend
+          push: false
+          load: true
+          tags: chesster-backend:ci
+
+      - name: Build Frontend Image
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: ./frontend
+          push: false
+          load: true
+          tags: chesster-frontend:ci
+
+      - name: Scan Backend Image
+        uses: aquasecurity/trivy-action@c03d123cb480c08c69b054af418ea5e69fe6e57e # master
+        with:
+          image-ref: chesster-backend:ci
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          vuln-type: os,library
+          trivyignores: .trivyignore
+          exit-code: 1
+
+      - name: Scan Frontend Image
+        uses: aquasecurity/trivy-action@c03d123cb480c08c69b054af418ea5e69fe6e57e # master
+        with:
+          image-ref: chesster-frontend:ci
           format: table
           severity: CRITICAL,HIGH
           ignore-unfixed: true

@@ -22,11 +22,14 @@ jest.mock("../config/supabase", () => ({
 jest.mock("../config/redis", () => ({
   getRedisConnection: jest.fn().mockResolvedValue({
     ping: jest.fn().mockResolvedValue("PONG"),
+    xlen: jest.fn().mockResolvedValue(0),
+    xpending: jest.fn().mockResolvedValue([0]),
   }),
 }));
 
 const { checkDbHealth, clearDbHealthCache } = require("../services/dbHealthService");
 const healthRoutes = require("../routes/healthRoutes");
+const redisConfig = require("../config/redis");
 
 describe("Health Check Routes", () => {
   let app;
@@ -264,8 +267,17 @@ describe("Health Check Routes", () => {
   });
 
   describe("GET /api/health/detailed", () => {
+    let originalGetRedisConnection;
+
     beforeEach(() => {
+      originalGetRedisConnection = redisConfig.getRedisConnection;
       clearDbHealthCache();
+    });
+
+    afterEach(() => {
+      redisConfig.getRedisConnection = originalGetRedisConnection;
+      delete process.env.REDIS_URL;
+      jest.clearAllMocks();
     });
 
     test("should return detailed health status with 200", async () => {
@@ -276,6 +288,71 @@ describe("Health Check Routes", () => {
       expect(response.body.services).toHaveProperty("database");
       expect(response.body.services).toHaveProperty("redis");
       expect(response.body.services).toHaveProperty("stellarRpc");
+    });
+
+    test("should return null matchmaking stream metrics when Redis is disabled", async () => {
+      const response = await request(app).get("/api/health/detailed");
+
+      expect(response.body.matchmaking).toEqual({
+        queueDepth: null,
+        pendingCount: null,
+        deadLetterCount: null,
+      });
+    });
+
+    test("should expose matchmaking queue depth, pending count and dead letter depth", async () => {
+      process.env.REDIS_URL = "redis://localhost:6379";
+      const xlen = jest.fn((key) => Promise.resolve(key.endsWith("dead-letter") ? 2 : 7));
+      const xpending = jest.fn().mockResolvedValue([4, "1-0", "2-0", []]);
+      redisConfig.getRedisConnection = jest.fn().mockResolvedValue({
+        ping: jest.fn().mockResolvedValue("PONG"),
+        xlen,
+        xpending,
+      });
+
+      const response = await request(app).get("/api/health/detailed");
+
+      expect(response.status).toBe(200);
+      expect(response.body.matchmaking).toEqual({
+        queueDepth: 7,
+        pendingCount: 4,
+        deadLetterCount: 2,
+      });
+      expect(xlen).toHaveBeenCalledWith("stream:matchmaking:queue");
+      expect(xlen).toHaveBeenCalledWith("stream:matchmaking:dead-letter");
+      expect(xpending).toHaveBeenCalledWith("stream:matchmaking:queue", "group:matchmakers");
+    });
+
+    test("should not fail when the matchmaking consumer group is absent", async () => {
+      process.env.REDIS_URL = "redis://localhost:6379";
+      redisConfig.getRedisConnection = jest.fn().mockResolvedValue({
+        ping: jest.fn().mockResolvedValue("PONG"),
+        xlen: jest.fn().mockResolvedValue(3),
+        xpending: jest.fn().mockRejectedValue(new Error("NOGROUP No such key or consumer group")),
+      });
+
+      const response = await request(app).get("/api/health/detailed");
+
+      expect(response.status).toBe(200);
+      expect(response.body.matchmaking).toEqual({
+        queueDepth: 3,
+        pendingCount: 0,
+        deadLetterCount: 3,
+      });
+    });
+
+    test("should fall back to null metrics when Redis is unavailable", async () => {
+      process.env.REDIS_URL = "redis://localhost:6379";
+      redisConfig.getRedisConnection = jest.fn().mockResolvedValue(null);
+
+      const response = await request(app).get("/api/health/detailed");
+
+      expect(response.status).toBe(503);
+      expect(response.body.matchmaking).toEqual({
+        queueDepth: null,
+        pendingCount: null,
+        deadLetterCount: null,
+      });
     });
   });
 

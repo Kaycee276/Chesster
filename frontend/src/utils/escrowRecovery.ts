@@ -40,6 +40,25 @@ export interface EscrowDisputeSnapshot {
   status?: string;
 }
 
+/**
+ * Normalizes `GET /api/escrow/:gameCode/dispute` data. The backend returns
+ * `{ status: 0, statusLabel: "locked", releaseAt, ... }` for an existing
+ * dispute (and 404 when there is none, which callers pass as `null`).
+ */
+export function normalizeDispute(raw: unknown): EscrowDisputeSnapshot {
+  if (!raw || typeof raw !== "object") return { disputed: false };
+  const d = raw as Record<string, unknown>;
+  if (d.disputed === false) return { disputed: false };
+  const label = String(d.statusLabel ?? d.status ?? "").toLowerCase();
+  const locked = label === "locked" || d.status === 0;
+  return {
+    disputed: true,
+    raisedBy: typeof d.raisedBy === "string" ? d.raisedBy : undefined,
+    releaseAt: d.releaseAt === undefined ? undefined : Number(d.releaseAt),
+    status: locked ? "Locked" : "Settled",
+  };
+}
+
 export interface RecoveryState {
   role: "creator" | "opponent" | "spectator";
   matchStatus: "pending" | "active" | "closed";

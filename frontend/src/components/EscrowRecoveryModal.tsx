@@ -9,6 +9,7 @@ import {
 import {
   computeRecoveryState,
   formatCountdown,
+  normalizeDispute,
   type EscrowDisputeSnapshot,
   type EscrowMatchSnapshot,
 } from "../utils/escrowRecovery";
@@ -50,7 +51,8 @@ export default function EscrowRecoveryModal({
       ]);
       if (!matchJson?.success) throw new Error(matchJson?.error || "Escrow status unavailable");
       setMatch(matchJson.data as EscrowMatchSnapshot);
-      setDispute(disputeJson?.success ? (disputeJson.data as EscrowDisputeSnapshot) : null);
+      // 404 (no dispute) arrives as success:false.
+      setDispute(disputeJson?.success ? normalizeDispute(disputeJson.data) : { disputed: false });
       setLoadError(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "Escrow status unavailable");

@@ -4,6 +4,17 @@
 
 jest.mock("@stellar/stellar-sdk", () => ({
   Networks: { TESTNET: "Test SDF Network ; September 2015" },
+  // Minimal ScVal stand-ins for the Soroban event decoder tests (Issue #889):
+  // test topics/values are `{ __native }` wrappers decoded by scValToNative.
+  scValToNative: (value) => {
+    if (!value || !Object.prototype.hasOwnProperty.call(value, "__native")) throw new Error("bad scval");
+    return value.__native;
+  },
+  xdr: {
+    ScVal: {
+      fromXDR: (b64) => ({ __native: Buffer.from(b64, "base64").toString("utf8") }),
+    },
+  },
 }));
 
 const escrowService = require("../services/escrowService");
@@ -363,5 +374,297 @@ describe("Stellar Horizon Transaction Indexer", () => {
 
       expect(result.verified).toBe(false);
     });
+  });
+});
+
+
+// ── Soroban RPC escrow event indexer (Issue #889) ─────────────────────────────
+
+describe("Soroban escrow event decoder", () => {
+  const sc = (value) => ({ __native: value });
+
+  test("decodes a v1 settled event keyed by numeric match id", () => {
+    const decoded = escrowService.decodeEscrowEvent({
+      id: "0001-1",
+      ledger: 100,
+      txHash: "tx-settled",
+      pagingToken: "0001-1",
+      topic: [sc("v1"), sc("escrow"), sc("settled"), sc(42n)],
+      value: sc(["GWINNER", 1000n, 10n]),
+    });
+    expect(decoded).toMatchObject({
+      type: escrowService.ESCROW_EVENT_TYPES.MATCH_SETTLED,
+      matchId: "42",
+      winner: "GWINNER",
+      ledger: 100,
+      txHash: "tx-settled",
+    });
+  });
+
+  test("decodes a resolved event carrying a game code", () => {
+    const decoded = escrowService.decodeEscrowEvent({
+      id: "0002-1",
+      ledger: 101,
+      topic: [sc("resolved"), sc("GAME01")],
+      value: sc({ game_code: "GAME01", winner: "GWHITE", admin_fee: 5n }),
+    });
+    expect(decoded).toMatchObject({ type: "MatchSettled", matchId: "GAME01", winner: "GWHITE" });
+  });
+
+  test("decodes timeout, dispute and tournament cancellation events", () => {
+    expect(
+      escrowService.decodeEscrowEvent({
+        id: "t", ledger: 1,
+        topic: [sc("v1"), sc("timeout"), sc("GAME02")],
+        value: sc({ game_code: "GAME02", claimant: "GCLAIM" }),
+      })
+    ).toMatchObject({ type: "MatchTimeoutClaimed", matchId: "GAME02", winner: "GCLAIM" });
+
+    expect(
+      escrowService.decodeEscrowEvent({
+        id: "d", ledger: 2,
+        topic: [sc("escrow"), sc("disputed")],
+        value: sc(["GAME03", "GARBITER"]),
+      })
+    ).toMatchObject({ type: "DisputeRaised", matchId: "GAME03" });
+
+    expect(
+      escrowService.decodeEscrowEvent({
+        id: "c", ledger: 3,
+        topic: [sc("tourn"), sc("cancel")],
+        value: sc({ tournament_id: "T-1", participant_count: 4 }),
+      })
+    ).toMatchObject({ type: "TournamentCancelled", tournamentId: "T-1" });
+  });
+
+  test("decodes base64 topics and ignores untracked events", () => {
+    const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+    expect(
+      escrowService.decodeEscrowEvent({ id: "x", ledger: 1, topic: [b64("escrow"), b64("disputed")], value: sc(["G1", "A"]) })
+    ).toMatchObject({ type: "DisputeRaised", matchId: "G1" });
+    expect(
+      escrowService.decodeEscrowEvent({ id: "y", ledger: 1, topic: [sc("v1"), sc("paused")], value: sc(null) })
+    ).toBeNull();
+    expect(escrowService.decodeEscrowEvent({ type: "diagnostic", topic: [] })).toBeNull();
+  });
+
+  test("maps event types to escrow statuses", () => {
+    expect(escrowService.escrowStatusForEvent("MatchSettled")).toBe("settled");
+    expect(escrowService.escrowStatusForEvent("MatchTimeoutClaimed")).toBe("settled");
+    expect(escrowService.escrowStatusForEvent("DisputeRaised")).toBe("disputed");
+    expect(escrowService.escrowStatusForEvent("TournamentCancelled")).toBeNull();
+  });
+});
+
+describe("SorobanEventIndexer reconciliation", () => {
+  const { SorobanEventIndexer, createCursorStore, REDIS_CURSOR_KEY } = require("../workers/sorobanEventIndexer");
+  const sc = (value) => ({ __native: value });
+  const silentLogger = { info: jest.fn(), warn: jest.fn(), error: jest.fn() };
+
+  function settledEvent(id, ledger, gameCode) {
+    return {
+      id,
+      pagingToken: id,
+      ledger,
+      txHash: `tx-${id}`,
+      topic: [sc("resolved"), sc(gameCode)],
+      value: sc({ game_code: gameCode, winner: "GWIN", admin_fee: 1n }),
+    };
+  }
+
+  function createFakePrisma() {
+    const db = {
+      games: new Map([
+        ["GAME01", { game_code: "GAME01", escrow_status: "active" }],
+        ["GAME02", { game_code: "GAME02", escrow_status: "active" }],
+      ]),
+      ledger: new Map(),
+      processed: new Map(),
+      cursor: null,
+    };
+    const tx = {
+      sorobanIndexedEvent: {
+        findUnique: jest.fn(async ({ where }) => db.processed.get(where.event_id) || null),
+        create: jest.fn(async ({ data }) => {
+          db.processed.set(data.event_id, data);
+          return data;
+        }),
+      },
+      game: {
+        updateMany: jest.fn(async ({ where, data }) => {
+          const row = db.games.get(where.game_code);
+          if (row) Object.assign(row, data);
+          return { count: row ? 1 : 0 };
+        }),
+      },
+      tournament: { updateMany: jest.fn(async () => ({ count: 1 })) },
+      escrowSettlementLedger: {
+        findUnique: jest.fn(async ({ where }) => db.ledger.get(where.match_id) || null),
+        create: jest.fn(async ({ data }) => {
+          db.ledger.set(data.match_id, { attempts: 1, version: 0, ...data });
+          return data;
+        }),
+        update: jest.fn(async ({ where, data }) => {
+          const row = db.ledger.get(where.match_id);
+          Object.assign(row, { ...data, version: row.version + 1 });
+          return row;
+        }),
+      },
+    };
+    return {
+      db,
+      tx,
+      $transaction: jest.fn(async (fn) => fn(tx)),
+      sorobanIndexerCursor: {
+        findUnique: jest.fn(async () => db.cursor),
+        upsert: jest.fn(async ({ create, update }) => {
+          db.cursor = db.cursor ? { ...db.cursor, ...update } : create;
+          return db.cursor;
+        }),
+      },
+    };
+  }
+
+  function createFakeRedis() {
+    const store = new Map();
+    return {
+      store,
+      get: jest.fn(async (k) => store.get(k) ?? null),
+      set: jest.fn(async (k, v) => {
+        store.set(k, v);
+        return "OK";
+      }),
+    };
+  }
+
+  test("pages through getEvents and reconciles Game and the settlement ledger", async () => {
+    const prisma = createFakePrisma();
+    const redis = createFakeRedis();
+    const rpcServer = {
+      getLatestLedger: jest.fn(async () => ({ sequence: 500 })),
+      getEvents: jest
+        .fn()
+        .mockResolvedValueOnce({ events: [settledEvent("e1", 400, "GAME01"), settledEvent("e2", 401, "GAME02")], cursor: "e2" })
+        .mockResolvedValueOnce({ events: [], cursor: "e2" }),
+    };
+
+    const indexer = new SorobanEventIndexer({
+      rpcServer, contractId: "CESCROW", prisma, redis, pageLimit: 2, startLedger: 390, logger: silentLogger,
+    });
+    const applied = await indexer.pollOnce();
+
+    expect(applied).toBe(2);
+    expect(rpcServer.getEvents).toHaveBeenNthCalledWith(1, {
+      startLedger: 390,
+      filters: [{ type: "contract", contractIds: ["CESCROW"] }],
+      limit: 2,
+    });
+    expect(rpcServer.getEvents).toHaveBeenNthCalledWith(2, expect.objectContaining({ cursor: "e2" }));
+    expect(prisma.db.games.get("GAME01")).toMatchObject({ escrow_status: "settled", escrow_resolve_tx: "tx-e1" });
+    expect(prisma.db.ledger.get("GAME02")).toMatchObject({ status: "confirmed", tx_hash: "tx-e2" });
+    expect(JSON.parse(redis.store.get(REDIS_CURSOR_KEY))).toEqual({ ledger: 401, pagingToken: "e2" });
+  });
+
+  test("duplicate event delivery is applied once and never double-credits the ledger", async () => {
+    const prisma = createFakePrisma();
+    const event = settledEvent("dup-1", 410, "GAME01");
+    const rpcServer = {
+      getLatestLedger: jest.fn(async () => ({ sequence: 500 })),
+      getEvents: jest.fn().mockResolvedValue({ events: [event, event] }),
+    };
+    const indexer = new SorobanEventIndexer({
+      rpcServer, contractId: "CESCROW", prisma, startLedger: 400, logger: silentLogger,
+    });
+
+    expect(await indexer.pollOnce()).toBe(1);
+    expect(await indexer.pollOnce()).toBe(0);
+    expect(indexer.stats.duplicates).toBe(3);
+    expect(prisma.tx.escrowSettlementLedger.create).toHaveBeenCalledTimes(1);
+    expect(prisma.db.ledger.get("GAME01")).toMatchObject({ attempts: 1, status: "confirmed" });
+  });
+
+  test("marks a disputed match without touching the settlement ledger", async () => {
+    const prisma = createFakePrisma();
+    const rpcServer = {
+      getLatestLedger: jest.fn(async () => ({ sequence: 500 })),
+      getEvents: jest.fn().mockResolvedValue({
+        events: [{ id: "d1", ledger: 420, topic: [sc("escrow"), sc("disputed")], value: sc(["GAME02", "GARB"]) }],
+      }),
+    };
+    const indexer = new SorobanEventIndexer({ rpcServer, contractId: "C", prisma, startLedger: 400, logger: silentLogger });
+    await indexer.pollOnce();
+    expect(prisma.db.games.get("GAME02").escrow_status).toBe("disputed");
+    expect(prisma.tx.escrowSettlementLedger.create).not.toHaveBeenCalled();
+  });
+
+  test("resumes from the persisted cursor instead of the start ledger", async () => {
+    const prisma = createFakePrisma();
+    const redis = createFakeRedis();
+    redis.store.set(REDIS_CURSOR_KEY, JSON.stringify({ ledger: 450, pagingToken: "tok-450" }));
+    const rpcServer = { getLatestLedger: jest.fn(), getEvents: jest.fn().mockResolvedValue({ events: [] }) };
+    const indexer = new SorobanEventIndexer({ rpcServer, contractId: "C", prisma, redis, startLedger: 1, logger: silentLogger });
+
+    await indexer.pollOnce();
+    expect(rpcServer.getEvents).toHaveBeenCalledWith(expect.objectContaining({ cursor: "tok-450" }));
+    expect(rpcServer.getLatestLedger).not.toHaveBeenCalled();
+  });
+
+  test("falls back to the database cursor when Redis fails", async () => {
+    const prisma = createFakePrisma();
+    prisma.db.cursor = { id: "escrow", last_ledger: 300, paging_token: null };
+    const redis = { get: jest.fn().mockRejectedValue(new Error("redis down")), set: jest.fn().mockRejectedValue(new Error("redis down")) };
+    const store = createCursorStore({ redis, prisma, logger: silentLogger });
+
+    expect(await store.load()).toEqual({ ledger: 300, pagingToken: null });
+    expect(await store.save({ ledger: 310, pagingToken: "p" })).toBe(true);
+    expect(prisma.db.cursor).toMatchObject({ last_ledger: 310, paging_token: "p" });
+  });
+
+  test("transient RPC errors do not advance the cursor and are retried", async () => {
+    const prisma = createFakePrisma();
+    const redis = createFakeRedis();
+    const rpcServer = {
+      getLatestLedger: jest.fn(async () => ({ sequence: 500 })),
+      getEvents: jest
+        .fn()
+        .mockRejectedValueOnce(Object.assign(new Error("503 Service Unavailable"), { status: 503 }))
+        .mockResolvedValueOnce({ events: [settledEvent("r1", 430, "GAME01")] }),
+    };
+    const indexer = new SorobanEventIndexer({
+      rpcServer, contractId: "C", prisma, redis, startLedger: 420, logger: silentLogger,
+    });
+
+    await expect(indexer.pollOnce()).rejects.toThrow("503");
+    expect(redis.store.has(REDIS_CURSOR_KEY)).toBe(false);
+
+    expect(await indexer.pollOnce()).toBe(1);
+    expect(rpcServer.getEvents).toHaveBeenLastCalledWith(expect.objectContaining({ startLedger: 420 }));
+  });
+
+  test("backs off after failures and stop() clears the polling timer", async () => {
+    jest.useFakeTimers();
+    try {
+      const prisma = createFakePrisma();
+      const rpcServer = {
+        getLatestLedger: jest.fn(async () => ({ sequence: 500 })),
+        getEvents: jest.fn().mockRejectedValue(Object.assign(new Error("timeout"), { status: 504 })),
+      };
+      const indexer = new SorobanEventIndexer({
+        rpcServer, contractId: "C", prisma, startLedger: 1, pollIntervalMs: 1000, logger: silentLogger,
+      });
+
+      indexer.start();
+      await indexer.inFlight;
+      expect(indexer.consecutiveFailures).toBe(1);
+      expect(indexer.nextDelay()).toBe(2000);
+      expect(indexer.timer).not.toBeNull();
+
+      await indexer.stop();
+      expect(indexer.timer).toBeNull();
+      expect(indexer.running).toBe(false);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

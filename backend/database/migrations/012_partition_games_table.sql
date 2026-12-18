@@ -82,6 +82,9 @@ BEGIN
     winner                    VARCHAR(10),
     created_at                TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     updated_at                TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    deleted_at                TIMESTAMP WITH TIME ZONE,
+    archival_status           VARCHAR(20) DEFAULT 'active'
+      CHECK (archival_status IN ('active', 'archived', 'pending_delete')),
     turn_started_at           TIMESTAMP WITH TIME ZONE,
     player_white_address      VARCHAR(255),
     player_black_address      VARCHAR(255),
@@ -110,6 +113,9 @@ BEGIN
     ADD CONSTRAINT uq_games_game_code_created_at UNIQUE (game_code, created_at);
 
   -- 5. Explicit indexes for query performance.
+  DROP INDEX IF EXISTS idx_games_code;
+  DROP INDEX IF EXISTS idx_games_created_at;
+  DROP INDEX IF EXISTS idx_games_status_created;
   CREATE INDEX idx_games_code          ON games_partitioned (game_code, created_at);
   CREATE INDEX idx_games_created_at    ON games_partitioned (created_at);
   CREATE INDEX idx_games_status_created ON games_partitioned (status, created_at);
@@ -149,6 +155,7 @@ BEGIN
       FROM pg_constraint
       WHERE contype = 'f'
         AND confrelid = 'games'::regclass
+        AND conparentid = 0
     LOOP
       EXECUTE format(
         'ALTER TABLE %I DROP CONSTRAINT %I',
@@ -159,7 +166,7 @@ BEGIN
     INSERT INTO games_partitioned (
       id, game_code, game_type, board_state, current_turn, status,
       player_white, player_black, move_count, winner, created_at, updated_at,
-      turn_started_at, player_white_address, player_black_address, wager_amount,
+      deleted_at, archival_status, turn_started_at, player_white_address, player_black_address, wager_amount,
       token_address, escrow_status, in_check, last_move, draw_offer,
       captured_white, captured_black, time_control_seconds, escrow_create_tx,
       escrow_join_tx, escrow_resolve_tx, game_started_at, time_control_preset,
@@ -168,7 +175,7 @@ BEGIN
     SELECT
       id, game_code, game_type, board_state, current_turn, status,
       player_white, player_black, move_count, winner, COALESCE(created_at, now()), updated_at,
-      turn_started_at, player_white_address, player_black_address, wager_amount,
+      deleted_at, archival_status, turn_started_at, player_white_address, player_black_address, wager_amount,
       token_address, escrow_status, in_check, last_move, draw_offer,
       captured_white, captured_black, time_control_seconds, escrow_create_tx,
       escrow_join_tx, escrow_resolve_tx, game_started_at, time_control_preset,

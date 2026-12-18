@@ -5,9 +5,20 @@ process.env.COORDINATOR_TX_BASE_DELAY_MS = "1";
 process.env.COORDINATOR_TX_MAX_DELAY_MS = "5";
 
 const { Keypair, rpc, TransactionBuilder, Contract, xdr, scValToNative, nativeToScVal } = require("@stellar/stellar-sdk");
+const express = require("express");
+const request = require("supertest");
 const escrowService = require("../services/escrowService");
+const escrowRoutes = require("../routes/escrowRoutes");
 const gameModel = require("../models/gameModel");
 const supabase = require("../config/supabase");
+const prisma = require("../config/prisma");
+
+jest.mock("../config/prisma", () => ({
+  game: {
+    findUnique: jest.fn(),
+    update: jest.fn(),
+  },
+}));
 
 jest.mock("@stellar/stellar-sdk", () => {
   return {
@@ -16,6 +27,15 @@ jest.mock("@stellar/stellar-sdk", () => {
       fromSecret: jest.fn().mockReturnValue({
         publicKey: jest.fn().mockReturnValue("GBELXTVUSO745SBIL6OINE3FR3YB4BTXKOL5BY7LK6GC5AOQJCZOVMBX"),
         sign: jest.fn(),
+      }),
+      fromPublicKey: jest.fn().mockImplementation((pubKey) => {
+        if (!pubKey || !/^G[A-Z2-7]{55}$/.test(pubKey)) {
+          throw new Error("Invalid public key");
+        }
+        return {
+          publicKey: () => pubKey,
+          verify: jest.fn().mockImplementation((_msg, sigBuf) => sigBuf.toString("utf8") === "valid-sig"),
+        };
       }),
     },
     rpc: {
@@ -367,6 +387,293 @@ describe("Escrow Recovery Simulation Tests", () => {
       } finally {
         process.removeListener("unhandledRejection", onUnhandled);
       }
+    });
+  });
+
+  describe("Dead-Letter Queue (DLQ) & Idempotent Retry Worker (Issue #748)", () => {
+    const escrowDeadLetterWorker = require("../workers/escrowDeadLetterWorker");
+
+    let mockRedis;
+
+    beforeEach(() => {
+      mockRedis = {
+        rpush: jest.fn().mockResolvedValue(1),
+        lpop: jest.fn().mockResolvedValue(null),
+      };
+    });
+
+    it("idempotency check: clears retry without re-submitting if match is already settled on-chain", async () => {
+      jest.spyOn(escrowService, "getMatch").mockResolvedValueOnce({
+        status: 2, // RESOLVED / SETTLED
+        createdAt: 1000n,
+      });
+
+      const res = await escrowDeadLetterWorker.processEscrowRetry(
+        { matchId: "MATCH_ALREADY_SETTLED", action: "resolve", winner: "PLAYER1", attempts: 1 },
+        mockRedis
+      );
+
+      expect(res.success).toBe(true);
+      expect(res.alreadySettled).toBe(true);
+      expect(mockRedis.rpush).not.toHaveBeenCalled();
+    });
+
+    it("escalates to queue:escrow:dead and ESCALATED_MANUAL_REVIEW after 5 failed retries", async () => {
+      jest.spyOn(escrowService, "getMatch").mockResolvedValueOnce({
+        status: 1, // ACTIVE
+        createdAt: 1000n,
+      });
+
+      const updateSpy = jest.fn().mockReturnValue({ eq: jest.fn().mockResolvedValue({}) });
+      jest.spyOn(supabase, "from").mockReturnValue({ update: updateSpy });
+
+      const res = await escrowDeadLetterWorker.processEscrowRetry(
+        { matchId: "MATCH_EXHAUSTED", action: "resolve", winner: "PLAYER1", attempts: 5 },
+        mockRedis
+      );
+
+      expect(res.success).toBe(false);
+      expect(res.exhausted).toBe(true);
+      expect(mockRedis.rpush).toHaveBeenCalledWith(
+        "queue:escrow:dead",
+        expect.stringContaining("Exhausted 5 settlement retries")
+      );
+      expect(updateSpy).toHaveBeenCalledWith({ escrow_status: "ESCALATED_MANUAL_REVIEW" });
+    });
+
+    it("recovers transient failure with refreshed sequence number and marks settled", async () => {
+      jest.spyOn(escrowService, "getMatch").mockResolvedValueOnce({
+        status: 1, // ACTIVE
+        createdAt: 1000n,
+      });
+
+      jest.spyOn(escrowService, "resolveWithWinner").mockResolvedValueOnce({
+        hash: "recovered-tx-hash-123",
+      });
+
+      const updateSpy = jest.fn().mockReturnValue({ eq: jest.fn().mockResolvedValue({}) });
+      jest.spyOn(supabase, "from").mockReturnValue({ update: updateSpy });
+
+      const res = await escrowDeadLetterWorker.processEscrowRetry(
+        { matchId: "MATCH_TRANSIENT_RECOVER", action: "resolve", winner: "PLAYER1", winnerAddress: "PLAYER1_ADDR", attempts: 2 },
+        mockRedis
+      );
+
+      expect(res.success).toBe(true);
+      expect(res.receipt.hash).toBe("recovered-tx-hash-123");
+      expect(updateSpy).toHaveBeenCalledWith({
+        escrow_status: "settled",
+        escrow_resolve_tx: "recovered-tx-hash-123",
+      });
+    });
+
+    it("re-enqueues to queue:escrow:retry with incremented attempts when recoverable error occurs", async () => {
+      jest.spyOn(escrowService, "getMatch").mockResolvedValueOnce({
+        status: 1, // ACTIVE
+        createdAt: 1000n,
+      });
+
+      jest.spyOn(escrowService, "resolveWithWinner").mockRejectedValueOnce(new Error("tx_bad_seq"));
+
+      const res = await escrowDeadLetterWorker.processEscrowRetry(
+        { matchId: "MATCH_RETRYABLE_FAIL", action: "resolve", winner: "PLAYER1", winnerAddress: "PLAYER1_ADDR", attempts: 1 },
+        mockRedis
+      );
+
+      expect(res.success).toBe(false);
+      expect(res.retryScheduled).toBe(true);
+      expect(res.attempts).toBe(2);
+      expect(mockRedis.rpush).toHaveBeenCalledWith(
+        "queue:escrow:retry",
+        expect.stringContaining("tx_bad_seq")
+      );
+    });
+
+    it("enqueueEscrowRetry helper serializes intent into Redis queue", async () => {
+      const enqueued = await escrowService.enqueueEscrowRetry(
+        { matchId: "GAME_ENQUEUE_TEST", action: "resolve", winner: "white" },
+        mockRedis
+      );
+
+      expect(enqueued).toBe(true);
+      expect(mockRedis.rpush).toHaveBeenCalledWith(
+        "queue:escrow:retry",
+        expect.stringContaining("GAME_ENQUEUE_TEST")
+      );
+    });
+  });
+
+  describe("Dispute & Refund Service Methods and REST Endpoints (Issue #885)", () => {
+    const VALID_PUBKEY = "GBELXTVUSO745SBIL6OINE3FR3YB4BTXKOL5BY7LK6GC5AOQJCZOVMBX";
+    const VALID_SIG_B64 = Buffer.from("valid-sig").toString("base64");
+
+    function buildApp() {
+      const app = express();
+      app.use(express.json());
+      app.use("/api/escrow", escrowRoutes);
+      return app;
+    }
+
+    beforeEach(() => {
+      prisma.game.findUnique.mockReset();
+      prisma.game.update.mockReset();
+    });
+
+    it("escrowService.getDispute returns normalized dispute data when on-chain dispute exists", async () => {
+      scValToNative.mockReturnValueOnce({
+        game_code: "DISP01",
+        raised_by: VALID_PUBKEY,
+        created_at: 1700000000n,
+        release_at: 1700172800n,
+        status: 0,
+      });
+
+      const dispute = await escrowService.getDispute("DISP01");
+
+      expect(dispute).toEqual({
+        gameCode: "DISP01",
+        raisedBy: VALID_PUBKEY,
+        createdAt: 1700000000,
+        releaseAt: 1700172800,
+        status: 0,
+        statusLabel: "locked",
+      });
+    });
+
+    it("escrowService.getDispute returns null on EscrowError::DisputeNotFound (#24)", async () => {
+      serverInstance.simulateTransaction.mockResolvedValueOnce({
+        error: "HostError: Error(Contract, #24)",
+      });
+
+      const dispute = await escrowService.getDispute("NO_DISPUTE");
+      expect(dispute).toBeNull();
+    });
+
+    it("escrowService.claimRefund submits claim_refund with caller address and returns receipt", async () => {
+      const receipt = await escrowService.claimRefund("REFUND01", VALID_PUBKEY);
+
+      expect(receipt.status).toBe("SUCCESS");
+      expect(receipt.hash).toBe("test-hash");
+      expect(nativeToScVal).toHaveBeenCalledWith(VALID_PUBKEY, { type: "address" });
+    });
+
+    it("GET /api/escrow/:gameCode/dispute returns 200 with dispute payload when found", async () => {
+      const disputePayload = {
+        gameCode: "DISP42",
+        raisedBy: VALID_PUBKEY,
+        createdAt: 1700000000,
+        releaseAt: 1700172800,
+        status: 0,
+        statusLabel: "locked",
+      };
+      jest.spyOn(escrowService, "getDispute").mockResolvedValueOnce(disputePayload);
+
+      const res = await request(buildApp()).get("/api/escrow/DISP42/dispute");
+
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ success: true, data: disputePayload });
+    });
+
+    it("GET /api/escrow/:gameCode/dispute returns 404 when no dispute exists", async () => {
+      jest.spyOn(escrowService, "getDispute").mockResolvedValueOnce(null);
+
+      const res = await request(buildApp()).get("/api/escrow/MISSING1/dispute");
+
+      expect(res.status).toBe(404);
+      expect(res.body).toEqual({ success: false, error: "Dispute not found" });
+    });
+
+    it("POST /api/escrow/refund rejects unauthenticated requests with 401", async () => {
+      const res = await request(buildApp())
+        .post("/api/escrow/refund")
+        .send({ gameCode: "GAME123" });
+
+      expect(res.status).toBe(401);
+    });
+
+    it("POST /api/escrow/refund validates request body with Zod and rejects missing gameCode with 400", async () => {
+      const res = await request(buildApp())
+        .post("/api/escrow/refund")
+        .set("x-signature", VALID_SIG_B64)
+        .set("x-timestamp", String(Date.now()))
+        .set("x-public-key", VALID_PUBKEY)
+        .send({ gameCode: "" });
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+    });
+
+    it("POST /api/escrow/refund returns 404 when game is not found in database", async () => {
+      prisma.game.findUnique.mockResolvedValueOnce(null);
+
+      const res = await request(buildApp())
+        .post("/api/escrow/refund")
+        .set("x-signature", VALID_SIG_B64)
+        .set("x-timestamp", String(Date.now()))
+        .set("x-public-key", VALID_PUBKEY)
+        .send({ gameCode: "UNKNOWN99" });
+
+      expect(res.status).toBe(404);
+      expect(res.body).toEqual({ success: false, error: "Game not found" });
+    });
+
+    it("POST /api/escrow/refund invokes claimRefund and updates Prisma escrow_refund_status and escrow_refund_tx", async () => {
+      prisma.game.findUnique.mockResolvedValueOnce({
+        id: "uuid-1",
+        game_code: "REFUND99",
+        player_white_address: VALID_PUBKEY,
+      });
+      prisma.game.update.mockResolvedValueOnce({
+        game_code: "REFUND99",
+        escrow_refund_status: "refunded",
+        escrow_refund_tx: "refund-tx-hash-999",
+      });
+      const claimSpy = jest.spyOn(escrowService, "claimRefund").mockResolvedValueOnce({
+        status: "SUCCESS",
+        hash: "refund-tx-hash-999",
+        ledger: 12345,
+      });
+
+      const res = await request(buildApp())
+        .post("/api/escrow/refund")
+        .set("x-signature", VALID_SIG_B64)
+        .set("x-timestamp", String(Date.now()))
+        .set("x-public-key", VALID_PUBKEY)
+        .send({ gameCode: "REFUND99" });
+
+      expect(res.status).toBe(200);
+      expect(claimSpy).toHaveBeenCalledWith("REFUND99", VALID_PUBKEY);
+      expect(prisma.game.update).toHaveBeenCalledWith({
+        where: { game_code: "REFUND99" },
+        data: {
+          escrow_refund_status: "refunded",
+          escrow_refund_tx: "refund-tx-hash-999",
+        },
+      });
+      expect(res.body).toEqual({
+        success: true,
+        gameCode: "REFUND99",
+        callerAddress: VALID_PUBKEY,
+        escrow_refund_status: "refunded",
+        escrow_refund_tx: "refund-tx-hash-999",
+        txHash: "refund-tx-hash-999",
+        blockNumber: 12345,
+      });
+    });
+
+    it("POST /api/escrow/refund returns 409 when contract rejects due to TimeoutNotReached", async () => {
+      prisma.game.findUnique.mockResolvedValueOnce({ id: "uuid-2", game_code: "EARLY1" });
+      jest.spyOn(escrowService, "claimRefund").mockRejectedValueOnce(new Error("EscrowError::TimeoutNotReached"));
+
+      const res = await request(buildApp())
+        .post("/api/escrow/refund")
+        .set("x-signature", VALID_SIG_B64)
+        .set("x-timestamp", String(Date.now()))
+        .set("x-public-key", VALID_PUBKEY)
+        .send({ gameCode: "EARLY1" });
+
+      expect(res.status).toBe(409);
+      expect(res.body.success).toBe(false);
     });
   });
 });

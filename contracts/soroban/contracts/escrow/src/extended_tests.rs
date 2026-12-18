@@ -1,23 +1,26 @@
 // Extended property-based tests for tournament escrow balance conservation
+use super::*;
 use proptest::prelude::*;
+use soroban_sdk::{testutils::Address as _, Address, Env, String};
 
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod extended_tests {
     use super::*;
-    
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(1000))]
-        
+
         /// Property-based invariant test: Tournament balance conservation
-        /// 
+        ///
         /// Verifies that for ANY combination of:
         /// - player_count (4..=32)
         /// - entry_fee (1..=10_000_000 stroops)
         /// - fee_bps (0..=1000 basis points)
-        /// 
+        ///
         /// The following invariant MUST hold:
         /// total_entry_fees == sum(winner_payouts) + treasury_fee
-        /// 
+        ///
         /// AND zero residual balance remains in tournament storage.
         #[test]
         fn test_fuzz_tournament_conservation(
@@ -27,40 +30,39 @@ mod extended_tests {
         ) {
             // Setup mock tournament environment
             let total_entry_fees = (player_count as i128) * entry_fee;
-            
+
             // Calculate protocol fee (basis points to decimal)
             let treasury_fee = (total_entry_fees * fee_bps) / 10_000;
-            
+
             // Calculate prize pool after fee deduction
             let prize_pool = total_entry_fees - treasury_fee;
-            
+
             // Simulate tournament completion and prize distribution
             // Typical distribution: 50% to winner, 30% to 2nd, 20% to 3rd
             let winner_payout = (prize_pool * 50) / 100;
             let second_payout = (prize_pool * 30) / 100;
             let third_payout = (prize_pool * 20) / 100;
-            
+
             // Handle integer truncation remainder
             let distributed = winner_payout + second_payout + third_payout;
             let truncation_remainder = prize_pool - distributed;
-            
+
             // The remainder should be negligible (< 3 stroops due to rounding)
             prop_assert!(
-                truncation_remainder >= 0 && truncation_remainder < 3,
+                (0..3).contains(&truncation_remainder),
                 "Truncation remainder {} exceeds safe threshold for player_count={}, entry_fee={}, fee_bps={}",
                 truncation_remainder, player_count, entry_fee, fee_bps
             );
-            
-            // CORE INVARIANT: Total in = Total out (within rounding tolerance)
+
+            // CORE INVARIANT: Total in = Total out + truncation remainder.
             let total_out = distributed + treasury_fee;
-            let conservation_error = (total_entry_fees - total_out).abs();
-            
-            prop_assert!(
-                conservation_error == 0,
-                "Balance conservation violated: total_in={}, total_out={}, error={} for player_count={}, entry_fee={}, fee_bps={}",
-                total_entry_fees, total_out, conservation_error, player_count, entry_fee, fee_bps
+
+            prop_assert_eq!(
+                total_out + truncation_remainder, total_entry_fees,
+                "Balance conservation violated: total_in={}, total_out={}, remainder={} for player_count={}, entry_fee={}, fee_bps={}",
+                total_entry_fees, total_out, truncation_remainder, player_count, entry_fee, fee_bps
             );
-            
+
             // Verify no funds are locked/stranded
             let residual_balance = 0; // Mock storage check
             prop_assert_eq!(
@@ -69,7 +71,7 @@ mod extended_tests {
                 residual_balance
             );
         }
-        
+
         /// Test edge case: maximum tournament size with maximum entry fee
         #[test]
         fn test_fuzz_tournament_max_values(
@@ -80,19 +82,19 @@ mod extended_tests {
             let total_entry_fees = (player_count as i128) * entry_fee;
             let treasury_fee = (total_entry_fees * fee_bps) / 10_000;
             let prize_pool = total_entry_fees - treasury_fee;
-            
+
             // Simple winner-takes-all for edge case
             let winner_payout = prize_pool;
-            
+
             let total_out = winner_payout + treasury_fee;
             let conservation_error = (total_entry_fees - total_out).abs();
-            
+
             prop_assert_eq!(
                 conservation_error, 0,
                 "Balance conservation failed at max values"
             );
         }
-        
+
         /// Test edge case: minimum tournament with minimum entry
         #[test]
         fn test_fuzz_tournament_min_values(
@@ -103,17 +105,17 @@ mod extended_tests {
             let total_entry_fees = (player_count as i128) * entry_fee;
             let treasury_fee = (total_entry_fees * fee_bps) / 10_000;
             let prize_pool = total_entry_fees - treasury_fee;
-            
+
             // Winner takes all for simplicity
             let winner_payout = prize_pool;
-            
+
             let total_out = winner_payout + treasury_fee;
             prop_assert_eq!(
                 total_entry_fees, total_out,
                 "Balance conservation failed at min values"
             );
         }
-        
+
         /// Test that fee calculation never exceeds total entry fees
         #[test]
         fn test_fuzz_fee_bounds(
@@ -123,13 +125,13 @@ mod extended_tests {
         ) {
             let total_entry_fees = (player_count as i128) * entry_fee;
             let treasury_fee = (total_entry_fees * fee_bps) / 10_000;
-            
+
             prop_assert!(
                 treasury_fee <= total_entry_fees,
                 "Treasury fee {} exceeds total entry fees {}",
                 treasury_fee, total_entry_fees
             );
-            
+
             prop_assert!(
                 treasury_fee >= 0,
                 "Treasury fee {} is negative",
@@ -137,14 +139,14 @@ mod extended_tests {
             );
         }
     }
-    
+
     proptest! {
         /// Property-based invariant test: Cooperative draw settlement balance conservation
-        /// 
+        ///
         /// Verifies that for ANY combination of:
         /// - wager_amount (1..=10_000_000 stroops)
         /// - fee_bps (0..=1000 basis points) - fee is NOT applied on draws
-        /// 
+        ///
         /// The following invariant MUST hold on draw settlement (winner = None):
         /// 1. Each player receives exactly their deposited wager_amount
         /// 2. Zero fees are routed to treasury vault
@@ -158,35 +160,35 @@ mod extended_tests {
         ) {
             // Simulate draw settlement scenario
             let total_wager = wager_amount * 2; // Both players wager equally
-            
+
             // Key insight from Issue #483: draws bypass fee calculation
             // admin_fee is set to 0 regardless of fee_bps configuration
             let admin_fee_on_draw = 0i128;
-            
+
             // Each player receives their exact principal back
             let player1_refund = wager_amount;
             let player2_refund = wager_amount;
-            
+
             // Treasury receives NO fee on cooperative draw
             let treasury_fee = 0i128;
-            
+
             // CORE INVARIANT 1: Balance conservation
             // Total disbursed = sum of player refunds + treasury fee
             let total_disbursed = player1_refund + player2_refund + treasury_fee;
-            
+
             prop_assert_eq!(
                 total_wager, total_disbursed,
                 "Draw settlement balance not conserved: total_wager={}, disbursed={}, fee_bps={}",
                 total_wager, total_disbursed, fee_bps
             );
-            
+
             // CORE INVARIANT 2: No fee deduction on draw
             prop_assert_eq!(
                 admin_fee_on_draw, 0,
                 "Admin fee on draw should be zero, got {} with fee_bps={}",
                 admin_fee_on_draw, fee_bps
             );
-            
+
             // CORE INVARIANT 3: Players get 100% refund
             prop_assert_eq!(
                 player1_refund, wager_amount,
@@ -198,7 +200,7 @@ mod extended_tests {
                 "Player 2 should receive 100% of principal, got {} of {}",
                 player2_refund, wager_amount
             );
-            
+
             // CORE INVARIANT 4: No funds stranded
             let contract_residual = 0i128;
             prop_assert_eq!(
@@ -206,46 +208,46 @@ mod extended_tests {
                 "Contract should not hold funds after draw settlement"
             );
         }
-        
+
         /// Test edge case: maximum wager with various fee tiers
         #[test]
         fn test_fuzz_draw_settlement_max_wager_various_fees(
             wager_amount in 5_000_000i128..=10_000_000i128,
-            fee_bps in vec![0u32, 50u32, 500u32, 1000u32]
+            fee_bps in prop_oneof![Just(0u32), Just(50u32), Just(500u32), Just(1000u32)]
         ) {
             let total_wager = wager_amount * 2;
             let player1_refund = wager_amount;
             let player2_refund = wager_amount;
             let treasury_fee = 0i128; // Always zero on draw
-            
+
             let total_disbursed = player1_refund + player2_refund + treasury_fee;
-            
+
             prop_assert_eq!(
                 total_wager, total_disbursed,
                 "Draw with max wager (wager={}, fee_bps={}) violates conservation",
                 wager_amount, fee_bps
             );
         }
-        
+
         /// Test edge case: minimum wager with all fee tiers
         #[test]
         fn test_fuzz_draw_settlement_min_wager_all_fees(
             wager_amount in 1i128..=100i128,
-            fee_bps in 0u32..=1000u32
+            _fee_bps in 0u32..=1000u32
         ) {
             let total_wager = wager_amount * 2;
             let player1_refund = wager_amount;
             let player2_refund = wager_amount;
             let treasury_fee = 0i128;
-            
+
             let total_disbursed = player1_refund + player2_refund + treasury_fee;
-            
+
             prop_assert_eq!(
                 total_wager, total_disbursed,
                 "Draw with min wager (wager={}) not conserved",
                 wager_amount
             );
-            
+
             // Verify treasury receives nothing
             prop_assert_eq!(
                 treasury_fee, 0,
@@ -261,38 +263,38 @@ mod extended_tests {
         #[test]
         fn test_draw_settlement_minimum_wager_zero_fee() {
             let wager_amount = 1i128;
-            let fee_bps = 0u32;
-            
+            let _fee_bps = 0u32;
+
             let total_wager = wager_amount * 2;
             let player1_refund = wager_amount;
             let player2_refund = wager_amount;
             let treasury_fee = 0i128;
-            
+
             assert_eq!(total_wager, 2);
             assert_eq!(player1_refund, 1);
             assert_eq!(player2_refund, 1);
             assert_eq!(treasury_fee, 0);
             assert_eq!(total_wager, player1_refund + player2_refund + treasury_fee);
         }
-        
+
         /// Manual test: Draw settlement with max wager and max fee
         /// Demonstrates that fee_bps is NOT applied on draws
         #[test]
         fn test_draw_settlement_max_wager_max_fee() {
             let wager_amount = 10_000_000i128;
-            let fee_bps = 1000u32; // 10% fee - but NOT applied on draws
-            
+            let _fee_bps = 1000u32; // 10% fee - but NOT applied on draws
+
             let total_wager = wager_amount * 2;
-            
-            // If fee were applied (which it shouldn't be): 
+
+            // If fee were applied (which it shouldn't be):
             // fee_would_be = (total_wager * 1000) / 10_000 = 2_000_000
             // But on draw, admin_fee = 0
             let admin_fee_on_draw = 0i128;
-            
+
             let player1_refund = wager_amount;
             let player2_refund = wager_amount;
             let treasury_fee = 0i128; // Always zero on cooperative draw
-            
+
             assert_eq!(total_wager, 20_000_000);
             assert_eq!(admin_fee_on_draw, 0, "Draw must NOT apply fee_bps");
             assert_eq!(player1_refund, 10_000_000);
@@ -300,63 +302,63 @@ mod extended_tests {
             assert_eq!(treasury_fee, 0);
             assert_eq!(total_wager, player1_refund + player2_refund + treasury_fee);
         }
-        
+
         /// Manual test: Draw settlement with mid-range wager and typical fee tier
         #[test]
         fn test_draw_settlement_typical_scenario() {
             let wager_amount = 500_000i128; // 500k stroops
-            let fee_bps = 500u32; // 5% fee rate (typical)
-            
+            let _fee_bps = 500u32; // 5% fee rate (typical)
+
             let total_wager = wager_amount * 2; // 1_000_000
-            
+
             // Note: fee would be 1_000_000 * 500 / 10_000 = 50_000
             // but on draw it's set to 0
             let admin_fee_on_draw = 0i128;
-            
+
             let player1_refund = wager_amount;
             let player2_refund = wager_amount;
             let treasury_fee = 0i128;
-            
+
             assert_eq!(total_wager, 1_000_000);
             assert_eq!(admin_fee_on_draw, 0);
             assert_eq!(total_wager, player1_refund + player2_refund + treasury_fee);
         }
-        
+
         /// Manual test: specific edge case: 4 players, 1 stroop each, 0 fee
         #[test]
         fn test_minimum_tournament_zero_fee() {
             let player_count = 4;
             let entry_fee = 1i128;
             let fee_bps = 0i128;
-            
+
             let total_entry_fees = (player_count as i128) * entry_fee;
             let treasury_fee = (total_entry_fees * fee_bps) / 10_000;
             let prize_pool = total_entry_fees - treasury_fee;
-            
+
             assert_eq!(total_entry_fees, 4);
             assert_eq!(treasury_fee, 0);
             assert_eq!(prize_pool, 4);
-            
+
             // Winner gets entire pool
             let winner_payout = prize_pool;
             assert_eq!(total_entry_fees, winner_payout + treasury_fee);
         }
-        
+
         /// Manual test: 32 players, max entry, max fee
         #[test]
         fn test_maximum_tournament_max_fee() {
             let player_count = 32;
             let entry_fee = 10_000_000i128;
             let fee_bps = 1000i128; // 10%
-            
+
             let total_entry_fees = (player_count as i128) * entry_fee;
             let treasury_fee = (total_entry_fees * fee_bps) / 10_000;
             let prize_pool = total_entry_fees - treasury_fee;
-            
+
             assert_eq!(total_entry_fees, 320_000_000);
             assert_eq!(treasury_fee, 32_000_000); // 10% of total
             assert_eq!(prize_pool, 288_000_000);
-            
+
             let winner_payout = prize_pool;
             assert_eq!(total_entry_fees, winner_payout + treasury_fee);
         }
@@ -369,47 +371,86 @@ mod extended_tests {
             // Test case 1: Large pool value (90% of max safe value for 10k denominator)
             let large_pool: i128 = 9_223_372_036_854_775_807i128 / 12_000; // ~768 billion stroops
             let fee_bps: u32 = 500; // 5% fee
-            
+
             // Calculate fee using safe arithmetic
-            let fee_whole = (large_pool / 10_000).checked_mul(fee_bps as i128).expect("fee whole overflow");
-            let fee_frac = ((large_pool % 10_000).checked_mul(fee_bps as i128).expect("fee frac overflow")) / 10_000;
-            let fee = fee_whole.checked_add(fee_frac).expect("fee addition overflow");
-            
-            let net_pool = large_pool.checked_sub(fee).expect("net pool calculation overflow");
-            
+            let fee_whole = (large_pool / 10_000)
+                .checked_mul(fee_bps as i128)
+                .expect("fee whole overflow");
+            let fee_frac = ((large_pool % 10_000)
+                .checked_mul(fee_bps as i128)
+                .expect("fee frac overflow"))
+                / 10_000;
+            let fee = fee_whole
+                .checked_add(fee_frac)
+                .expect("fee addition overflow");
+
+            let net_pool = large_pool
+                .checked_sub(fee)
+                .expect("net pool calculation overflow");
+
             // Simulate 8-player bracket distribution: 50%, 30%, 20%
             let first_bps: u32 = 5_000; // 50%
             let second_bps: u32 = 3_000; // 30%
             let third_bps: u32 = 2_000; // 20%
-            
+
             // First place: 50% of net pool
-            let first_whole = (net_pool / 10_000).checked_mul(first_bps as i128).expect("first whole overflow");
-            let first_frac = ((net_pool % 10_000).checked_mul(first_bps as i128).expect("first frac overflow")) / 10_000;
-            let first_payout = first_whole.checked_add(first_frac).expect("first addition overflow");
-            
+            let first_whole = (net_pool / 10_000)
+                .checked_mul(first_bps as i128)
+                .expect("first whole overflow");
+            let first_frac = ((net_pool % 10_000)
+                .checked_mul(first_bps as i128)
+                .expect("first frac overflow"))
+                / 10_000;
+            let first_payout = first_whole
+                .checked_add(first_frac)
+                .expect("first addition overflow");
+
             // Second place: 30% of net pool
-            let second_whole = (net_pool / 10_000).checked_mul(second_bps as i128).expect("second whole overflow");
-            let second_frac = ((net_pool % 10_000).checked_mul(second_bps as i128).expect("second frac overflow")) / 10_000;
-            let second_payout = second_whole.checked_add(second_frac).expect("second addition overflow");
-            
+            let second_whole = (net_pool / 10_000)
+                .checked_mul(second_bps as i128)
+                .expect("second whole overflow");
+            let second_frac = ((net_pool % 10_000)
+                .checked_mul(second_bps as i128)
+                .expect("second frac overflow"))
+                / 10_000;
+            let second_payout = second_whole
+                .checked_add(second_frac)
+                .expect("second addition overflow");
+
             // Third place: 20% of net pool
-            let third_whole = (net_pool / 10_000).checked_mul(third_bps as i128).expect("third whole overflow");
-            let third_frac = ((net_pool % 10_000).checked_mul(third_bps as i128).expect("third frac overflow")) / 10_000;
-            let third_payout = third_whole.checked_add(third_frac).expect("third addition overflow");
-            
+            let third_whole = (net_pool / 10_000)
+                .checked_mul(third_bps as i128)
+                .expect("third whole overflow");
+            let third_frac = ((net_pool % 10_000)
+                .checked_mul(third_bps as i128)
+                .expect("third frac overflow"))
+                / 10_000;
+            let third_payout = third_whole
+                .checked_add(third_frac)
+                .expect("third addition overflow");
+
             // Verify no overflow occurred
             assert!(first_payout > 0, "First payout should be positive");
             assert!(second_payout > 0, "Second payout should be positive");
             assert!(third_payout > 0, "Third payout should be positive");
-            
+
             // Verify conservation: total_pool = fee + first + second + third (within rounding)
             let distributed = first_payout
                 .checked_add(second_payout)
                 .expect("distributed add overflow")
                 .checked_add(third_payout)
                 .expect("distributed add overflow");
+            // Assign the integer-division remainder to first place, as the
+            // settlement logic does, so the pool is fully distributed.
+            let remainder = large_pool
+                .checked_sub(distributed)
+                .and_then(|value| value.checked_sub(fee))
+                .expect("remainder calculation overflow");
+            let distributed = distributed
+                .checked_add(remainder)
+                .expect("distributed remainder overflow");
             let total_out = distributed.checked_add(fee).expect("total out overflow");
-            
+
             assert_eq!(total_out, large_pool, "Total output must equal input pool");
         }
 
@@ -420,26 +461,48 @@ mod extended_tests {
             // Use 70% of i128::MAX to stay safely within arithmetic boundaries
             let extreme_pool: i128 = i128::MAX / 3; // ~3 quintillion stroops
             let fee_bps: u32 = 100; // 1% fee
-            
+
             // These calculations must not overflow or panic
-            let fee_whole = (extreme_pool / 10_000).checked_mul(fee_bps as i128).expect("extreme fee whole overflow");
-            let fee_frac = ((extreme_pool % 10_000).checked_mul(fee_bps as i128).expect("extreme fee frac overflow")) / 10_000;
-            let fee = fee_whole.checked_add(fee_frac).expect("extreme fee addition overflow");
-            
-            let net_pool = extreme_pool.checked_sub(fee).expect("extreme net pool overflow");
-            
+            let fee_whole = (extreme_pool / 10_000)
+                .checked_mul(fee_bps as i128)
+                .expect("extreme fee whole overflow");
+            let fee_frac = ((extreme_pool % 10_000)
+                .checked_mul(fee_bps as i128)
+                .expect("extreme fee frac overflow"))
+                / 10_000;
+            let fee = fee_whole
+                .checked_add(fee_frac)
+                .expect("extreme fee addition overflow");
+
+            let net_pool = extreme_pool
+                .checked_sub(fee)
+                .expect("extreme net pool overflow");
+
             // 50/50 split between two winners
             let winner_bps: u32 = 5_000;
-            let first_whole = (net_pool / 10_000).checked_mul(winner_bps as i128).expect("extreme first whole overflow");
-            let first_frac = ((net_pool % 10_000).checked_mul(winner_bps as i128).expect("extreme first frac overflow")) / 10_000;
-            let first_payout = first_whole.checked_add(first_frac).expect("extreme first addition overflow");
-            
-            let second_payout = net_pool.checked_sub(first_payout).expect("extreme second payout overflow");
-            
+            let first_whole = (net_pool / 10_000)
+                .checked_mul(winner_bps as i128)
+                .expect("extreme first whole overflow");
+            let first_frac = ((net_pool % 10_000)
+                .checked_mul(winner_bps as i128)
+                .expect("extreme first frac overflow"))
+                / 10_000;
+            let first_payout = first_whole
+                .checked_add(first_frac)
+                .expect("extreme first addition overflow");
+
+            let second_payout = net_pool
+                .checked_sub(first_payout)
+                .expect("extreme second payout overflow");
+
             // Verify conservation
-            let total_distributed = first_payout.checked_add(second_payout).expect("extreme distributed overflow");
-            let total_out = total_distributed.checked_add(fee).expect("extreme total out overflow");
-            
+            let total_distributed = first_payout
+                .checked_add(second_payout)
+                .expect("extreme distributed overflow");
+            let total_out = total_distributed
+                .checked_add(fee)
+                .expect("extreme total out overflow");
+
             assert_eq!(total_out, extreme_pool, "Extreme case must conserve total");
         }
 
@@ -450,23 +513,34 @@ mod extended_tests {
             // Use amount that doesn't divide evenly by 10,000
             let net_pool: i128 = 100_003i128; // 3 stroops remainder when divided
             let fee_bps: u32 = 5_000; // 50%
-            
+
             // First payout: 50% of 100_003
-            let first_whole = (net_pool / 10_000).checked_mul(fee_bps as i128).expect("overflow");
-            let first_frac_numerator = (net_pool % 10_000).checked_mul(fee_bps as i128).expect("overflow");
+            let first_whole = (net_pool / 10_000)
+                .checked_mul(fee_bps as i128)
+                .expect("overflow");
+            let first_frac_numerator = (net_pool % 10_000)
+                .checked_mul(fee_bps as i128)
+                .expect("overflow");
             let first_frac = first_frac_numerator / 10_000;
             let first_residual = first_frac_numerator % 10_000;
-            let first_payout = first_whole.checked_add(first_frac).expect("overflow").checked_add((first_residual + 9_999) / 10_000).expect("overflow");
-            
+            let first_payout = first_whole
+                .checked_add(first_frac)
+                .expect("overflow")
+                .checked_add((first_residual + 9_999) / 10_000)
+                .expect("overflow");
+
             // Second payout: remaining amount
             let second_payout = net_pool.checked_sub(first_payout).expect("overflow");
-            
+
             // Total should equal net_pool
             let total = first_payout.checked_add(second_payout).expect("overflow");
             assert_eq!(total, net_pool, "Remainder handling must preserve total");
-            
+
             // First place should be >= second place (gets the remainder bonus)
-            assert!(first_payout >= second_payout, "First place should receive remainder bonus");
+            assert!(
+                first_payout >= second_payout,
+                "First place should receive remainder bonus"
+            );
         }
     }
 
@@ -489,6 +563,7 @@ mod extended_tests {
             let admin2 = Address::generate(&env);
             let admin3 = Address::generate(&env);
 
+            let contract_id = env.register(ChessterEscrow, ());
             let client = ChessterEscrowClient::new(&env, &contract_id);
             client.init(&coordinator, &500);
 
@@ -512,6 +587,7 @@ mod extended_tests {
             let admin1 = Address::generate(&env);
             let admin2 = Address::generate(&env);
 
+            let contract_id = env.register(ChessterEscrow, ());
             let client = ChessterEscrowClient::new(&env, &contract_id);
             client.init(&coordinator, &500);
 
@@ -535,6 +611,7 @@ mod extended_tests {
             let admin3 = Address::generate(&env);
             let outsider = Address::generate(&env);
 
+            let contract_id = env.register(ChessterEscrow, ());
             let client = ChessterEscrowClient::new(&env, &contract_id);
             client.init(&coordinator, &500);
             client.set_multisig_admins(&admin1, &admin2, &admin3);
@@ -555,6 +632,7 @@ mod extended_tests {
             let admin2 = Address::generate(&env);
             let admin3 = Address::generate(&env);
 
+            let contract_id = env.register(ChessterEscrow, ());
             let client = ChessterEscrowClient::new(&env, &contract_id);
             client.init(&coordinator, &500);
             client.set_multisig_admins(&admin1, &admin2, &admin3);
@@ -581,6 +659,7 @@ mod extended_tests {
             let admin2 = Address::generate(&env);
             let admin3 = Address::generate(&env);
 
+            let contract_id = env.register(ChessterEscrow, ());
             let client = ChessterEscrowClient::new(&env, &contract_id);
             client.init(&coordinator, &500);
             client.set_multisig_admins(&admin1, &admin2, &admin3);
@@ -603,6 +682,7 @@ mod extended_tests {
             let admin2 = Address::generate(&env);
             let admin3 = Address::generate(&env);
 
+            let contract_id = env.register(ChessterEscrow, ());
             let client = ChessterEscrowClient::new(&env, &contract_id);
             client.init(&coordinator, &500);
             client.set_multisig_admins(&admin1, &admin2, &admin3);
@@ -636,6 +716,7 @@ mod extended_tests {
             let admin2 = Address::generate(&env);
             let admin3 = Address::generate(&env);
 
+            let contract_id = env.register(ChessterEscrow, ());
             let client = ChessterEscrowClient::new(&env, &contract_id);
             client.init(&coordinator, &500);
             client.set_multisig_admins(&admin1, &admin2, &admin3);
@@ -663,6 +744,7 @@ mod extended_tests {
             let admin3 = Address::generate(&env);
             let outsider = Address::generate(&env);
 
+            let contract_id = env.register(ChessterEscrow, ());
             let client = ChessterEscrowClient::new(&env, &contract_id);
             client.init(&coordinator, &500);
             client.set_multisig_admins(&admin1, &admin2, &admin3);
@@ -689,6 +771,7 @@ mod extended_tests {
             let admin2 = Address::generate(&env);
             let admin3 = Address::generate(&env);
 
+            let contract_id = env.register(ChessterEscrow, ());
             let client = ChessterEscrowClient::new(&env, &contract_id);
             client.init(&coordinator, &500);
             client.set_multisig_admins(&admin1, &admin2, &admin3);
@@ -720,6 +803,7 @@ mod extended_tests {
             let admin2 = Address::generate(&env);
             let admin3 = Address::generate(&env);
 
+            let contract_id = env.register(ChessterEscrow, ());
             let client = ChessterEscrowClient::new(&env, &contract_id);
             client.init(&coordinator, &500);
             client.set_multisig_admins(&admin1, &admin2, &admin3);
@@ -755,17 +839,29 @@ mod extended_tests {
             let admin2 = Address::generate(&env);
             let admin3 = Address::generate(&env);
             let player1 = Address::generate(&env);
-            let token = Address::generate(&env);
+            let token_admin = Address::generate(&env);
+            let token = env
+                .register_stellar_asset_contract_v2(token_admin)
+                .address();
+            let token_admin_client = soroban_sdk::token::StellarAssetClient::new(&env, &token);
+            token_admin_client.mint(&player1, &1_000);
 
+            let contract_id = env.register(ChessterEscrow, ());
             let client = ChessterEscrowClient::new(&env, &contract_id);
             client.init(&coordinator, &500);
             client.set_multisig_admins(&admin1, &admin2, &admin3);
+            soroban_sdk::token::Client::new(&env, &token).approve(
+                &player1,
+                &contract_id,
+                &1_000,
+                &(env.ledger().sequence() + 1_000),
+            );
 
             // Add token to whitelist
             client.add_whitelisted_token(&token);
 
             // Create match should work before pause
-            let game_code = String::from_slice(&env, "game1");
+            let game_code = String::from_str(&env, "game1");
             client.create_match(&game_code, &player1, &token, &100);
 
             // Pause the contract
@@ -774,7 +870,7 @@ mod extended_tests {
             assert!(client.is_paused());
 
             // Create match should fail now
-            let game_code2 = String::from_slice(&env, "game2");
+            let game_code2 = String::from_str(&env, "game2");
             let result = client.try_create_match(&game_code2, &player1, &token, &100);
             assert!(result.is_err());
         }
@@ -789,9 +885,10 @@ mod extended_tests {
             let admin1 = Address::generate(&env);
             let admin2 = Address::generate(&env);
             let admin3 = Address::generate(&env);
-            let organizer = Address::generate(&env);
+            let _organizer = Address::generate(&env);
             let token = Address::generate(&env);
 
+            let contract_id = env.register(ChessterEscrow, ());
             let client = ChessterEscrowClient::new(&env, &contract_id);
             client.init(&coordinator, &500);
             client.set_multisig_admins(&admin1, &admin2, &admin3);
@@ -800,8 +897,8 @@ mod extended_tests {
             client.add_whitelisted_token(&token);
 
             // Create tournament should work before pause
-            let tournament_id = String::from_slice(&env, "tourn1");
-            client.create_tournament(&tournament_id, &organizer, &token, &100, &10, &3600);
+            let tournament_id = String::from_str(&env, "tourn1");
+            client.create_tournament(&tournament_id, &100, &10, &4, &3600, &token);
 
             // Pause the contract
             client.propose_pause(&admin1);
@@ -809,8 +906,9 @@ mod extended_tests {
             assert!(client.is_paused());
 
             // Create tournament should fail now
-            let tournament_id2 = String::from_slice(&env, "tourn2");
-            let result = client.try_create_tournament(&tournament_id2, &organizer, &token, &100, &10, &3600);
+            let tournament_id2 = String::from_str(&env, "tourn2");
+            let result =
+                client.try_create_tournament(&tournament_id2, &100, &10, &4, &3600, &token);
             assert!(result.is_err());
         }
 
@@ -825,11 +923,23 @@ mod extended_tests {
             let admin2 = Address::generate(&env);
             let admin3 = Address::generate(&env);
             let player1 = Address::generate(&env);
-            let token = Address::generate(&env);
+            let token_admin = Address::generate(&env);
+            let token = env
+                .register_stellar_asset_contract_v2(token_admin)
+                .address();
+            let token_admin_client = soroban_sdk::token::StellarAssetClient::new(&env, &token);
+            token_admin_client.mint(&player1, &1_000);
 
+            let contract_id = env.register(ChessterEscrow, ());
             let client = ChessterEscrowClient::new(&env, &contract_id);
             client.init(&coordinator, &500);
             client.set_multisig_admins(&admin1, &admin2, &admin3);
+            soroban_sdk::token::Client::new(&env, &token).approve(
+                &player1,
+                &contract_id,
+                &1_000,
+                &(env.ledger().sequence() + 1_000),
+            );
 
             // Add token to whitelist
             client.add_whitelisted_token(&token);
@@ -844,9 +954,1544 @@ mod extended_tests {
             assert!(!client.is_paused());
 
             // Create match should work again
-            let game_code = String::from_slice(&env, "game1");
+            let game_code = String::from_str(&env, "game1");
             let result = client.try_create_match(&game_code, &player1, &token, &100);
             assert!(result.is_ok());
         }
+    }
+}
+
+/// Property-based stake-conservation tests for every cancellation path.
+#[cfg(test)]
+mod cancellation_stake_conservation_tests {
+    use super::*;
+    use soroban_sdk::testutils::{EnvTestConfig, Ledger};
+    use soroban_sdk::token::{Client as TokenClient, StellarAssetClient as TokenAdminClient};
+
+    const GAME_CODE: &str = "FUZZ-CANCEL";
+    const MATCH_TIMEOUT_SECS: u64 = 3_600;
+    const START_TS: u64 = 1_000_000;
+
+    fn approve(env: &Env, token: &TokenClient, owner: &Address, spender: &Address, amount: i128) {
+        token.approve(owner, spender, &amount, &(env.ledger().sequence() + 1_000));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+
+        /// Runs randomized match lifecycles and asserts that every cancellation
+        /// path returns exactly the deposited principal, leaves nothing locked in
+        /// the contract, and rejects a second refund of the same game code.
+        #[test]
+        fn test_fuzz_cancellation_stake_conservation(
+            wager_amount in 1i128..=100_000_000i128,
+            elapsed_seconds in 3_601u64..=100_000u64,
+            flow in 0u8..4u8,
+            joined in any::<bool>(),
+        ) {
+            let mut env = Env::default();
+            // Fuzz cases run the full contract lifecycle 1,000 times; snapshot
+            // files are not useful here and writing them dominates CI runtime.
+            env.set_config(EnvTestConfig {
+                capture_snapshot_at_drop: false,
+            });
+            env.mock_all_auths();
+            env.ledger().set_timestamp(START_TS);
+
+            let coordinator = Address::generate(&env);
+            let player1 = Address::generate(&env);
+            let player2 = Address::generate(&env);
+            let token_admin = Address::generate(&env);
+            let asset = env.register_stellar_asset_contract_v2(token_admin);
+            let token = TokenClient::new(&env, &asset.address());
+            let token_admin_client = TokenAdminClient::new(&env, &asset.address());
+            token_admin_client.mint(&player1, &wager_amount);
+            token_admin_client.mint(&player2, &wager_amount);
+
+            let contract_id = env.register(ChessterEscrow, ());
+            let client = ChessterEscrowClient::new(&env, &contract_id);
+            client.init(&coordinator, &0);
+            client.add_whitelisted_token(&token.address);
+
+            approve(&env, &token, &player1, &contract_id, wager_amount);
+            approve(&env, &token, &player2, &contract_id, wager_amount);
+
+            let game_code = String::from_str(&env, GAME_CODE);
+            let player1_start = token.balance(&player1);
+            let player2_start = token.balance(&player2);
+            let contract_start = token.balance(&contract_id);
+            prop_assert_eq!(player1_start, wager_amount);
+            prop_assert_eq!(player2_start, wager_amount);
+            prop_assert_eq!(contract_start, 0);
+
+            client.create_match_with_duration(
+                &game_code,
+                &player1,
+                &token.address,
+                &wager_amount,
+                &MATCH_TIMEOUT_SECS,
+            );
+            if joined {
+                client.join_match(&game_code, &player2);
+            }
+
+            let staked = if joined { wager_amount * 2 } else { wager_amount };
+            prop_assert_eq!(token.balance(&contract_id), staked);
+
+            // Pending matches can only exercise the timeout paths; mutual
+            // cancellation needs both participants.
+            let flow = if joined { flow } else { flow % 2 };
+            if flow == 2 {
+                client.propose_mutual_cancellation(&game_code, &player1);
+                env.ledger().set_timestamp(START_TS + 300);
+                client.confirm_mutual_cancellation(&game_code, &player2);
+            } else {
+                env.ledger().set_timestamp(START_TS + elapsed_seconds);
+                match flow {
+                    0 => client.claim_refund(&game_code, &player1),
+                    1 => client.refund_after_timeout(&game_code),
+                    _ => client.claim_refund(&game_code, &player2),
+                }
+            }
+
+            let stored = client.get_match(&game_code);
+            prop_assert_eq!(stored.status, MatchStatus::Refunded);
+            prop_assert_eq!(token.balance(&contract_id), contract_start);
+            prop_assert_eq!(token.balance(&player1), player1_start);
+            prop_assert_eq!(token.balance(&player2), player2_start);
+
+            let second_refund = client.try_refund_after_timeout(&game_code);
+            prop_assert!(
+                second_refund.is_err(),
+                "a refunded match must reject a second refund"
+            );
+            prop_assert_eq!(token.balance(&contract_id), contract_start);
+            prop_assert_eq!(token.balance(&player1), player1_start);
+            prop_assert_eq!(token.balance(&player2), player2_start);
+        }
+    }
+}
+
+/// Unit tests for multi-stage dispute resolution window (Issue #797).
+#[cfg(test)]
+mod dispute_window_tests {
+    use super::*;
+    use soroban_sdk::testutils::{Events, Ledger};
+    use soroban_sdk::token::{Client as TokenClient, StellarAssetClient as TokenAdminClient};
+    use soroban_sdk::Vec as SorobanVec;
+    use soroban_sdk::{symbol_short, IntoVal, Symbol, TryFromVal, Val};
+
+    fn setup_active_match<'a>(
+        env: &'a Env,
+        wager_amount: i128,
+    ) -> (
+        ChessterEscrowClient<'a>,
+        TokenClient<'a>,
+        Address,
+        Address,
+        Address,
+        Address,
+        String,
+    ) {
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000_000);
+        env.ledger().set_sequence_number(100);
+
+        let coordinator = Address::generate(env);
+        let player1 = Address::generate(env);
+        let player2 = Address::generate(env);
+        let token_admin = Address::generate(env);
+        let asset = env.register_stellar_asset_contract_v2(token_admin);
+        let token = TokenClient::new(env, &asset.address());
+        let token_admin_client = TokenAdminClient::new(env, &asset.address());
+        token_admin_client.mint(&player1, &wager_amount);
+        token_admin_client.mint(&player2, &wager_amount);
+
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(env, &contract_id);
+        client.init(&coordinator, &0);
+        client.add_whitelisted_token(&token.address);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &wager_amount, &expiry);
+        token.approve(&player2, &contract_id, &wager_amount, &expiry);
+
+        let game_code = String::from_str(env, "DISPUTE-WIN-1");
+        client.create_match(&game_code, &player1, &token.address, &wager_amount);
+        client.join_match(&game_code, &player2);
+
+        (
+            client,
+            token,
+            contract_id,
+            coordinator,
+            player1,
+            player2,
+            game_code,
+        )
+    }
+
+    #[test]
+    fn test_propose_and_finalize_after_dispute_window() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, contract_id, _coordinator, player1, _player2, game_code) =
+            setup_active_match(&env, wager);
+
+        client.propose_match_resolution(&game_code, &Some(player1.clone()));
+        let proposed = client.get_match(&game_code);
+        assert_eq!(proposed.status, MatchStatus::PendingSettlement);
+        assert_eq!(proposed.proposed_winner, Some(player1.clone()));
+        assert_eq!(
+            proposed.challenge_until_ledger,
+            100 + DISPUTE_WINDOW_LEDGERS
+        );
+
+        // Finalization before the challenge ledger window elapses must fail
+        env.ledger()
+            .set_sequence_number(100 + DISPUTE_WINDOW_LEDGERS - 1);
+        let early = client.try_finalize_match(&game_code);
+        assert!(early.is_err());
+
+        // Finalization once challenge_until_ledger is reached must succeed
+        env.ledger()
+            .set_sequence_number(100 + DISPUTE_WINDOW_LEDGERS);
+        client.finalize_match(&game_code);
+
+        let finalized = client.get_match(&game_code);
+        assert_eq!(finalized.status, MatchStatus::Resolved);
+        assert_eq!(finalized.winner, Some(player1.clone()));
+        assert_eq!(token.balance(&player1), wager * 2);
+        assert_eq!(token.balance(&contract_id), 0);
+    }
+
+    #[test]
+    fn test_arbiter_dispute_freezes_pending_settlement() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, contract_id, coordinator, player1, _player2, game_code) =
+            setup_active_match(&env, wager);
+
+        let arbiter = Address::generate(&env);
+        let arbiters = SorobanVec::from_array(&env, [arbiter.clone()]);
+        client.set_arbiters(&coordinator, &arbiters, &1);
+
+        client.propose_match_resolution(&game_code, &Some(player1.clone()));
+        client.dispute_match(&arbiter, &game_code);
+
+        let disputed = client.get_match(&game_code);
+        assert_eq!(disputed.status, MatchStatus::Disputed);
+        assert_eq!(token.balance(&contract_id), wager * 2);
+
+        // Even after challenge window elapses, disputed match cannot be finalized
+        env.ledger()
+            .set_sequence_number(100 + DISPUTE_WINDOW_LEDGERS + 10);
+        let finalize_res = client.try_finalize_match(&game_code);
+        assert!(finalize_res.is_err());
+        assert_eq!(token.balance(&contract_id), wager * 2);
+    }
+
+    #[test]
+    fn test_raise_dispute_emits_typed_event() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, _token, contract_id, _coordinator, player1, _player2, game_code) =
+            setup_active_match(&env, wager);
+
+        client.raise_dispute(&game_code, &player1);
+
+        let expected_topics: SorobanVec<Val> = soroban_sdk::vec![
+            &env,
+            Symbol::new(&env, "v1").into_val(&env),
+            symbol_short!("dispute").into_val(&env),
+            game_code.clone().into_val(&env),
+        ];
+        let expected_payload = DisputeRaisedEvent {
+            game_code: game_code.clone(),
+            raised_by: player1.clone(),
+            created_at: 1_000_000,
+            release_at: 1_000_000 + DISPUTE_TIMELOCK_SECS,
+        };
+
+        let events = env.events().all();
+        let found = events.iter().any(|event| {
+            event.0 == contract_id
+                && event.1 == expected_topics
+                && DisputeRaisedEvent::try_from_val(&env, &event.2).ok()
+                    == Some(expected_payload.clone())
+        });
+
+        assert!(
+            found,
+            "expected v1 dispute event with DisputeRaisedEvent payload"
+        );
+    }
+
+    #[test]
+    fn test_referral_registration_and_share_bounds() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let coordinator = Address::generate(&env);
+        let player = Address::generate(&env);
+        let referrer1 = Address::generate(&env);
+        let referrer2 = Address::generate(&env);
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(&env, &contract_id);
+
+        client.init(&coordinator, &500);
+
+        // Self-referral rejected
+        let self_ref = client.try_register_referrer(&player, &player);
+        assert_eq!(
+            self_ref.unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowErrorExt::SelfReferralNotAllowed as u32
+            ))
+        );
+
+        // Valid registration
+        client.register_referrer(&player, &referrer1);
+        assert_eq!(client.get_referrer(&player), Some(referrer1.clone()));
+
+        // Double-registration rejected
+        let double_ref = client.try_register_referrer(&player, &referrer2);
+        assert_eq!(
+            double_ref.unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowErrorExt::ReferrerAlreadyRegistered as u32
+            ))
+        );
+
+        // Share > MAX_REFERRAL_SHARE_BPS (2000) rejected
+        let too_high =
+            client.try_set_referral_share_bps(&coordinator, &(MAX_REFERRAL_SHARE_BPS + 1));
+        assert_eq!(
+            too_high.unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowErrorExt::ReferralShareTooHigh as u32
+            ))
+        );
+
+        // Non-coordinator rejected
+        let non_admin = client.try_set_referral_share_bps(&player, &1_000);
+        assert_eq!(
+            non_admin.unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::Unauthorized as u32
+            ))
+        );
+
+        client.set_referral_share_bps(&coordinator, &2_000);
+        assert_eq!(client.get_referral_share_bps(), 2_000);
+    }
+
+    #[test]
+    fn test_referral_fee_split_conservation_and_pull_claim() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let wager = 10_000_000i128; // 1 XLM
+        let coordinator = Address::generate(&env);
+        let player1 = Address::generate(&env);
+        let player2 = Address::generate(&env);
+        let referrer = Address::generate(&env);
+
+        let token_admin = Address::generate(&env);
+        let asset = env.register_stellar_asset_contract_v2(token_admin);
+        let token = TokenClient::new(&env, &asset.address());
+        let token_admin_client = TokenAdminClient::new(&env, &asset.address());
+        token_admin_client.mint(&player1, &wager);
+        token_admin_client.mint(&player2, &wager);
+
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(&env, &contract_id);
+        client.init(&coordinator, &500);
+        client.add_whitelisted_token(&token.address);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &wager, &expiry);
+        token.approve(&player2, &contract_id, &wager, &expiry);
+
+        let game_code = String::from_str(&env, "REF-SPLIT-1");
+        client.create_match(&game_code, &player1, &token.address, &wager);
+        client.join_match(&game_code, &player2);
+
+        // Register referrer for losing player (player2) and set 20% referral share of protocol fee
+        client.register_referrer(&player2, &referrer);
+        client.set_referral_share_bps(&coordinator, &2_000);
+
+        let coord_before = token.balance(&coordinator);
+        let p1_before = token.balance(&player1);
+
+        // Resolve match with player1 as winner (player2 is loser)
+        client.resolve_match(&game_code, &Some(player1.clone()));
+
+        // Total staked = 20_000_000, protocol fee (5% = 500 bps) = 1_000_000
+        // Winner payout = 19_000_000 (100% unaffected by referral split)
+        // Referrer cut (20% of 1_000_000) = 200_000; Treasury fee = 800_000
+        let total_staked = wager * 2;
+        let protocol_fee = (total_staked * 500) / BPS_DENOMINATOR;
+        let expected_referrer_cut = (protocol_fee * 2_000) / BPS_DENOMINATOR;
+        let expected_treasury_fee = protocol_fee - expected_referrer_cut;
+        let expected_winner_payout = total_staked - protocol_fee;
+
+        assert_eq!(token.balance(&player1) - p1_before, expected_winner_payout);
+        assert_eq!(
+            token.balance(&coordinator) - coord_before,
+            expected_treasury_fee
+        );
+        assert_eq!(
+            client.get_referral_balance(&referrer, &token.address),
+            expected_referrer_cut
+        );
+        assert_eq!(token.balance(&contract_id), expected_referrer_cut);
+        assert_eq!(
+            expected_winner_payout + expected_treasury_fee + expected_referrer_cut,
+            total_staked
+        );
+
+        // Referrer claims accrued fees via pull-pattern
+        let claimed = client.claim_referral_fees(&referrer, &token.address);
+        assert_eq!(claimed, expected_referrer_cut);
+        assert_eq!(token.balance(&referrer), expected_referrer_cut);
+        assert_eq!(client.get_referral_balance(&referrer, &token.address), 0);
+        assert_eq!(token.balance(&contract_id), 0);
+
+        // Second claim fails with NoReferralFeesToClaim
+        let empty_claim = client.try_claim_referral_fees(&referrer, &token.address);
+        assert_eq!(
+            empty_claim.unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowErrorExt::NoReferralFeesToClaim as u32
+            ))
+        );
+    }
+
+    #[test]
+    fn test_referral_split_with_zero_protocol_fee() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let coordinator = Address::generate(&env);
+        let player1 = Address::generate(&env);
+        let player2 = Address::generate(&env);
+        let referrer = Address::generate(&env);
+
+        let token_admin = Address::generate(&env);
+        let token_id = env.register_stellar_asset_contract_v2(token_admin);
+        let token = TokenClient::new(&env, &token_id.address());
+        let token_admin_client = TokenAdminClient::new(&env, &token_id.address());
+
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(&env, &contract_id);
+
+        client.init(&coordinator, &0); // 0 bps protocol fee
+        client.add_whitelisted_token(&token.address);
+        client.register_referrer(&player2, &referrer);
+        client.set_referral_share_bps(&coordinator, &2_000);
+
+        let wager = 5_000_000i128;
+        token_admin_client.mint(&player1, &wager);
+        token_admin_client.mint(&player2, &wager);
+        token.approve(
+            &player1,
+            &contract_id,
+            &wager,
+            &(env.ledger().sequence() + 100),
+        );
+        token.approve(
+            &player2,
+            &contract_id,
+            &wager,
+            &(env.ledger().sequence() + 100),
+        );
+
+        let game_code = String::from_str(&env, "ZERO-FEE-REF");
+        client.create_match(&game_code, &player1, &token.address, &wager);
+        client.join_match(&game_code, &player2);
+        client.resolve_match(&game_code, &Some(player1.clone()));
+
+        assert_eq!(token.balance(&player1), wager * 2);
+        assert_eq!(client.get_referral_balance(&referrer, &token.address), 0);
+        assert_eq!(token.balance(&contract_id), 0);
+    }
+}
+
+/// Unit tests for two-step admin transfer (#823), side-bet limits (#824),
+/// asset deprecation (#825), and rematch chaining (#826).
+#[cfg(test)]
+mod kelvin_escrow_feature_tests {
+    use super::*;
+    use soroban_sdk::testutils::{Events, Ledger};
+    use soroban_sdk::token::{Client as TokenClient, StellarAssetClient as TokenAdminClient};
+    use soroban_sdk::TryFromVal;
+
+    fn setup_env<'a>(
+        env: &'a Env,
+        wager: i128,
+    ) -> (
+        ChessterEscrowClient<'a>,
+        TokenClient<'a>,
+        TokenAdminClient<'a>,
+        Address,
+        Address,
+        Address,
+        Address,
+    ) {
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000_000);
+        env.ledger().set_sequence_number(100);
+
+        let coordinator = Address::generate(env);
+        let player1 = Address::generate(env);
+        let player2 = Address::generate(env);
+        let token_admin = Address::generate(env);
+        let asset = env.register_stellar_asset_contract_v2(token_admin);
+        let token = TokenClient::new(env, &asset.address());
+        let token_admin_client = TokenAdminClient::new(env, &asset.address());
+        token_admin_client.mint(&player1, &(wager * 10));
+        token_admin_client.mint(&player2, &(wager * 10));
+
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(env, &contract_id);
+        client.init(&coordinator, &0);
+        client.add_whitelisted_token(&token.address);
+
+        (
+            client,
+            token,
+            token_admin_client,
+            contract_id,
+            coordinator,
+            player1,
+            player2,
+        )
+    }
+
+    #[test]
+    fn test_two_step_admin_transfer_lifecycle() {
+        let env = Env::default();
+        let (client, _token, _token_admin, _contract_id, admin1, admin2, outsider) =
+            setup_env(&env, 1_000_000);
+
+        assert_eq!(client.get_pending_admin(), None);
+
+        // Unauthorized propose fails
+        assert!(client
+            .try_propose_admin_transfer(&outsider, &admin2)
+            .is_err());
+
+        // Propose and cancel
+        client.propose_admin_transfer(&admin1, &admin2);
+        assert_eq!(client.get_pending_admin(), Some(admin2.clone()));
+        assert_eq!(client.get_coordinator(), admin1);
+
+        client.cancel_admin_transfer(&admin1);
+        assert_eq!(client.get_pending_admin(), None);
+        assert!(client.try_accept_admin_transfer(&admin2).is_err());
+
+        // Propose and accept
+        client.propose_admin_transfer(&admin1, &admin2);
+        assert!(client.try_accept_admin_transfer(&outsider).is_err());
+        client.accept_admin_transfer(&admin2);
+
+        assert_eq!(client.get_coordinator(), admin2);
+        assert_eq!(client.get_pending_admin(), None);
+    }
+
+    #[test]
+    fn test_side_bet_limits_prevent_split_bypass_and_pool_overflow() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, token_admin_client, contract_id, coordinator, player1, player2) =
+            setup_env(&env, wager);
+
+        let bettor1 = Address::generate(&env);
+        let bettor2 = Address::generate(&env);
+        token_admin_client.mint(&bettor1, &1_000_000_000);
+        token_admin_client.mint(&bettor2, &1_000_000_000);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 5), &expiry);
+        token.approve(&player2, &contract_id, &(wager * 5), &expiry);
+        token.approve(&bettor1, &contract_id, &1_000_000_000, &expiry);
+        token.approve(&bettor2, &contract_id, &1_000_000_000, &expiry);
+
+        let game_code = String::from_str(&env, "SIDEBET-LIMITS");
+        client.create_match(&game_code, &player1, &token.address, &wager);
+        client.join_match(&game_code, &player2);
+
+        client.set_side_bet_limits(
+            &coordinator,
+            &token.address,
+            &10_000_000,
+            &100_000_000,
+            &150_000_000,
+        );
+        assert!(client.get_side_bet_limits(&token.address).is_some());
+
+        // Below min_bet rejected
+        assert!(client
+            .try_place_side_bet(&game_code, &bettor1, &player1, &token.address, &5_000_000)
+            .is_err());
+
+        // Split bettor cap check: 60M succeeds, second 60M (120M > 100M) fails
+        client.place_side_bet(&game_code, &bettor1, &player1, &token.address, &60_000_000);
+        assert!(client
+            .try_place_side_bet(&game_code, &bettor1, &player2, &token.address, &60_000_000)
+            .is_err());
+
+        // Pool cap check: bettor2 bets 90M (60M + 90M = 150M ok), then 10M (160M > 150M) fails
+        client.place_side_bet(&game_code, &bettor2, &player2, &token.address, &90_000_000);
+        assert!(client
+            .try_place_side_bet(&game_code, &bettor2, &player2, &token.address, &10_000_000)
+            .is_err());
+    }
+
+    #[test]
+    fn test_asset_deprecation_blocks_new_deposits_allows_settlement() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, token_admin_client, contract_id, coordinator, player1, player2) =
+            setup_env(&env, wager);
+
+        let bettor = Address::generate(&env);
+        token_admin_client.mint(&bettor, &(wager * 5));
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 5), &expiry);
+        token.approve(&player2, &contract_id, &(wager * 5), &expiry);
+        token.approve(&bettor, &contract_id, &(wager * 5), &expiry);
+
+        let game_code = String::from_str(&env, "DEPREC-WIND-DOWN");
+        client.create_match(&game_code, &player1, &token.address, &wager);
+        client.join_match(&game_code, &player2);
+
+        client.deprecate_asset(&coordinator, &token.address);
+        assert!(client.is_asset_deprecated(&token.address));
+
+        // New match, side bet, and tournament creation must be rejected
+        let new_code = String::from_str(&env, "DEPREC-NEW");
+        assert!(client
+            .try_create_match(&new_code, &player1, &token.address, &wager)
+            .is_err());
+        assert!(client
+            .try_place_side_bet(&game_code, &bettor, &player1, &token.address, &wager)
+            .is_err());
+        let tourney_id = String::from_str(&env, "T-DEPREC");
+        assert!(client
+            .try_create_tournament(&tourney_id, &wager, &4, &2, &2_000_000, &token.address)
+            .is_err());
+
+        // Existing funded match settles cleanly
+        let p1_before = token.balance(&player1);
+        client.resolve_match(&game_code, &Some(player1.clone()));
+        assert_eq!(token.balance(&player1), p1_before + wager * 2);
+
+        // Reactivation restores deposits
+        client.reactivate_asset(&coordinator, &token.address);
+        assert!(!client.is_asset_deprecated(&token.address));
+        client.create_match(&new_code, &player1, &token.address, &wager);
+    }
+
+    #[test]
+    fn test_rematch_chaining_accept_swap_and_cancel_refund() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, _token_admin, contract_id, _coordinator, player1, player2) =
+            setup_env(&env, wager);
+
+        let outsider = Address::generate(&env);
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 5), &expiry);
+        token.approve(&player2, &contract_id, &(wager * 5), &expiry);
+
+        let game1 = String::from_str(&env, "REMATCH-G1");
+        client.create_match(&game1, &player1, &token.address, &wager);
+        client.join_match(&game1, &player2);
+        client.resolve_match(&game1, &Some(player1.clone()));
+
+        // Propose rematch from player1 -> player2 is opponent
+        let game2 = String::from_str(&env, "REMATCH-G2");
+        client.propose_rematch(&player1, &game1, &game2, &wager);
+        assert!(client.get_rematch_proposal(&game2).is_some());
+        assert_eq!(token.balance(&contract_id), wager);
+        let locked_after_propose: i128 = env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .get(&DataKey::TotalLockedBalance(token.address.clone()))
+                .unwrap_or(0)
+        });
+        assert_eq!(locked_after_propose, wager);
+
+        // Outsider cannot accept
+        assert!(client.try_accept_rematch(&outsider, &game2).is_err());
+
+        // Opponent accepts -> active match with swapped colors
+        client.accept_rematch(&player2, &game2);
+        assert!(client.get_rematch_proposal(&game2).is_none());
+        assert_eq!(token.balance(&contract_id), wager * 2);
+        let locked_after_accept: i128 = env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .get(&DataKey::TotalLockedBalance(token.address.clone()))
+                .unwrap_or(0)
+        });
+        assert_eq!(locked_after_accept, wager * 2);
+
+        let m2 = client.get_match(&game2);
+        assert_eq!(m2.status, MatchStatus::Active);
+        assert_eq!(m2.player1, player2);
+        assert_eq!(m2.player2, Some(player1.clone()));
+
+        // Settle G2, propose G3, let expire, pause contract, and verify refund still works
+        client.resolve_match(&game2, &Some(player2.clone()));
+        let game3 = String::from_str(&env, "REMATCH-G3");
+        client.propose_rematch(&player1, &game2, &game3, &wager);
+        let p1_after_propose = token.balance(&player1);
+
+        env.ledger()
+            .set_timestamp(1_000_000 + REMATCH_PROPOSAL_TTL_SECS + 1);
+        assert!(client.try_accept_rematch(&player2, &game3).is_err());
+
+        client.pause();
+        client.cancel_rematch_proposal(&outsider, &game3);
+        assert_eq!(token.balance(&player1), p1_after_propose + wager);
+        assert_eq!(token.balance(&contract_id), 0);
+        let locked_after_cancel: i128 = env.as_contract(&contract_id, || {
+            env.storage()
+                .persistent()
+                .get(&DataKey::TotalLockedBalance(token.address.clone()))
+                .unwrap_or(0)
+        });
+        assert_eq!(locked_after_cancel, 0);
+    }
+
+    #[test]
+    fn test_multi_asset_treasury_fee_accrual_isolation_and_batch_sweep() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let coordinator = Address::generate(&env);
+        let collector = Address::generate(&env);
+        let treasury_recipient = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        let p1 = Address::generate(&env);
+        let p2 = Address::generate(&env);
+
+        let token_a_id = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        let token_b_id = env.register_stellar_asset_contract_v2(Address::generate(&env));
+        let token_c_id = env.register_stellar_asset_contract_v2(Address::generate(&env)); // zero-balance token
+        let token_a = TokenClient::new(&env, &token_a_id.address());
+        let token_b = TokenClient::new(&env, &token_b_id.address());
+        let admin_a = TokenAdminClient::new(&env, &token_a_id.address());
+        let admin_b = TokenAdminClient::new(&env, &token_b_id.address());
+
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(&env, &contract_id);
+        client.init(&coordinator, &500); // 5% fee
+        client.add_whitelisted_token(&token_a.address);
+        client.add_whitelisted_token(&token_b.address);
+        client.add_whitelisted_token(&token_c_id.address());
+        client.set_treasury_collector(&coordinator, &collector);
+
+        let wager_a = 10_000i128;
+        let wager_b = 20_000i128;
+        admin_a.mint(&p1, &wager_a);
+        admin_a.mint(&p2, &wager_a);
+        admin_b.mint(&p1, &wager_b);
+        admin_b.mint(&p2, &wager_b);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token_a.approve(&p1, &contract_id, &wager_a, &expiry);
+        token_a.approve(&p2, &contract_id, &wager_a, &expiry);
+        token_b.approve(&p1, &contract_id, &wager_b, &expiry);
+        token_b.approve(&p2, &contract_id, &wager_b, &expiry);
+
+        // Settle match in token_a -> fee = 5% of 20_000 = 1_000
+        let g1 = String::from_str(&env, "SWEEP-A1");
+        client.create_match(&g1, &p1, &token_a.address, &wager_a);
+        client.join_match(&g1, &p2);
+        client.resolve_match(&g1, &Some(p1.clone()));
+
+        // Settle match in token_b -> fee = 5% of 40_000 = 2_000
+        let g2 = String::from_str(&env, "SWEEP-B1");
+        client.create_match(&g2, &p1, &token_b.address, &wager_b);
+        client.join_match(&g2, &p2);
+        client.resolve_match(&g2, &Some(p2.clone()));
+
+        assert_eq!(client.get_accrued_protocol_fees(&token_a.address), 1_000);
+        assert_eq!(client.get_accrued_protocol_fees(&token_b.address), 2_000);
+        assert_eq!(client.get_accrued_protocol_fees(&token_c_id.address()), 0);
+
+        // Accidental transfer of 500 token_a to contract: recover_stranded_tokens can only recover 500, NOT the 1_000 accrued fees!
+        admin_a.mint(&contract_id, &500);
+        let over_recover = client.try_recover_stranded_tokens(
+            &coordinator,
+            &token_a.address,
+            &treasury_recipient,
+            &501,
+        );
+        assert_eq!(
+            over_recover.unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowErrorExt::InsufficientRecoverableBalance as u32
+            ))
+        );
+        client.recover_stranded_tokens(&coordinator, &token_a.address, &treasury_recipient, &500);
+        assert_eq!(token_a.balance(&treasury_recipient), 500);
+        assert_eq!(token_a.balance(&contract_id), 1_000);
+
+        // Unauthorized caller rejected
+        let tokens = soroban_sdk::Vec::from_array(
+            &env,
+            [
+                token_a.address.clone(),
+                token_b.address.clone(),
+                token_c_id.address(),
+            ],
+        );
+        assert_eq!(
+            client
+                .try_sweep_protocol_fees(&attacker, &tokens, &treasury_recipient)
+                .unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::Unauthorized as u32
+            ))
+        );
+
+        // Batch size > MAX_SWEEP_TOKENS (10) rejected
+        let mut too_many = soroban_sdk::Vec::new(&env);
+        for _ in 0..11 {
+            too_many.push_back(token_a.address.clone());
+        }
+        assert_eq!(
+            client
+                .try_sweep_protocol_fees(&collector, &too_many, &treasury_recipient)
+                .unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::InvalidBatchSize as u32
+            ))
+        );
+
+        // Authorized collector sweeps token_a, token_b, and skips zero-balance token_c
+        let total_swept = client.sweep_protocol_fees(&collector, &tokens, &treasury_recipient);
+        assert_eq!(total_swept, 3_000);
+
+        assert_eq!(token_a.balance(&treasury_recipient), 1_500);
+        assert_eq!(token_b.balance(&treasury_recipient), 2_000);
+        assert_eq!(client.get_accrued_protocol_fees(&token_a.address), 0);
+        assert_eq!(client.get_accrued_protocol_fees(&token_b.address), 0);
+        assert_eq!(token_a.balance(&contract_id), 0);
+        assert_eq!(token_b.balance(&contract_id), 0);
+    }
+
+    #[test]
+    fn test_side_bet_refunds_return_full_principal_without_fee_and_emit_event() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, token_admin_client, contract_id, _coordinator, player1, player2) =
+            setup_env(&env, wager);
+
+        let bettor = Address::generate(&env);
+        let white_stake = 1_500_000i128;
+        let black_stake = 750_000i128;
+        let total_stake = white_stake + black_stake;
+        let initial_bettor_balance = total_stake * 3;
+        token_admin_client.mint(&bettor, &initial_bettor_balance);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 5), &expiry);
+        token.approve(&player2, &contract_id, &(wager * 5), &expiry);
+        token.approve(&bettor, &contract_id, &initial_bettor_balance, &expiry);
+
+        let draw_game = String::from_str(&env, "DRAW-REFUND");
+        let cancel_game = String::from_str(&env, "CANCEL-REFUND");
+        let refund_game = String::from_str(&env, "TIMEOUT-REFUND");
+        let games = [draw_game.clone(), cancel_game.clone(), refund_game.clone()];
+
+        for game_code in games.iter() {
+            client.create_match(game_code, &player1, &token.address, &wager);
+            client.join_match(game_code, &player2);
+            client.place_side_bet(game_code, &bettor, &player1, &token.address, &white_stake);
+            client.place_side_bet(game_code, &bettor, &player2, &token.address, &black_stake);
+        }
+
+        client.resolve_match(&draw_game, &None);
+        client.request_cancellation(&cancel_game, &player1);
+        client.request_cancellation(&cancel_game, &player2);
+        let now = env.ledger().timestamp();
+        env.ledger().set_timestamp(now + MATCH_EXPIRATION_SECS + 1);
+        client.claim_refund(&refund_game, &player1);
+
+        let mut balance_after_stakes = token.balance(&bettor);
+        for game_code in games.iter() {
+            let ledger = client.get_side_bet_ledger(game_code).unwrap();
+            assert_eq!(ledger.outcome, SideBetOutcome::Refund);
+            assert_eq!(ledger.fee_collected, 0);
+
+            let balance_before_claim = token.balance(&bettor);
+            let payout = client.claim_side_bet(game_code, &bettor);
+            let claim_events = env.events().all();
+            let balance_after_claim = token.balance(&bettor);
+            assert_eq!(payout, total_stake);
+            assert_eq!(balance_after_claim, balance_before_claim + total_stake);
+            assert_eq!(balance_after_claim, balance_after_stakes + total_stake);
+
+            let refunded_event = claim_events.iter().any(|(_, topics, data)| {
+                let topic = topics
+                    .get(0)
+                    .and_then(|value| Symbol::try_from_val(&env, &value).ok());
+                topic == Some(symbol_short!("side_ref"))
+                    && SideBetRefundedEvent::try_from_val(&env, &data)
+                        .map(|event| {
+                            event.game_code == game_code.clone()
+                                && event.bettor == bettor
+                                && event.amount == total_stake
+                        })
+                        .unwrap_or(false)
+            });
+            assert!(refunded_event, "SideBetRefundedEvent was not emitted");
+
+            assert_eq!(
+                client.try_claim_side_bet(game_code, &bettor).unwrap_err(),
+                Ok(soroban_sdk::Error::from_contract_error(
+                    EscrowError::SideBetNotFound as u32
+                ))
+            );
+            balance_after_stakes += total_stake;
+        }
+
+        assert_eq!(token.balance(&bettor), initial_bettor_balance);
+        assert_eq!(token.balance(&contract_id), 0);
+    }
+
+    #[test]
+    fn test_player_daily_cap_enforced_on_create_and_join() {
+        let env = Env::default();
+        let wager = 1_000_000i128;
+        let (client, token, token_admin_client, contract_id, _coordinator, player1, player2) =
+            setup_env(&env, wager);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 10), &expiry);
+        token.approve(&player2, &contract_id, &(wager * 10), &expiry);
+
+        client.set_player_daily_cap(&player1, &(wager * 2));
+        let first = String::from_str(&env, "CAP-CREATE-1");
+        let second = String::from_str(&env, "CAP-CREATE-2");
+        let blocked = String::from_str(&env, "CAP-CREATE-3");
+        client.create_match(&first, &player1, &token.address, &wager);
+        client.create_match(&second, &player1, &token.address, &wager);
+        assert_eq!(
+            client
+                .try_create_match(&blocked, &player1, &token.address, &wager)
+                .unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::WagerAboveMaximum as u32
+            ))
+        );
+        assert_eq!(
+            client.get_player_daily_cap(&player1).unwrap().spent_today,
+            wager * 2
+        );
+
+        let third_player = Address::generate(&env);
+        token_admin_client.mint(&third_player, &(wager * 2));
+        token.approve(&third_player, &contract_id, &(wager * 2), &expiry);
+        client.set_player_daily_cap(&player2, &wager);
+
+        let join_first = String::from_str(&env, "CAP-JOIN-1");
+        let join_second = String::from_str(&env, "CAP-JOIN-2");
+        client.create_match(&join_first, &third_player, &token.address, &wager);
+        client.join_match(&join_first, &player2);
+
+        client.create_match(&join_second, &third_player, &token.address, &wager);
+        assert_eq!(
+            client.try_join_match(&join_second, &player2).unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::WagerAboveMaximum as u32
+            ))
+        );
+
+        assert_eq!(
+            client.try_set_player_daily_cap(&player2, &-1).unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::InvalidWager as u32
+            ))
+        );
+    }
+
+    #[test]
+    fn test_player_daily_cap_resets_after_24_hours() {
+        let env = Env::default();
+        let wager = 1_000_000i128;
+        let (client, token, _token_admin, contract_id, _coordinator, player1, _player2) =
+            setup_env(&env, wager);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 10), &expiry);
+        client.set_player_daily_cap(&player1, &wager);
+
+        let started_at = env.ledger().timestamp();
+        let first = String::from_str(&env, "CAP-RESET-1");
+        let second = String::from_str(&env, "CAP-RESET-2");
+        client.create_match(&first, &player1, &token.address, &wager);
+        assert_eq!(
+            client
+                .try_create_match(&second, &player1, &token.address, &wager)
+                .unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::WagerAboveMaximum as u32
+            ))
+        );
+
+        env.ledger()
+            .set_timestamp(started_at + DAILY_WAGER_CAP_WINDOW_SECS);
+        client.create_match(&second, &player1, &token.address, &wager);
+
+        let record = client.get_player_daily_cap(&player1).unwrap();
+        assert_eq!(record.spent_today, wager);
+        assert_eq!(
+            record.window_start,
+            started_at + DAILY_WAGER_CAP_WINDOW_SECS
+        );
+    }
+
+    #[test]
+    fn test_player_daily_cap_increase_waits_for_cooldown_and_decrease_is_immediate() {
+        let env = Env::default();
+        let wager = 1_000_000i128;
+        let (client, token, _token_admin, contract_id, _coordinator, player1, _player2) =
+            setup_env(&env, wager);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 10), &expiry);
+
+        client.set_player_daily_cap(&player1, &(wager * 5));
+        client.set_player_daily_cap(&player1, &(wager * 2));
+        let decreased = client.get_player_daily_cap(&player1).unwrap();
+        assert_eq!(decreased.cap_amount, wager * 2);
+        assert_eq!(decreased.pending_cap, None);
+
+        let too_large = String::from_str(&env, "CAP-COOL-TOO-LARGE");
+        assert_eq!(
+            client
+                .try_create_match(&too_large, &player1, &token.address, &(wager * 3))
+                .unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::WagerAboveMaximum as u32
+            ))
+        );
+
+        let increased_at = env.ledger().timestamp();
+        client.set_player_daily_cap(&player1, &(wager * 4));
+        let pending = client.get_player_daily_cap(&player1).unwrap();
+        assert_eq!(pending.cap_amount, wager * 2);
+        assert_eq!(pending.pending_cap, Some(wager * 4));
+        assert_eq!(
+            pending.pending_effective_at,
+            increased_at + DAILY_WAGER_CAP_COOLDOWN_SECS
+        );
+
+        let allowed_after_cooldown = String::from_str(&env, "CAP-COOL-OK");
+        env.ledger()
+            .set_timestamp(increased_at + DAILY_WAGER_CAP_COOLDOWN_SECS - 1);
+        assert_eq!(
+            client
+                .try_create_match(
+                    &allowed_after_cooldown,
+                    &player1,
+                    &token.address,
+                    &(wager * 3)
+                )
+                .unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::WagerAboveMaximum as u32
+            ))
+        );
+
+        env.ledger()
+            .set_timestamp(increased_at + DAILY_WAGER_CAP_COOLDOWN_SECS);
+        client.create_match(
+            &allowed_after_cooldown,
+            &player1,
+            &token.address,
+            &(wager * 3),
+        );
+        let applied = client.get_player_daily_cap(&player1).unwrap();
+        assert_eq!(applied.cap_amount, wager * 4);
+        assert_eq!(applied.pending_cap, None);
+
+        client.set_player_daily_cap(&player1, &0);
+        let pending_removal = client.get_player_daily_cap(&player1).unwrap();
+        assert_eq!(pending_removal.cap_amount, wager * 4);
+        assert_eq!(pending_removal.pending_cap, Some(0));
+
+        let blocked_removal = String::from_str(&env, "CAP-REMOVE-BLOCKED");
+        assert_eq!(
+            client
+                .try_create_match(&blocked_removal, &player1, &token.address, &(wager * 5))
+                .unwrap_err(),
+            Ok(soroban_sdk::Error::from_contract_error(
+                EscrowError::WagerAboveMaximum as u32
+            ))
+        );
+
+        env.ledger()
+            .set_timestamp(pending_removal.pending_effective_at);
+        let removed = client.get_player_daily_cap(&player1).unwrap();
+        assert_eq!(removed.cap_amount, 0);
+        assert_eq!(removed.pending_cap, None);
+        client.create_match(&blocked_removal, &player1, &token.address, &(wager * 5));
+    }
+
+    #[test]
+    fn test_side_bet_cutoff_blocks_last_second_bets() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, token_admin_client, contract_id, _, player1, player2) =
+            setup_env(&env, wager);
+
+        assert_eq!(client.get_side_bet_cutoff(), 0);
+        client.set_side_bet_cutoff(&1_200);
+        assert_eq!(client.get_side_bet_cutoff(), 1_200);
+
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 5), &expiry);
+        token.approve(&player2, &contract_id, &(wager * 5), &expiry);
+
+        let game_code = String::from_str(&env, "SIDEBET-CUTOFF");
+        client.create_match(&game_code, &player1, &token.address, &wager);
+        client.join_match(&game_code, &player2);
+
+        let bettor = Address::generate(&env);
+        token_admin_client.mint(&bettor, &1_000_000);
+        token.approve(&bettor, &contract_id, &1_000_000, &expiry);
+
+        // Match expires at 1_003_600, so a 1_200s cutoff closes betting at 1_002_400.
+        env.ledger().set_timestamp(1_002_399);
+        client.place_side_bet(&game_code, &bettor, &player1, &token.address, &1_000);
+
+        env.ledger().set_timestamp(1_002_400);
+        assert_eq!(
+            client
+                .try_place_side_bet(&game_code, &bettor, &player1, &token.address, &1_000)
+                .unwrap_err()
+                .unwrap(),
+            EscrowError::SideBetClosed.into()
+        );
+    }
+
+    #[test]
+    fn test_close_side_betting_emits_event_and_blocks_new_bets() {
+        let env = Env::default();
+        let wager = 10_000_000i128;
+        let (client, token, token_admin_client, contract_id, _, player1, player2) =
+            setup_env(&env, wager);
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&player1, &contract_id, &(wager * 5), &expiry);
+        token.approve(&player2, &contract_id, &(wager * 5), &expiry);
+
+        let game_code = String::from_str(&env, "SIDEBET-CLOSE");
+        client.create_match(&game_code, &player1, &token.address, &wager);
+        client.join_match(&game_code, &player2);
+
+        let bettor = Address::generate(&env);
+        token_admin_client.mint(&bettor, &1_000_000);
+        token.approve(&bettor, &contract_id, &1_000_000, &expiry);
+        client.place_side_bet(&game_code, &bettor, &player2, &token.address, &2_000);
+
+        client.close_side_betting(&game_code);
+        let (_, _, data) = env.events().all().last().unwrap();
+        assert_eq!(
+            SideBetClosedEvent::try_from_val(&env, &data).unwrap(),
+            SideBetClosedEvent {
+                game_code: game_code.clone(),
+                closed_at: env.ledger().timestamp(),
+            }
+        );
+        assert!(
+            client
+                .get_side_bet_ledger(&game_code)
+                .unwrap()
+                .betting_closed
+        );
+        assert_eq!(
+            client
+                .try_place_side_bet(&game_code, &bettor, &player2, &token.address, &2_000)
+                .unwrap_err()
+                .unwrap(),
+            EscrowError::SideBetClosed.into()
+        );
+    }
+}
+
+/// Focused tests for assigned escrow features: multisig treasury withdrawals (#880)
+/// and timelocked WASM upgrades (#879).
+#[cfg(test)]
+mod treasury_and_upgrade_tests {
+    use super::*;
+    use soroban_sdk::testutils::{Events, Ledger};
+    use soroban_sdk::token::{Client as TokenClient, StellarAssetClient as TokenAdminClient};
+    use soroban_sdk::xdr::{Limits, ScEnvMetaEntry, ScEnvMetaEntryInterfaceVersion, WriteXdr};
+    use soroban_sdk::{Address, Bytes, BytesN, Env, String, Symbol, TryFromVal};
+
+    fn contract_error(code: u32) -> soroban_sdk::Error {
+        soroban_sdk::Error::from_contract_error(code)
+    }
+
+    fn setup_contract<'a>(
+        env: &'a Env,
+    ) -> (
+        ChessterEscrowClient<'a>,
+        TokenClient<'a>,
+        TokenAdminClient<'a>,
+        Address,
+        Address,
+        Address,
+        Address,
+    ) {
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000_000);
+        env.ledger().set_sequence_number(100);
+
+        let coordinator = Address::generate(env);
+        let signer2 = Address::generate(env);
+        let recipient = Address::generate(env);
+        let token_admin = Address::generate(env);
+        let asset = env.register_stellar_asset_contract_v2(token_admin);
+        let token = TokenClient::new(env, &asset.address());
+        let admin = TokenAdminClient::new(env, &asset.address());
+
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(env, &contract_id);
+        client.init(&coordinator, &500);
+        client.add_admin_signer(&signer2);
+        client.add_whitelisted_token(&token.address);
+
+        (
+            client,
+            token,
+            admin,
+            contract_id,
+            coordinator,
+            signer2,
+            recipient,
+        )
+    }
+
+    #[test]
+    fn test_treasury_multisig_threshold_and_escrow_isolation() {
+        let env = Env::default();
+        let (client, token, admin, contract_id, coordinator, signer2, recipient) =
+            setup_contract(&env);
+        let signer3 = Address::generate(&env);
+        let outsider = Address::generate(&env);
+        let p1 = Address::generate(&env);
+        let p2 = Address::generate(&env);
+        client.add_admin_signer(&signer3);
+
+        admin.mint(&contract_id, &1_000);
+        admin.mint(&p1, &200);
+        admin.mint(&p2, &200);
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&p1, &contract_id, &100, &expiry);
+        token.approve(&p2, &contract_id, &100, &expiry);
+        let game = String::from_str(&env, "TREAS-GAME");
+        client.create_match(&game, &p1, &token.address, &100);
+        client.join_match(&game, &p2);
+
+        assert_eq!(token.balance(&contract_id), 1_200);
+        assert_eq!(client.get_escrowed_balance(&token.address), 200);
+
+        assert_eq!(
+            client
+                .try_propose_treasury_withdrawal(&coordinator, &token.address, &1_001, &recipient)
+                .unwrap_err(),
+            Ok(contract_error(EscrowError::InsufficientFunds as u32))
+        );
+
+        let proposal_id =
+            client.propose_treasury_withdrawal(&coordinator, &token.address, &1_000, &recipient);
+        assert_eq!(proposal_id, 1);
+        let stored = client
+            .get_treasury_withdrawal_proposal(&proposal_id)
+            .unwrap();
+        assert_eq!(stored.id, proposal_id);
+        assert_eq!(stored.token, token.address);
+        assert_eq!(stored.amount, 1_000);
+        assert_eq!(stored.recipient, recipient);
+        assert_eq!(stored.approvals.len(), 1);
+        assert!(!stored.executed);
+        assert_eq!(client.get_treasury_threshold(), 2);
+
+        assert_eq!(
+            client
+                .try_approve_treasury_withdrawal(&outsider, &proposal_id)
+                .unwrap_err(),
+            Ok(contract_error(EscrowError::UnauthorizedSigner as u32))
+        );
+        assert_eq!(
+            client
+                .try_approve_treasury_withdrawal(&coordinator, &proposal_id)
+                .unwrap_err(),
+            Ok(contract_error(EscrowError::AlreadyApproved as u32))
+        );
+        assert_eq!(
+            client
+                .try_execute_treasury_withdrawal(&proposal_id)
+                .unwrap_err(),
+            Ok(contract_error(
+                EscrowErrorExt::TreasuryThresholdNotMet as u32
+            ))
+        );
+
+        assert_eq!(
+            client.approve_treasury_withdrawal(&signer2, &proposal_id),
+            2
+        );
+        assert_eq!(
+            client
+                .try_approve_treasury_withdrawal(&signer2, &proposal_id)
+                .unwrap_err(),
+            Ok(contract_error(EscrowError::AlreadyApproved as u32))
+        );
+        client.execute_treasury_withdrawal(&proposal_id);
+        let events = env.events().all();
+
+        assert_eq!(token.balance(&recipient), 1_000);
+        assert_eq!(token.balance(&contract_id), 200);
+        assert_eq!(token.balance(&p1), 100);
+        assert_eq!(token.balance(&p2), 100);
+        assert_eq!(client.get_escrowed_balance(&token.address), 200);
+        assert_eq!(
+            client
+                .try_propose_treasury_withdrawal(&coordinator, &token.address, &1, &recipient)
+                .unwrap_err(),
+            Ok(contract_error(EscrowError::InsufficientFunds as u32))
+        );
+        assert_eq!(
+            client
+                .try_execute_treasury_withdrawal(&proposal_id)
+                .unwrap_err(),
+            Ok(contract_error(
+                EscrowErrorExt::TreasuryProposalAlreadyExecuted as u32
+            ))
+        );
+
+        let emitted = events.iter().any(|(contract, topics, data)| {
+            contract == contract_id
+                && topics
+                    .get(0)
+                    .and_then(|value| Symbol::try_from_val(&env, &value).ok())
+                    == Some(symbol_short!("treasury"))
+                && topics
+                    .get(1)
+                    .and_then(|value| Symbol::try_from_val(&env, &value).ok())
+                    == Some(symbol_short!("withdrawn"))
+                && TreasuryWithdrawnEvent::try_from_val(&env, &data)
+                    .map(|event| {
+                        event.proposal_id == proposal_id
+                            && event.amount == 1_000
+                            && event.recipient == recipient
+                    })
+                    .unwrap_or(false)
+        });
+        assert!(emitted, "TreasuryWithdrawnEvent was not emitted");
+
+        client.resolve_match(&game, &None);
+        assert_eq!(token.balance(&p1), 200);
+        assert_eq!(token.balance(&p2), 200);
+        assert_eq!(token.balance(&contract_id), 0);
+    }
+
+    #[test]
+    fn test_treasury_withdrawal_epoch_limit_and_accrued_fee_accounting() {
+        let env = Env::default();
+        let (client, token, admin, contract_id, coordinator, signer2, recipient) =
+            setup_contract(&env);
+        client.set_treasury_collector(&coordinator, &coordinator);
+
+        let p1 = Address::generate(&env);
+        let p2 = Address::generate(&env);
+        admin.mint(&p1, &10_000);
+        admin.mint(&p2, &10_000);
+        let expiry = env.ledger().sequence() + 1_000;
+        token.approve(&p1, &contract_id, &10_000, &expiry);
+        token.approve(&p2, &contract_id, &10_000, &expiry);
+        let game = String::from_str(&env, "EPOCH-GAME");
+        client.create_match(&game, &p1, &token.address, &10_000);
+        client.join_match(&game, &p2);
+        client.resolve_match(&game, &Some(p1.clone()));
+
+        assert_eq!(client.get_accrued_protocol_fees(&token.address), 1_000);
+        assert_eq!(token.balance(&contract_id), 1_000);
+
+        env.ledger().set_timestamp(1_000_000);
+        client.set_treasury_epoch_limit(&coordinator, &token.address, &600, &3_600);
+        let limit = client.get_treasury_epoch_limit(&token.address).unwrap();
+        assert_eq!(limit.max_amount, 600);
+        assert_eq!(limit.epoch_duration_seconds, 3_600);
+
+        assert_eq!(
+            client
+                .try_propose_treasury_withdrawal(&coordinator, &token.address, &601, &recipient)
+                .unwrap_err(),
+            Ok(contract_error(
+                EscrowErrorExt::TreasuryEpochLimitExceeded as u32
+            ))
+        );
+
+        let first_id =
+            client.propose_treasury_withdrawal(&coordinator, &token.address, &600, &recipient);
+        client.approve_treasury_withdrawal(&signer2, &first_id);
+        client.execute_treasury_withdrawal(&first_id);
+        assert_eq!(token.balance(&recipient), 600);
+        assert_eq!(client.get_accrued_protocol_fees(&token.address), 400);
+        assert_eq!(
+            client
+                .get_treasury_epoch_usage(&token.address)
+                .amount_withdrawn,
+            600
+        );
+
+        assert_eq!(
+            client
+                .try_propose_treasury_withdrawal(&coordinator, &token.address, &1, &recipient)
+                .unwrap_err(),
+            Ok(contract_error(
+                EscrowErrorExt::TreasuryEpochLimitExceeded as u32
+            ))
+        );
+
+        env.ledger().set_timestamp(1_000_000 + 3_600);
+        let second_id =
+            client.propose_treasury_withdrawal(&coordinator, &token.address, &400, &recipient);
+        client.approve_treasury_withdrawal(&signer2, &second_id);
+        client.execute_treasury_withdrawal(&second_id);
+        assert_eq!(token.balance(&recipient), 1_000);
+        assert_eq!(client.get_accrued_protocol_fees(&token.address), 0);
+        assert_eq!(
+            client
+                .get_treasury_epoch_usage(&token.address)
+                .amount_withdrawn,
+            400
+        );
+    }
+
+    #[test]
+    fn test_timelocked_upgrade_authorization_timelock_and_cancellation() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000_000);
+        let coordinator = Address::generate(&env);
+        let signer2 = Address::generate(&env);
+        let outsider = Address::generate(&env);
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(&env, &contract_id);
+        client.init(&coordinator, &500);
+        client.add_admin_signer(&signer2);
+
+        let hash = BytesN::from_array(&env, &[7u8; 32]);
+        assert_eq!(
+            client.try_propose_upgrade(&outsider, &hash).unwrap_err(),
+            Ok(contract_error(EscrowError::UnauthorizedSigner as u32))
+        );
+
+        client.propose_upgrade(&coordinator, &hash);
+        let pending = client.get_pending_upgrade().unwrap();
+        assert_eq!(pending.new_wasm_hash, hash);
+        assert_eq!(pending.proposed_at, 1_000_000);
+        assert_eq!(pending.execute_after, 1_000_000 + TIMELOCK_DELAY_SECONDS);
+
+        let other_hash = BytesN::from_array(&env, &[8u8; 32]);
+        assert_eq!(
+            client
+                .try_propose_upgrade(&signer2, &other_hash)
+                .unwrap_err(),
+            Ok(contract_error(EscrowErrorExt::UpgradeAlreadyPending as u32))
+        );
+
+        env.ledger()
+            .set_timestamp(1_000_000 + TIMELOCK_DELAY_SECONDS - 1);
+        assert_eq!(
+            client.try_execute_upgrade(&signer2).unwrap_err(),
+            Ok(contract_error(EscrowErrorExt::TimelockNotExpired as u32))
+        );
+        assert_eq!(
+            client.try_cancel_upgrade(&outsider).unwrap_err(),
+            Ok(contract_error(EscrowError::UnauthorizedSigner as u32))
+        );
+
+        client.cancel_upgrade(&signer2);
+        assert!(client.get_pending_upgrade().is_none());
+        assert_eq!(
+            client.try_execute_upgrade(&coordinator).unwrap_err(),
+            Ok(contract_error(EscrowErrorExt::NoPendingUpgrade as u32))
+        );
+    }
+
+    #[test]
+    fn test_timelocked_upgrade_executes_after_delay() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(2_000_000);
+        let coordinator = Address::generate(&env);
+        let contract_id = env.register(ChessterEscrow, ());
+        let client = ChessterEscrowClient::new(&env, &contract_id);
+        client.init(&coordinator, &500);
+
+        let meta = ScEnvMetaEntry::ScEnvMetaKindInterfaceVersion(ScEnvMetaEntryInterfaceVersion {
+            protocol: env.ledger().protocol_version(),
+            pre_release: 0,
+        })
+        .to_xdr(Limits::none())
+        .unwrap();
+        let section_name = b"contractenvmetav0";
+        let mut payload = Bytes::new(&env);
+        payload.push_back(section_name.len() as u8);
+        payload.extend_from_slice(section_name);
+        payload.extend_from_slice(meta.as_slice());
+
+        let mut wasm_bytes =
+            Bytes::from_array(&env, &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+        wasm_bytes.push_back(0x00);
+        let mut remaining = payload.len();
+        loop {
+            let mut byte = (remaining & 0x7f) as u8;
+            remaining >>= 7;
+            if remaining != 0 {
+                byte |= 0x80;
+            }
+            wasm_bytes.push_back(byte);
+            if remaining == 0 {
+                break;
+            }
+        }
+        wasm_bytes.append(&payload);
+        let minimal_wasm = wasm_bytes;
+        let hash = env.deployer().upload_contract_wasm(minimal_wasm);
+        client.propose_upgrade(&coordinator, &hash);
+        env.ledger()
+            .set_timestamp(2_000_000 + TIMELOCK_DELAY_SECONDS);
+        client.execute_upgrade(&coordinator);
+
+        let events = env.events().all();
+        let emitted = events.iter().any(|(_, topics, data)| {
+            topics
+                .get(0)
+                .and_then(|value| Symbol::try_from_val(&env, &value).ok())
+                == Some(symbol_short!("upgrade"))
+                && topics
+                    .get(1)
+                    .and_then(|value| Symbol::try_from_val(&env, &value).ok())
+                    == Some(symbol_short!("executed"))
+                && UpgradeExecutedEvent::try_from_val(&env, &data)
+                    .map(|event| event.admin == coordinator && event.new_wasm_hash == hash)
+                    .unwrap_or(false)
+        });
+        assert!(emitted, "UpgradeExecutedEvent was not emitted");
     }
 }

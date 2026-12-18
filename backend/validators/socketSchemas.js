@@ -5,6 +5,26 @@ const { z } = require("zod");
  * Strict validation with length caps, type enforcement, and injection prevention.
  */
 
+// Anti-cheat client focus-loss telemetry bounds (Issue #887)
+const MAX_FOCUS_LOSS_EVENTS = 200;
+const MAX_FOCUS_HIDDEN_MS = 300_000;
+const MAX_TELEMETRY_PLY = 1000;
+
+const FocusLossEventSchema = z.object({
+  ply: z.number().int().min(1).max(MAX_TELEMETRY_PLY),
+  hiddenMs: z.number().finite().min(0).max(MAX_FOCUS_HIDDEN_MS),
+  timestamp: z.number().finite().int().min(0),
+});
+
+const FocusTelemetrySchema = z.object({
+  gameId: z.string().min(1).max(100).optional(),
+  gameCode: z.string().min(1).max(100).optional(),
+  playerColor: z.enum(["white", "black"]).optional(),
+  focusLossEvents: z.array(FocusLossEventSchema).max(MAX_FOCUS_LOSS_EVENTS).default([]),
+}).refine((data) => data.gameId || data.gameCode, {
+  message: "Either gameId or gameCode must be provided",
+});
+
 // SAN / UCI move payload
 const MakeMoveSchema = z.object({
   gameId: z.string().min(1).max(100).optional(),
@@ -14,11 +34,31 @@ const MakeMoveSchema = z.object({
   to: z.string().min(2).max(5).optional(),
   promotion: z.enum(["q", "r", "b", "n", "Q", "R", "B", "N"]).optional().nullable(),
   playerColor: z.enum(["white", "black"]).optional(),
+  focusLossEvents: z.array(FocusLossEventSchema).max(MAX_FOCUS_LOSS_EVENTS).optional(),
 }).refine((data) => data.gameId || data.gameCode, {
   message: "Either gameId or gameCode must be provided",
 }).refine((data) => data.move || (data.from && data.to), {
   message: "Either move string or from/to coordinates must be provided",
 });
+
+// Premove square: algebraic ("e4") or engine [row, col] with row 0 = rank 8.
+const PremoveSquareSchema = z.union([
+  z.string().regex(/^[a-h][1-8]$/, "Square must be algebraic, e.g. e4"),
+  z.tuple([z.number().int().min(0).max(7), z.number().int().min(0).max(7)]),
+]);
+
+// Server-authoritative premove registration (Issue #890)
+const RegisterPremoveSchema = z.object({
+  gameCode: z.string().min(1).max(100),
+  from: PremoveSquareSchema,
+  to: PremoveSquareSchema,
+  promotion: z.enum(["q", "r", "b", "n", "Q", "R", "B", "N"]).optional().nullable(),
+}).strict();
+
+// Explicit premove cancellation (Issue #890)
+const CancelPremoveSchema = z.object({
+  gameCode: z.string().min(1).max(100),
+}).strict();
 
 // Chat message payload with 500-character cap
 const SendChatSchema = z.object({
@@ -154,6 +194,14 @@ function validateSocketPayload(schema, handler) {
 
 module.exports = {
   MakeMoveSchema,
+  PremoveSquareSchema,
+  RegisterPremoveSchema,
+  CancelPremoveSchema,
+  FocusLossEventSchema,
+  FocusTelemetrySchema,
+  MAX_FOCUS_LOSS_EVENTS,
+  MAX_FOCUS_HIDDEN_MS,
+  MAX_TELEMETRY_PLY,
   ChatPayload,
   SendChatSchema,
   SpectatorMessageSchema,

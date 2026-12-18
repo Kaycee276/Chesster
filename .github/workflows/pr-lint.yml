@@ -8,6 +8,12 @@ on:
       - synchronize
       - reopened
       - ready_for_review
+  pull_request:
+    branches:
+      - dev
+    paths:
+      - ".github/workflows/**"
+      - ".yamllint.yml"
 
 permissions:
   pull-requests: read
@@ -17,6 +23,7 @@ permissions:
 jobs:
   validate-title:
     name: Validate PR Title (Conventional Commits)
+    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
     steps:
       - name: Validate PR Title Format
@@ -42,3 +49,23 @@ jobs:
             The subject "{subject}" found in the pull request title must not start with an uppercase character.
           wip: true
           validateSingleCommit: true
+
+  workflow-lint:
+    name: Lint GitHub Actions Workflows
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run actionlint
+        uses: raven-actions/actionlint@v2
+        with:
+          files: ".github/workflows/*.yml"
+
+      - name: Run yamllint
+        run: |
+          pip install yamllint
+          yamllint -c .yamllint.yml .github/workflows/

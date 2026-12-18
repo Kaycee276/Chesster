@@ -104,6 +104,10 @@ interface GameStore {
   chatMessages: ChatMessage[];
   unreadCount: number;
   chatOpen: boolean;
+  // Spectator count and list
+  spectatorCount: number;
+  spectatorList: Array<{ address: string; username?: string | null }>;
+  setSpectatorData: (count: number, list?: Array<{ address: string; username?: string | null }>) => void;
   isOpponentMuted: boolean;
   toggleOpponentMute: () => void;
   // Blindfold mode for training calculation skills
@@ -217,6 +221,8 @@ export const useGameStore = create<GameStore>()(
       chatMessages: [],
       unreadCount: 0,
       chatOpen: false,
+      spectatorCount: 0,
+      spectatorList: [],
       isOpponentMuted: false,
       // Network state (Issue #401)
       pingMs: 0,
@@ -246,6 +252,8 @@ export const useGameStore = create<GameStore>()(
         set((s) => ({ isStreamerMode: !s.isStreamerMode })),
       toggleOpponentMute: () =>
         set((s) => ({ isOpponentMuted: !s.isOpponentMuted })),
+      setSpectatorData: (count, list) =>
+        set({ spectatorCount: Math.max(0, count), spectatorList: Array.isArray(list) ? list : [] }),
       toggleHaptics: () =>
         set((s) => ({ isHapticsEnabled: !s.isHapticsEnabled })),
       toggleMoveConfirmation: () =>
@@ -319,6 +327,12 @@ export const useGameStore = create<GameStore>()(
           socketService.onChatMessage((msg) => {
             get().addChatMessage(msg);
           });
+          socketService.onSpectatorCountUpdate?.((event) => {
+            if (typeof event?.count === "number" && event.count >= 0) {
+              const list = Array.isArray(event.list) ? event.list : [];
+              get().setSpectatorData(event.count, list);
+            }
+          });
 
           await get().loadChatHistory();
 
@@ -326,7 +340,9 @@ export const useGameStore = create<GameStore>()(
             startLocalTimer();
           }
         } else {
-          throw new Error(data.error);
+          const error = new Error(data.error || "Failed to join game") as Error & { status?: number };
+          error.status = data.httpStatus;
+          throw error;
         }
       },
 
@@ -376,6 +392,12 @@ export const useGameStore = create<GameStore>()(
           });
           socketService.onChatMessage((msg) => {
             get().addChatMessage(msg);
+          });
+          socketService.onSpectatorCountUpdate?.((event) => {
+            if (typeof event?.count === "number" && event.count >= 0) {
+              const list = Array.isArray(event.list) ? event.list : [];
+              get().setSpectatorData(event.count, list);
+            }
           });
 
           await get().loadChatHistory();
@@ -628,6 +650,7 @@ export const useGameStore = create<GameStore>()(
           socketService.offChatMessage();
           socketService.disconnect();
         }
+        socketService.offSpectatorCountUpdate?.();
         set({
           gameCode: null,
           playerColor: null,
@@ -651,6 +674,8 @@ export const useGameStore = create<GameStore>()(
           unreadCount: 0,
           chatOpen: false,
           isOpponentMuted: false,
+          spectatorCount: 0,
+          spectatorList: [],
         });
       },
 
@@ -826,6 +851,8 @@ export const useSoundEffects = () => {
   const capturedBlack = useGameStore((s) => s.capturedBlack);
   const status = useGameStore((s) => s.status);
   const inCheck = useGameStore((s) => s.inCheck);
+  const playerColor = useGameStore((s) => s.playerColor);
+  const orientation = playerColor === "black" ? "black" : "white";
 
   const prevCapturedRef = useRef(0);
   const prevStatusRef = useRef(status);
@@ -850,11 +877,12 @@ export const useSoundEffects = () => {
       lastMove.piece.toLowerCase() === "k" && Math.abs(lastMove.to[1] - lastMove.from[1]) === 2;
     const isPromotion =
       lastMove.piece.toLowerCase() === "p" && (lastMove.to[0] === 0 || lastMove.to[0] === 7);
+    const toSquare = `${String.fromCharCode(97 + lastMove.to[1])}${8 - lastMove.to[0]}`;
 
-    if (isPromotion) soundService.promote();
-    else if (isCastle) soundService.castle();
-    else if (wasCapture) soundService.capture();
-    else soundService.move();
+    if (isPromotion) soundService.promote(toSquare, orientation);
+    else if (isCastle) soundService.castle(toSquare, orientation);
+    else if (wasCapture) soundService.capture(toSquare, orientation);
+    else soundService.move(toSquare, orientation);
   }, [lastMove]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Check sound — only on transition to in-check

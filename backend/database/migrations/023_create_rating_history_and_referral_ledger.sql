@@ -8,7 +8,9 @@
 CREATE TABLE IF NOT EXISTS player_rating_history (
   id             UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
   wallet_address TEXT         NOT NULL REFERENCES players(wallet_address) ON DELETE CASCADE,
-  game_id        UUID         REFERENCES games(id) ON DELETE SET NULL,
+  -- games is partitioned by created_at since migration 012, so referential
+  -- integrity is enforced at the application layer rather than with a FK.
+  game_id        UUID,
   time_category  TEXT         NOT NULL CHECK (time_category IN ('Bullet', 'Blitz', 'Rapid', 'Classical')),
   old_rating     INT          NOT NULL,
   delta          INT          NOT NULL,
@@ -78,12 +80,14 @@ CREATE INDEX IF NOT EXISTS idx_referral_code
 CREATE TABLE IF NOT EXISTS claimable_commission_ledger (
   id               UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
   referrer_address TEXT         NOT NULL REFERENCES players(wallet_address) ON DELETE CASCADE,
-  source_game_id   UUID         REFERENCES games(id) ON DELETE SET NULL,
+  -- games is partitioned by created_at since migration 012, so referential
+  -- integrity is enforced at the application layer rather than with a FK.
+  source_game_id   UUID,
   amount_lumens    NUMERIC(20,7) NOT NULL CHECK (amount_lumens >= 0),
   status           TEXT          NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'claimed', 'expired')),
   earned_at        TIMESTAMPTZ   NOT NULL DEFAULT NOW(),
   claimed_at       TIMESTAMPTZ,
-  expires_at       TIMESTAMPTZ   GENERATED ALWAYS AS (earned_at + INTERVAL '90 days') STORED
+  expires_at       TIMESTAMPTZ   DEFAULT (NOW() + INTERVAL '90 days')
 );
 
 CREATE INDEX IF NOT EXISTS idx_commission_referrer_pending

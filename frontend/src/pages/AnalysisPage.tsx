@@ -1,18 +1,29 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowLeft, Upload, Hash, X, Loader2, GitBranch, Gauge, FileUp } from "lucide-react";
+import { ArrowLeft, Upload, Hash, X, Loader2, Gauge, FileUp, RotateCw, LayoutGrid } from "lucide-react";
 import MoveNavigator from "../components/MoveNavigator";
 import EvaluationGraph from "../components/EvaluationGraph";
 import PromotionModal from "../components/PromotionModal";
+import BoardEditor from "../components/BoardEditor";
+import VariationMoveList from "../components/VariationMoveList";
 import MoveBadge from "../components/analysis/MoveBadge";
-import AccuracySummaryCard from "../components/analysis/AccuracySummaryCard";
-import { resolveOpening } from "../utils/openingEco";
 import { useToastStore } from "../store/toastStore";
 import { api } from "../api/gameApi";
 import type { MoveRecord } from "../types/game";
 import { useMoveAccuracyAnalysis } from "../hooks/useMoveAccuracyAnalysis";
-import { INITIAL_BOARD, getPossibleMoves, applyMove, squareToAlgebraic } from "../utils/chessUtils";
-import { loadPgn, splitPgnGames, PgnParseError, type ReplayedMove } from "../utils/pgnParser";
+import AccuracySummaryCard from "../components/analysis/AccuracySummaryCard";
+import { resolveOpening } from "../utils/openingEco";
+import {
+  calculateGameAccuracy,
+  estimatePerformanceRating,
+} from "../utils/capsCalculator";
+import {
+  INITIAL_BOARD,
+  getPossibleMoves,
+  squareToAlgebraic,
+  parseFen,
+} from "../utils/chessUtils";
+import { splitPgnGames, PgnParseError, type ReplayedMove } from "../utils/pgnParser";
 import EvaluationBar from "../components/EvaluationBar";
 import AnalysisControlBar from "../components/AnalysisControlBar";
 import {
@@ -21,12 +32,29 @@ import {
   type AnalysisPreferences,
 } from "../utils/analysisPreferences";
 import {
-  toEngineFen,
   formatEvaluation,
   getBestMoveForDisplay,
   type EngineEvaluation,
 } from "../utils/engineEvaluation";
 import { useStockfishEvaluation } from "../hooks/useStockfishEvaluation";
+import {
+  addMove,
+  createRootNode,
+  createTreeFromReplayedMoves,
+  deleteVariation,
+  findChildByUci,
+  findNode,
+  getAncestors,
+  getMainline,
+  getSiblingInfo,
+  parsePgnToTree,
+  promoteVariation,
+  serializeTreeToPgn,
+  toReplayedMoves,
+  updateComment,
+  ROOT_NODE_ID,
+  type VariationTree,
+} from "../utils/variationTree";
 
 const PIECE_SYMBOLS: Record<string, string> = {
   K: "♔",
@@ -89,17 +117,22 @@ function moveRecordToReplayed(m: MoveRecord, index: number): ReplayedMove {
   };
 }
 
-export default function AnalysisPage() {
+interface AnalysisPageProps {
+  initialFen?: string | null;
+  initialGameCode?: string | null;
+}
+
+export default function AnalysisPage({ initialFen = null, initialGameCode = null }: AnalysisPageProps = {}) {
   const navigate = useNavigate();
   const { addToast } = useToastStore();
 
-  const [moves, setMoves] = useState<ReplayedMove[]>([]);
-  const [headers, setHeaders] = useState<Record<string, string>>({});
+  const [tree, setTree] = useState<VariationTree>(() => createRootNode());
+  const [activeNodeId, setActiveNodeId] = useState(ROOT_NODE_ID);
+  const [headers, setHeaders] = useState<Record<string, string>>((): Record<string, string> =>
+    initialFen ? { Event: "Puzzle review" } : {}
+  );
   const [result, setResult] = useState("*");
-  const [currentIndex, setCurrentIndex] = useState(-1); // -1 = starting position
   const [isPlaying, setIsPlaying] = useState(false);
-
-  const [branch, setBranch] = useState<ReplayedMove[] | null>(null);
   const [selectedSquare, setSelectedSquare] = useState<[number, number] | null>(null);
   const [promotionPending, setPromotionPending] = useState<{
     from: [number, number];
@@ -107,8 +140,24 @@ export default function AnalysisPage() {
   } | null>(null);
 
   const [showPgnModal, setShowPgnModal] = useState(false);
+  const [showBoardEditor, setShowBoardEditor] = useState(false);
+  // Custom position loaded from the board editor (#757). When set, it
+  // replaces the standard starting board; imported games clear it.
+  const [customStart, setCustomStart] = useState<{
+    board: string[][];
+    turn: "white" | "black";
+    fen: string;
+  } | null>(() => {
+    if (!initialFen) return null;
+    try {
+      const parsed = parseFen(initialFen);
+      return { board: parsed.board, turn: parsed.turn, fen: initialFen };
+    } catch {
+      return null;
+    }
+  });
   const [pgnInput, setPgnInput] = useState("");
-  const [matchIdInput, setMatchIdInput] = useState("");
+  const [matchIdInput, setMatchIdInput] = useState(initialGameCode ?? "");
   const [loadingMatch, setLoadingMatch] = useState(false);
 
   // ── PGN drag-and-drop upload (#318) ──────────────────────────────
@@ -120,12 +169,33 @@ export default function AnalysisPage() {
   const [loadingFile, setLoadingFile] = useState(false);
   const dragDepth = useRef(0);
 
+  const activeNode = useMemo(
+    () => findNode(tree, activeNodeId) ?? tree,
+    [tree, activeNodeId],
+  );
+  const mainlineNodes = useMemo(() => getMainline(tree), [tree]);
+  const moves = useMemo(() => toReplayedMoves(tree), [tree]);
+  const currentBoard = useMemo(() => {
+    try {
+      return parseFen(activeNode.fen).board;
+    } catch {
+      return INITIAL_BOARD;
+    }
+  }, [activeNode.fen]);
+  const turnToMove: "white" | "black" =
+    activeNode.fen.trim().split(/\s+/)[1] === "b" ? "black" : "white";
+  const currentIndex = useMemo(() => {
+    const index = mainlineNodes.findIndex((node) => node.id === activeNode.id);
+    if (index >= 0) return index;
+    if (activeNode.id === tree.id) return -1;
+    return Math.max(-1, Math.min(mainlineNodes.length - 1, activeNode.ply - 2));
+  }, [activeNode, mainlineNodes, tree.id]);
+
   // ── Move accuracy analysis (#313) ────────────────────────────────────────
   // Evaluates every mainline position with Stockfish and classifies each
   // move by centipawn loss. Branch moves are excluded: they are exploratory.
   const accuracy = useMoveAccuracyAnalysis(moves);
   const classifiedMoves = accuracy.result?.moves;
-
   const opening = useMemo(
     () => resolveOpening(headers, moves.map((m) => m.san)),
     [headers, moves]
@@ -169,67 +239,118 @@ export default function AnalysisPage() {
     );
   };
 
-  const goToMove = (index: number) => {
+  const selectNode = useCallback((nodeId: string) => {
     setIsPlaying(false);
-    setBranch(null);
     setSelectedSquare(null);
-    setCurrentIndex(Math.max(-1, Math.min(moves.length - 1, index)));
-  };
+    setActiveNodeId(nodeId);
+  }, []);
 
-  // ── Keyboard navigation (#251) ─────────────────────────────────────────────
+  const goToMove = useCallback(
+    (index: number) => {
+      const clamped = Math.max(-1, Math.min(mainlineNodes.length - 1, index));
+      const target = clamped < 0 ? tree : mainlineNodes[clamped];
+      if (target) selectNode(target.id);
+    },
+    [mainlineNodes, selectNode, tree],
+  );
+
+  // ── Tree keyboard navigation (#847) ───────────────────────────────────────
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
         target &&
-        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
-      )
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable ||
+          target.getAttribute?.("contenteditable") === "true" ||
+          (typeof target.closest === "function" && Boolean(target.closest('[contenteditable="true"]'))))
+      ) {
         return;
+      }
+
+      const activate = (nodeId: string) => {
+        e.preventDefault();
+        setIsPlaying(false);
+        setSelectedSquare(null);
+        setActiveNodeId(nodeId);
+      };
 
       if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        goToMove(currentIndex - 1);
-      } else if (e.key === "ArrowRight") {
-        e.preventDefault();
-        goToMove(currentIndex + 1);
-      } else if (e.key === "ArrowUp" || e.key === "Home") {
-        e.preventDefault();
-        goToMove(-1);
-      } else if (e.key === "ArrowDown" || e.key === "End") {
-        e.preventDefault();
-        goToMove(moves.length - 1);
+        if (activeNode.parentId) {
+          const parent = findNode(tree, activeNode.parentId);
+          if (parent) activate(parent.id);
+        }
+        return;
+      }
+
+      if (e.key === "ArrowRight") {
+        const next = activeNode.children[0];
+        if (next) activate(next.id);
+        return;
+      }
+
+      if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        const { parent, siblings, index } = getSiblingInfo(tree, activeNode.id);
+        if (parent && siblings.length > 1 && index >= 0) {
+          const delta = e.key === "ArrowUp" ? -1 : 1;
+          const nextIndex = (index + delta + siblings.length) % siblings.length;
+          activate(siblings[nextIndex].id);
+        }
+        return;
+      }
+
+      if (e.key === "Home") {
+        activate(tree.id);
+      } else if (e.key === "End") {
+        const last = mainlineNodes[mainlineNodes.length - 1];
+        if (last) activate(last.id);
       }
     };
+
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [currentIndex, moves.length]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const baseBoard = currentIndex === -1 ? INITIAL_BOARD : moves[currentIndex].boardAfter;
-  const currentBoard =
-    branch && branch.length > 0 ? branch[branch.length - 1].boardAfter : baseBoard;
-
-  const pliesPlayed = currentIndex + 1 + (branch?.length ?? 0);
-  const turnToMove: "white" | "black" = pliesPlayed % 2 === 0 ? "white" : "black";
+  }, [activeNode, mainlineNodes, tree]);
 
   // ── Engine Evaluation & Analysis Settings (#438) ─────────────────────────
   const [analysisPrefs, setAnalysisPrefs] = useState<AnalysisPreferences>(() =>
     loadAnalysisPreferences()
   );
 
-  const currentFen = useMemo(
-    () => toEngineFen(currentBoard, turnToMove),
-    [currentBoard, turnToMove]
-  );
+  const currentFen = activeNode.fen;
+
+  const currentPgn = useMemo(() => {
+    if (mainlineNodes.length === 0) return "";
+    return serializeTreeToPgn(tree, { headers, result });
+  }, [tree, headers, result, mainlineNodes.length]);
 
   const { evaluation: liveEvaluation, variations } = useStockfishEvaluation(currentFen, {
     depth: analysisPrefs.targetDepth,
     multiPv: analysisPrefs.multiPv,
+    threads: analysisPrefs.threads,
+    hashSizeMb: analysisPrefs.hashSizeMb,
     enabled: !analysisPrefs.isPaused,
   });
 
   const handleDepthChange = (depth: number) => {
     setAnalysisPrefs((prev) => {
-      const next = { ...prev, targetDepth: depth };
+      const next = { ...prev, targetDepth: depth, maxDepth: depth };
+      saveAnalysisPreferences(next);
+      return next;
+    });
+  };
+
+  const handleThreadsChange = (threads: number) => {
+    setAnalysisPrefs((prev) => {
+      const next = { ...prev, threads };
+      saveAnalysisPreferences(next);
+      return next;
+    });
+  };
+
+  const handleHashSizeChange = (hashSizeMb: number) => {
+    setAnalysisPrefs((prev) => {
+      const next = { ...prev, hashSizeMb };
       saveAnalysisPreferences(next);
       return next;
     });
@@ -251,6 +372,14 @@ export default function AnalysisPage() {
     });
   };
 
+  const handleToggleLockWhiteBottom = () => {
+    setAnalysisPrefs((prev) => {
+      const next = { ...prev, lockWhiteBottom: !prev.lockWhiteBottom };
+      saveAnalysisPreferences(next);
+      return next;
+    });
+  };
+
   const formattedVariations = variations
     .filter((v): v is EngineEvaluation => Boolean(v && v.pv && v.pv.length > 0))
     .map((v) => ({
@@ -265,21 +394,23 @@ export default function AnalysisPage() {
 
   // ── Branch exploration: play any legal candidate move from here (#251) ────
   const commitBranchMove = (from: [number, number], to: [number, number], promotion?: string) => {
-    const { board: nextBoard, piece, isCapture } = applyMove(currentBoard, from, to, promotion);
-    const move: ReplayedMove = {
-      moveNumber: Math.floor(pliesPlayed / 2) + 1,
-      color: turnToMove,
-      san: `${squareToAlgebraic(from)}-${squareToAlgebraic(to)}${promotion ? `=${promotion.toUpperCase()}` : ""}`,
-      from,
-      to,
-      piece,
-      isCapture,
-      isCheck: false,
-      isCheckmate: false,
-      boardAfter: nextBoard,
-    };
-    setBranch((prev) => [...(prev ?? []), move]);
-    setSelectedSquare(null);
+    const uci = `${squareToAlgebraic(from)}${squareToAlgebraic(to)}${promotion?.toLowerCase() ?? ""}`;
+    const existing = findChildByUci(activeNode, uci);
+    if (existing) {
+      selectNode(existing.id);
+      return;
+    }
+
+    try {
+      const nextTree = addMove(tree, activeNode.id, { from, to, promotion });
+      const updatedParent = findNode(nextTree, activeNode.id) ?? nextTree;
+      const added = findChildByUci(updatedParent, uci);
+      setTree(nextTree);
+      if (added) selectNode(added.id);
+      else setSelectedSquare(null);
+    } catch {
+      setSelectedSquare(null);
+    }
   };
 
   const handlePromote = (piece: string) => {
@@ -324,19 +455,37 @@ export default function AnalysisPage() {
     commitBranchMove(selectedSquare, [row, col]);
   };
 
+  // ── Custom position from the board editor (#757) ────────────────────────
+  const handleApplyPosition = (fen: string) => {
+    try {
+      const parsed = parseFen(fen);
+      setCustomStart({ board: parsed.board, turn: parsed.turn, fen });
+      setTree(createRootNode(fen, { Event: "Custom position" }, "*"));
+      setHeaders({ Event: "Custom position" });
+      setResult("*");
+      setActiveNodeId(ROOT_NODE_ID);
+      setSelectedSquare(null);
+      setShowBoardEditor(false);
+      addToast("Custom position loaded", "success");
+    } catch (err) {
+      addToast(err instanceof Error ? err.message : "Invalid position", "error");
+    }
+  };
+
   // ── PGN import ──────────────────────────────────────────────────────────
   const handleImportPgn = () => {
     try {
-      const parsed = loadPgn(pgnInput);
+      const parsed = parsePgnToTree(pgnInput);
+      const moveCount = getMainline(parsed).length;
+      setTree(parsed);
       setHeaders(parsed.headers);
       setResult(parsed.result);
-      setMoves(parsed.moves);
-      setCurrentIndex(-1);
-      setBranch(null);
+      setActiveNodeId(ROOT_NODE_ID);
       setSelectedSquare(null);
+      setCustomStart(null);
       setShowPgnModal(false);
       setPgnInput("");
-      addToast(`Imported ${parsed.moves.length} moves`, "success");
+      addToast(`Imported ${moveCount} moves`, "success");
     } catch (err) {
       addToast(err instanceof PgnParseError ? err.message : "Failed to parse PGN", "error");
     }
@@ -350,15 +499,16 @@ export default function AnalysisPage() {
   const applyFileGame = useCallback(
     (game: PgnFileGame, keepSelector = false) => {
       try {
-        const parsed = loadPgn(game.pgn);
+        const parsed = parsePgnToTree(game.pgn);
+        const moveCount = getMainline(parsed).length;
+        setTree(parsed);
         setHeaders(parsed.headers);
         setResult(parsed.result);
-        setMoves(parsed.moves);
-        setCurrentIndex(-1);
-        setBranch(null);
+        setActiveNodeId(ROOT_NODE_ID);
         setSelectedSquare(null);
+        setCustomStart(null);
         if (!keepSelector) setFileGames([]);
-        addToast(`Imported ${parsed.moves.length} moves`, "success");
+        addToast(`Imported ${moveCount} moves`, "success");
       } catch (err) {
         addToast(err instanceof PgnParseError ? err.message : "Failed to parse PGN file", "error");
       }
@@ -457,8 +607,8 @@ export default function AnalysisPage() {
   }, [readFileAsGames]);
 
   // ── Match ID loader ─────────────────────────────────────────────────────
-  const handleLoadMatch = async () => {
-    const code = matchIdInput.trim();
+  const loadMatchByCode = useCallback(async (rawCode: string) => {
+    const code = rawCode.trim();
     if (!code) return;
     setLoadingMatch(true);
     try {
@@ -468,41 +618,73 @@ export default function AnalysisPage() {
         addToast("No moves found for that match ID", "error");
         return;
       }
-      setMoves(records.map(moveRecordToReplayed));
+      const matchTree = createTreeFromReplayedMoves(records.map(moveRecordToReplayed), {
+        headers: { Event: `Match ${code}` },
+        result: "*",
+      });
+      setTree(matchTree);
       setHeaders({ Event: `Match ${code}` });
       setResult("*");
-      setCurrentIndex(-1);
-      setBranch(null);
+      setActiveNodeId(ROOT_NODE_ID);
       setSelectedSquare(null);
+      setCustomStart(null);
+      setMatchIdInput(code);
       addToast(`Loaded ${records.length} moves from match ${code}`, "success");
     } catch {
       addToast("Failed to load that match", "error");
     } finally {
       setLoadingMatch(false);
     }
-  };
+  }, [addToast]);
 
-  const moveRows = useMemo(() => {
-    const rows: {
-      num: number;
-      white?: ReplayedMove;
-      black?: ReplayedMove;
-      whiteIndex: number;
-      blackIndex: number;
-    }[] = [];
-    for (let i = 0; i < moves.length; i += 2) {
-      rows.push({
-        num: Math.floor(i / 2) + 1,
-        white: moves[i],
-        black: moves[i + 1],
-        whiteIndex: i,
-        blackIndex: i + 1,
-      });
-    }
-    return rows;
-  }, [moves]);
+  useEffect(() => {
+    if (!initialGameCode) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (active) void loadMatchByCode(initialGameCode);
+    });
+    return () => {
+      active = false;
+    };
+  }, [initialGameCode, loadMatchByCode]);
 
-  const isFlipped = false; // analysis board always shown from white's perspective
+  const mainlineIndexByNodeId = useMemo(
+    () => new Map(mainlineNodes.map((node, index) => [node.id, index])),
+    [mainlineNodes],
+  );
+
+  const handlePromoteVariation = useCallback((nodeId: string) => {
+    setTree((previous) => promoteVariation(previous, nodeId));
+  }, []);
+
+  const handleDeleteVariation = useCallback(
+    (nodeId: string) => {
+      const node = findNode(tree, nodeId);
+      if (!node?.parentId) return;
+      const activeIsInside = getAncestors(tree, activeNodeId).some((ancestor) => ancestor.id === nodeId);
+      setTree((previous) => deleteVariation(previous, nodeId));
+      if (activeNodeId === nodeId || activeIsInside) {
+        setActiveNodeId(node.parentId);
+      }
+    },
+    [tree, activeNodeId],
+  );
+
+  const handleComment = useCallback((nodeId: string, comment: string) => {
+    setTree((previous) => updateComment(previous, nodeId, comment));
+  }, []);
+
+  const [isFlipped, setIsFlipped] = useState(false);
+  const activeOrientation: "white" | "black" = analysisPrefs.lockWhiteBottom
+    ? "white"
+    : isFlipped
+      ? "black"
+      : "white";
+
+  const capsAccuracy = useMemo(() => {
+    if (!accuracy.evaluations || accuracy.evaluations.length <= 1) return null;
+    return calculateGameAccuracy(accuracy.evaluations);
+  }, [accuracy.evaluations]);
 
   return (
     <div className="h-dvh w-dvw overflow-hidden flex flex-col bg-(--bg) p-2 gap-2">
@@ -520,6 +702,14 @@ export default function AnalysisPage() {
             Single games load instantly · collections offer a selector
           </p>
         </div>
+      )}
+
+      {showBoardEditor && (
+        <BoardEditor
+          initialFen={customStart?.fen}
+          onApply={handleApplyPosition}
+          onClose={() => setShowBoardEditor(false)}
+        />
       )}
 
       {showPgnModal && (
@@ -568,11 +758,27 @@ export default function AnalysisPage() {
             </span>
           )}
           <button
+            onClick={() => setShowBoardEditor(true)}
+            title="Set up a custom position"
+            className="flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg bg-(--bg) border border-(--border) hover:border-(--accent-primary)/60 text-xs font-semibold transition-colors shrink-0"
+          >
+            <LayoutGrid size={13} /> <span className="hidden sm:inline">Board Editor</span>
+          </button>
+          <button
             onClick={() => setShowPgnModal(true)}
             title="Paste PGN"
             className="flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg bg-(--bg) border border-(--border) hover:border-(--accent-primary)/60 text-xs font-semibold transition-colors shrink-0"
           >
             <Upload size={13} /> <span className="hidden sm:inline">Paste PGN</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsFlipped((f) => !f)}
+            title="Flip board orientation"
+            aria-label="Flip board orientation"
+            className="flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg bg-(--bg) border border-(--border) hover:border-(--accent-primary)/60 text-xs font-semibold transition-colors shrink-0"
+          >
+            <RotateCw size={13} /> <span className="hidden sm:inline">Flip</span>
           </button>
           <label className="hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-(--bg) border border-(--border) hover:border-(--accent-primary)/60 text-xs font-semibold transition-colors cursor-pointer shrink-0">
             <FileUp size={13} aria-hidden="true" /> Drop/browse PGN
@@ -592,12 +798,12 @@ export default function AnalysisPage() {
             <input
               value={matchIdInput}
               onChange={(e) => setMatchIdInput(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleLoadMatch()}
+              onKeyDown={(e) => e.key === "Enter" && void loadMatchByCode(matchIdInput)}
               placeholder="Match"
               className="w-16 xs:w-20 sm:w-24 bg-(--bg) border border-(--border) rounded-lg px-2 py-1.5 text-xs focus:outline-none focus:border-(--accent-primary)/60"
             />
             <button
-              onClick={handleLoadMatch}
+              onClick={() => void loadMatchByCode(matchIdInput)}
               disabled={loadingMatch || !matchIdInput.trim()}
               className="px-2 sm:px-2.5 py-1.5 rounded-lg bg-(--bg) border border-(--border) hover:border-(--accent-primary)/60 disabled:opacity-40 text-xs font-semibold transition-colors"
             >
@@ -614,7 +820,7 @@ export default function AnalysisPage() {
             <EvaluationBar
               scoreCp={liveEvaluation.scoreCp}
               mate={liveEvaluation.mate}
-              orientation="white"
+              orientation={activeOrientation}
               depth={liveEvaluation.depth}
               loading={!liveEvaluation}
             />
@@ -644,6 +850,7 @@ export default function AnalysisPage() {
                   return (
                     <div
                       key={`${row}-${col}`}
+                      data-testid={`analysis-square-${squareToAlgebraic([row, col])}`}
                       onClick={() => handleSquareClick(row, col)}
                       className={`relative flex items-center justify-center cursor-pointer transition-[filter] hover:brightness-110 ${
                         isLight ? "bg-(--sq-light)" : "bg-(--sq-dark)"
@@ -707,10 +914,16 @@ export default function AnalysisPage() {
             nps={liveEvaluation?.nps ?? liveEvaluation?.metrics?.nps ?? 0}
             multiPv={analysisPrefs.multiPv}
             isPaused={analysisPrefs.isPaused}
+            threads={analysisPrefs.threads}
+            hashSizeMb={analysisPrefs.hashSizeMb}
             variations={formattedVariations}
+            lockWhiteBottom={Boolean(analysisPrefs.lockWhiteBottom)}
             onDepthChange={handleDepthChange}
             onMultiPvChange={handleMultiPvChange}
+            onThreadsChange={handleThreadsChange}
+            onHashSizeChange={handleHashSizeChange}
             onTogglePause={handleTogglePause}
+            onToggleLockWhiteBottom={handleToggleLockWhiteBottom}
           />
 
           <MoveNavigator
@@ -719,6 +932,9 @@ export default function AnalysisPage() {
             isPlaying={isPlaying}
             onMoveChange={goToMove}
             onTogglePlay={() => setIsPlaying((p) => !p)}
+            currentFen={currentFen}
+            pgn={currentPgn}
+            enableKeyboard={false}
           />
 
           {moves.length > 0 && (
@@ -741,7 +957,7 @@ export default function AnalysisPage() {
               opening={opening}
             />
           )}
-          {moves.length > 0 && !accuracy.result && (
+          {moves.length > 0 && (capsAccuracy || !accuracy.result) && (
             <div className="shrink-0 rounded-xl bg-(--bg-secondary) border border-(--border) p-2.5 flex flex-col gap-2">
               <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-(--accent-primary)">
                 <Gauge size={11} /> Accuracy
@@ -753,7 +969,7 @@ export default function AnalysisPage() {
                     {accuracy.evaluated}/{accuracy.total}
                   </span>
                 )}
-                {opening && (
+                {!accuracy.result && opening && (
                   <span
                     data-testid="opening-badge"
                     title={opening.name}
@@ -764,11 +980,88 @@ export default function AnalysisPage() {
                   </span>
                 )}
               </div>
-              <p className="text-[10px] text-(--text-tertiary)">
-                {accuracy.progress === "running"
-                  ? "Evaluating positions with Stockfish…"
-                  : "Engine analysis unavailable."}
-              </p>
+              {!accuracy.result && (
+                <p className="text-[10px] text-(--text-tertiary)">
+                  {accuracy.progress === "running"
+                    ? "Evaluating positions with Stockfish…"
+                    : "Engine analysis unavailable."}
+                </p>
+              )}
+
+              {/* CAPS Accuracy Engine circular gauges & rating estimates (#683) */}
+              {capsAccuracy && (
+                <div className="grid grid-cols-2 gap-3 pt-2 border-t border-(--border)/60">
+                  <div
+                    data-testid="caps-gauge-white"
+                    className="flex items-center gap-2.5 bg-(--bg) p-2 rounded-lg border border-(--border)"
+                  >
+                    <div className="relative w-9 h-9 shrink-0 flex items-center justify-center">
+                      <svg className="w-9 h-9 -rotate-90" viewBox="0 0 36 36">
+                        <path
+                          className="text-(--border)"
+                          strokeWidth="3.5"
+                          stroke="currentColor"
+                          fill="none"
+                          d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
+                        />
+                        <path
+                          className="text-(--accent-primary)"
+                          strokeDasharray={`${Math.round(capsAccuracy.whiteAccuracy)}, 100`}
+                          strokeWidth="3.5"
+                          strokeLinecap="round"
+                          stroke="currentColor"
+                          fill="none"
+                          d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
+                        />
+                      </svg>
+                      <span className="absolute text-[9px] font-mono font-bold">
+                        {Math.round(capsAccuracy.whiteAccuracy)}%
+                      </span>
+                    </div>
+                    <div className="flex flex-col min-w-0">
+                      <span className="text-[10px] font-bold text-(--text)">White CAPS</span>
+                      <span className="text-[9px] font-mono text-(--text-tertiary)">
+                        Est. {estimatePerformanceRating(capsAccuracy.whiteAccuracy)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div
+                    data-testid="caps-gauge-black"
+                    className="flex items-center gap-2.5 bg-(--bg) p-2 rounded-lg border border-(--border)"
+                  >
+                    <div className="relative w-9 h-9 shrink-0 flex items-center justify-center">
+                      <svg className="w-9 h-9 -rotate-90" viewBox="0 0 36 36">
+                        <path
+                          className="text-(--border)"
+                          strokeWidth="3.5"
+                          stroke="currentColor"
+                          fill="none"
+                          d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
+                        />
+                        <path
+                          className="text-(--accent-primary)"
+                          strokeDasharray={`${Math.round(capsAccuracy.blackAccuracy)}, 100`}
+                          strokeWidth="3.5"
+                          strokeLinecap="round"
+                          stroke="currentColor"
+                          fill="none"
+                          d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
+                        />
+                      </svg>
+                      <span className="absolute text-[9px] font-mono font-bold">
+                        {Math.round(capsAccuracy.blackAccuracy)}%
+                      </span>
+                    </div>
+                    <div className="flex flex-col min-w-0">
+                      <span className="text-[10px] font-bold text-(--text)">Black CAPS</span>
+                      <span className="text-[9px] font-mono text-(--text-tertiary)">
+                        Est. {estimatePerformanceRating(capsAccuracy.blackAccuracy)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -778,62 +1071,20 @@ export default function AnalysisPage() {
                 Paste a PGN, drop a .pgn file, or load a match code to begin.
               </p>
             ) : (
-              <table className="w-full text-xs font-mono">
-                <tbody>
-                  {moveRows.map((r) => (
-                    <tr key={r.num} className="border-b border-(--border)/50 last:border-0">
-                      <td className="px-2 py-1 text-(--text-tertiary) w-8">{r.num}.</td>
-                      <td
-                        onClick={() => goToMove(r.whiteIndex)}
-                        className={`px-2 py-1 cursor-pointer hover:bg-(--bg)/60 ${
-                          !branch && currentIndex === r.whiteIndex
-                            ? "bg-(--accent-dark)/40 font-bold"
-                            : ""
-                        }`}
-                      >
-                        {" "}
-                        {r.white?.san}
-                        {qualityBadge(r.whiteIndex)}
-                      </td>
-                      <td
-                        onClick={() => r.black && goToMove(r.blackIndex)}
-                        className={`px-2 py-1 cursor-pointer hover:bg-(--bg)/60 ${
-                          !branch && r.black && currentIndex === r.blackIndex
-                            ? "bg-(--accent-dark)/40 font-bold"
-                            : ""
-                        }`}
-                      >
-                        {" "}
-                        {r.black?.san ?? ""}
-                        {r.black && qualityBadge(r.blackIndex)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <VariationMoveList
+                tree={tree}
+                activeNodeId={activeNode.id}
+                onSelectNode={selectNode}
+                onPromote={handlePromoteVariation}
+                onDelete={handleDeleteVariation}
+                onComment={handleComment}
+                renderQuality={(nodeId) => {
+                  const index = mainlineIndexByNodeId.get(nodeId);
+                  return index === undefined ? null : qualityBadge(index);
+                }}
+              />
             )}
           </div>
-
-          {branch && branch.length > 0 && (
-            <div className="shrink-0 rounded-xl bg-(--bg-secondary) border border-(--accent-primary)/40 p-2 flex flex-col gap-1.5">
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-(--accent-primary)">
-                  <GitBranch size={11} /> Branch
-                </span>
-                <button
-                  onClick={() => setBranch(null)}
-                  className="text-[10px] text-(--text-tertiary) hover:text-(--text) transition-colors"
-                >
-                  Back to main line
-                </button>
-              </div>
-              <div className="flex flex-wrap gap-1 text-xs font-mono text-(--text-secondary)">
-                {branch.map((m, i) => (
-                  <span key={i}>{m.san}</span>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
       </div>
     </div>

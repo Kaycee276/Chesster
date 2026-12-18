@@ -9,6 +9,9 @@ This document outlines the local development setup, CI verification checks, and 
 For the complete local Soroban Testnet, Friendbot, contract deployment, and
 Freighter walkthrough, see [`docs/STELLAR_TESTNET_SETUP.md`](docs/STELLAR_TESTNET_SETUP.md).
 
+For zero-faucet development with a local Stellar Quickstart network, see
+[`docs/LOCALNET_TESTING_GUIDE.md`](docs/LOCALNET_TESTING_GUIDE.md).
+
 ### 1. Node.js Version
 
 This project requires **Node.js 20.18.0** or higher. The `.nvmrc` file at the repository root specifies the exact version used in CI.
@@ -81,6 +84,50 @@ Before opening a Pull Request targeting `dev`, run the checks relevant to your c
   cargo test
   make optimize
   ```
+- **Dead-code and unused dependency check** (`knip` across `frontend` and `backend`):
+  ```bash
+  pnpm run lint:dead-code
+  ```
+- **Commit message lint & local Husky hook**:
+  `.husky/commit-msg` automatically validates every commit message against `commitlint.config.cjs` (Conventional Commits). You can also test a message manually:
+  ```bash
+  echo "feat(escrow): add fee cap" | pnpm exec commitlint
+  ```
+- **Database schema validation & migration dry-run** (`backend`):
+  ```bash
+  cd backend
+  node scripts/check-migration-order.js
+  DATABASE_URL="postgresql://chesster_test:chesster_test_password@localhost:5432/chesster_test" \
+  DIRECT_URL="postgresql://chesster_test:chesster_test_password@localhost:5432/chesster_test" \
+  pnpm exec prisma validate
+  pnpm exec prisma generate
+  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/schema.sql
+  node database/migrate.js up
+  node database/seed.js && node database/seed.js
+  ```
+- **Dependency vulnerability audit** (blocks CI on high or critical advisories in production dependencies):
+  ```bash
+  scripts/pnpm-audit.sh .          # root
+  scripts/pnpm-audit.sh backend
+  scripts/pnpm-audit.sh frontend
+  ```
+  Moderate and low findings are reported without failing. Advisories already known when the gate was introduced are listed in `.github/pnpm-audit-ignore.txt`; remove an entry when the dependency is upgraded, and do not add new entries without a short justification.
+- **Security and license compliance gate** (`.github/workflows/security.yml`): every pull request and push to `dev` audits all three Node lockfiles and the Soroban lockfile. High/critical Node advisories and RustSec vulnerabilities block this gate, including findings suppressed by the older production-only audit. Each job writes its results to the Actions summary.
+  Production dependency licenses must be MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, or ISC. SPDX `OR` expressions pass when a permitted license can be selected; every obligation in an `AND` expression must be permitted. Unknown, inferred, malformed, and incomplete license inventories fail. The application package itself is excluded; private third-party dependencies are checked.
+  CI collects the installed dependency tree with pinned `license-checker`, then validates it with `scripts/license-policy.cjs`. Run its regression cases with `node --test scripts/license-policy.test.cjs` when using the normal local development workflow.
+- **Soroban WASM size report** (pull requests only; CI posts a comment comparing the optimized size with the target branch):
+  ```bash
+  cd contracts/soroban
+  make optimize
+  WASM_SIZE_JSON_OUT=sizes.json ./scripts/check-wasm-size.sh target/wasm32-unknown-unknown/release/escrow.wasm
+  ```
+  Run the same on the target branch and pass both JSON files to `scripts/wasm-size-report.sh HEAD_JSON BASE_JSON` to preview the comment. Comments are only posted for branches of this repository; pull requests from forks still get the report in the job summary.
+- **GitHub Actions workflow & YAML linting** (`.github/workflows/pr-lint.yml`):
+  ```bash
+  actionlint -color .github/workflows/*.yml
+  yamllint -c .yamllint.yml .github/workflows/
+  ```
+  Run `actionlint` (with `shellcheck` installed for inline `run:` script validation) and `yamllint` locally before modifying any workflow under `.github/workflows/`.
 
 ---
 
@@ -196,27 +243,34 @@ You can generate a token at [GitHub Settings → Developer settings → Personal
 ### Usage
 
 ```bash
-# Check default branches (master, dev)
+# Check default branches (dev, main)
 npm run verify:branch-protection
 
 # Check specific branches
-npm run verify:branch-protection -- --branch master,main,dev
+npm run verify:branch-protection -- --branches dev,main
+
+# Emit the structured audit report as JSON
+npm run verify:branch-protection -- --branches dev,main --json
 
 # Override repository (if not auto-detected from git remote)
 npm run verify:branch-protection -- --repo owner/repo
 
 # Combine flags
-npm run verify:branch-protection -- --branch master,dev --repo owner/repo
+npm run verify:branch-protection -- --branches dev,main --repo owner/repo
 ```
 
 ### What It Checks
 
 | Check | Description |
 | --- | --- |
-| **PR reviews required** | Verifies at least 1 approving review is required |
+| **Protection configured** | Verifies classic branch protection or an active repository ruleset covers the branch |
+| **PR reviews required** | Verifies at least 1 approving review for `dev` and 2 for `main` |
+| **Conversation resolution** | Verifies required review thread resolution for `main` |
 | **Status checks required** | Verifies CI status checks are configured |
+| **Status checks match workflows** | Cross-checks required contexts against job ids/names in `.github/workflows/*.yml` |
 | **Branch up-to-date** | Verifies branch must be up to date before merging |
-| **Admin enforcement** | Reports whether admin bypass is disabled (informational) |
+| **Force pushes disabled** | Verifies force pushes are not allowed |
+| **Admin enforcement** | Verifies admin bypass is disabled |
 
 ### Example Output
 

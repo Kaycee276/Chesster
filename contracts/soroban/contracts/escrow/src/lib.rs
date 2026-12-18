@@ -16,6 +16,8 @@ pub const TIMELOCK_DELAY_SECONDS: u64 = 172_800;
 pub const MAX_PROTOCOL_FEE_BPS: u32 = 1_000;
 /// Maximum number of matches resolvable in a single atomic batch transaction.
 pub const MAX_BATCH_RESOLUTIONS: u32 = 10;
+/// Maximum number of recipients in a single atomic tournament payout.
+pub const MAX_PAYOUT_RECIPIENTS: u32 = 32;
 /// Maximum number of expired waiting lobbies refundable in one transaction (Issue #503).
 pub const MAX_BATCH_REFUNDS: u32 = 10;
 /// Maximum number of tournament matches cancellable in one transaction (Issue #458).
@@ -28,6 +30,9 @@ pub const MAX_BATCH_GC_MATCHES: u32 = 25;
 pub const MAX_GC_BATCH_SIZE: u32 = MAX_BATCH_GC_MATCHES;
 /// Default duration (in seconds) after which a pending or active match expires (1 hour).
 pub const MATCH_EXPIRATION_SECS: u64 = 3_600;
+/// Seconds after creation (24 hours) before the creator of an unjoined match may cancel it
+/// unilaterally and reclaim the wager, without coordinator involvement (Issue #666).
+pub const CREATOR_CANCEL_WINDOW_SECS: u64 = 86_400;
 /// Minimum allowable match duration in seconds (2 minutes) (Issue #287).
 pub const MIN_MATCH_DURATION_SECS: u64 = 120;
 /// Maximum allowable match duration in seconds (24 hours) (Issue #287).
@@ -39,6 +44,8 @@ pub const EMERGENCY_DRAIN_TIMELOCK_SECS: u64 = 604_800;
 pub const EMERGENCY_TIMEOUT_SECONDS: u64 = 259_200;
 /// Timelock delay in ledgers for unpause proposal execution (6 hours ~ 43,200 ledgers) (Issue #550).
 pub const UNPAUSE_DELAY_LEDGERS: u32 = 43_200;
+/// Cooldown in seconds between a timed unpause request and when it may be confirmed (6 hours) (Issue #699).
+pub const UNPAUSE_COOLDOWN_SECONDS: u64 = 21_600;
 pub const DEFAULT_MIN_WAGER: i128 = 1;
 /// Default maximum allowable wager amount (maximum positive i128).
 pub const DEFAULT_MAX_WAGER: i128 = i128::MAX;
@@ -52,6 +59,22 @@ pub const MAX_SIDE_BET_FEE_BPS: u32 = 500;
 pub const BPS_DENOMINATOR: i128 = 10_000;
 /// Mutual cancellation proposals expire after fifteen minutes.
 pub const CANCELLATION_PROPOSAL_TIMEOUT_SECS: u64 = 900;
+/// Maximum number of match IDs returned per page by `get_player_matches` (Issue #736).
+pub const MAX_PAGE_SIZE: u32 = 50;
+/// Minimum byte length for match game codes and tournament IDs (Issue #821).
+pub const MIN_GAME_CODE_LEN: u32 = 3;
+/// Maximum byte length for match game codes and tournament IDs (Issue #821).
+pub const MAX_GAME_CODE_LEN: u32 = 32;
+/// Maximum share of the protocol fee that may be allocated to a referrer (2,000 bps = 20%) (Issue #822).
+pub const MAX_REFERRAL_SHARE_BPS: u32 = 2_000;
+/// Maximum number of token addresses swept in a single `sweep_protocol_fees` call (Issue #827).
+pub const MAX_SWEEP_TOKENS: u32 = 10;
+/// Duration (in seconds) of a player's daily wager volume cap window (Issue #878).
+pub const DAILY_WAGER_CAP_WINDOW_SECS: u64 = 86_400;
+/// Cooldown (in seconds) before a daily wager cap increase or removal takes effect (Issue #878).
+pub const DAILY_WAGER_CAP_COOLDOWN_SECS: u64 = 86_400;
+/// Default number of distinct admin signer approvals required for a treasury withdrawal.
+pub const DEFAULT_TREASURY_WITHDRAWAL_THRESHOLD: u32 = 2;
 
 /// Errors returned by the Chesster Escrow smart contract.
 #[contracterror]
@@ -197,6 +220,65 @@ pub enum EscrowErrorExt {
     NoPendingFeeProposal = 63,
     /// Proposed base protocol fee exceeds the 10 percent cap.
     FeeTooHigh = 64,
+    /// Tournament payout recipients are empty, duplicated, zero-weighted, or the
+    /// recipient basis points plus the protocol fee do not equal 10,000.
+    InvalidPayoutDistribution = 65,
+    /// A payout for this tournament id has already been executed.
+    TournamentPayoutAlreadyResolved = 66,
+    /// Requested token recovery amount exceeds unencumbered surplus balance (Issue #738).
+    InsufficientRecoverableBalance = 67,
+    /// A cooldown unpause cannot be confirmed before its cooldown has elapsed (Issue #699).
+    CooldownActive = 68,
+    /// No cooldown unpause request is pending for this contract (Issue #699).
+    NoPendingUnpause = 69,
+    /// The creator-cancel window for an unjoined match has not elapsed yet (Issue #666).
+    MatchNotExpired = 70,
+    /// Match is not in PendingSettlement status for dispute/finalization (Issue #797).
+    InvalidMatchStatus = 71,
+    /// Challenge/dispute ledger window is still active (Issue #797).
+    DisputeWindowActive = 72,
+    /// No pending admin ownership transfer exists (Issue #823).
+    NoPendingAdminTransfer = 73,
+    /// Side bet amount is below the configured minimum for this token (Issue #824).
+    SideBetBelowMinimum = 74,
+    /// Side bet exceeds the per-bettor ceiling for this match (Issue #824).
+    SideBetExceedsMaxPerBettor = 75,
+    /// Side bet would push the match pool over the configured cap (Issue #824).
+    SideBetPoolCapReached = 76,
+    /// Asset is deprecated and no longer accepts new wagers or bets (Issue #825).
+    AssetDeprecated = 77,
+    /// Rematch proposal was not found (Issue #826).
+    RematchNotFound = 78,
+    /// Rematch proposal has expired (Issue #826).
+    RematchExpired = 79,
+    /// Rematch proposal already exists for this game code (Issue #826).
+    RematchAlreadyExists = 80,
+    /// Match game code or tournament ID is empty, out of length bounds, or contains invalid characters (Issue #821).
+    InvalidGameCode = 81,
+    /// Player cannot register themselves as their own referrer (Issue #822).
+    SelfReferralNotAllowed = 82,
+    /// Player already has a registered referrer (Issue #822).
+    ReferrerAlreadyRegistered = 83,
+    /// Referral share exceeds `MAX_REFERRAL_SHARE_BPS` (Issue #822).
+    ReferralShareTooHigh = 84,
+    /// Referrer has no accrued fees available to claim (Issue #822).
+    NoReferralFeesToClaim = 85,
+    /// Treasury withdrawal proposal was not found.
+    TreasuryProposalNotFound = 86,
+    /// Treasury withdrawal proposal has already been executed.
+    TreasuryProposalAlreadyExecuted = 87,
+    /// Treasury withdrawal has not reached the required signer threshold.
+    TreasuryThresholdNotMet = 88,
+    /// No contract upgrade proposal is currently pending.
+    NoPendingUpgrade = 89,
+    /// A contract upgrade proposal is already pending.
+    UpgradeAlreadyPending = 90,
+    /// Treasury withdrawal would exceed the per-token epoch sweep limit.
+    TreasuryEpochLimitExceeded = 91,
+    /// Treasury withdrawal threshold must be between one and the signer count.
+    InvalidTreasuryThreshold = 92,
+    /// Treasury epoch limit configuration is invalid.
+    InvalidTreasuryEpochLimit = 93,
 }
 
 /// Payload for player deposit authorization with nonce-based replay protection (Issue #284).
@@ -225,6 +307,23 @@ pub enum MatchStatus {
     Refunded = 3,
     /// Active match emergency-refunded by a player after coordinator inactivity timelock (Issue #433).
     EmergencyRefunded = 4,
+    /// Tentative resolution proposed; awaiting challenge/dispute ledger window (Issue #797).
+    PendingSettlement = 5,
+    /// Match disputed by an authorized arbiter during the challenge window (Issue #797).
+    Disputed = 6,
+}
+
+/// Default dispute/challenge window duration in Soroban ledgers (~8-10 minutes).
+pub const DISPUTE_WINDOW_LEDGERS: u32 = 100;
+
+/// A single prize recipient in an atomic tournament payout.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutRecipient {
+    /// Address receiving the prize.
+    pub recipient: Address,
+    /// Share of the pool in basis points (5000 = 50%).
+    pub bps: u32,
 }
 
 /// Lifecycle status of a tournament prize pool.
@@ -293,6 +392,41 @@ pub enum OrganizerTier {
     Gold = 3,
 }
 
+/// Multi-token collateral fee discount tier assigned to a player (Issue #739).
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum TierLevel {
+    /// Baseline fee schedule (0% discount).
+    Standard = 0,
+    /// Bronze collateral tier: 10% fee discount.
+    Bronze = 1,
+    /// Silver collateral tier: 25% fee discount.
+    Silver = 2,
+    /// Gold collateral tier: 50% fee discount.
+    Gold = 3,
+}
+
+/// Stored collateral tier assignment and expiration timestamp for a player (Issue #739).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlayerTierInfo {
+    /// Active fee discount tier level.
+    pub tier: TierLevel,
+    /// Ledger timestamp (inclusive) until which the tier discount remains valid.
+    pub expires_at: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlayerDailyCap {
+    pub cap_amount: i128,
+    pub spent_today: i128,
+    pub window_start: u64,
+    pub pending_cap: Option<i128>,
+    pub pending_effective_at: u64,
+}
+
 /// Aggregate spectator side pool for a match (Issue #459). Individual stakes live under
 /// `DataKey::SideBetStake` so that placing, settling and claiming never iterate over bettors.
 #[contracttype]
@@ -317,6 +451,16 @@ pub struct SideBetLedger {
     pub unclaimed_profit: i128,
     /// Tokens still held for this pool. The ledger may be removed once this reaches zero.
     pub outstanding: i128,
+}
+
+/// Read-only snapshot of a match's side-betting market.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SideBetSummary {
+    pub total_white_bets: i128,
+    pub total_black_bets: i128,
+    pub betting_closed: bool,
+    pub fee_bps: u32,
 }
 
 /// Published when a spectator places a side bet (Issue #459).
@@ -347,6 +491,22 @@ pub struct SideBetClaimedEvent {
     pub payout: i128,
     /// Rounding remainder sent to the treasury by the final winning claim.
     pub treasury_remainder: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SideBetRefundedEvent {
+    pub game_code: String,
+    pub bettor: Address,
+    pub amount: i128,
+}
+
+/// Published when a coordinator closes side betting for a match.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SideBetClosedEvent {
+    pub game_code: String,
+    pub closed_at: u64,
 }
 
 /// Legacy spectator side bet pool for a match (Issue #35). No new bets are recorded here;
@@ -500,6 +660,10 @@ pub struct Match {
     pub status: MatchStatus,
     /// Address of player who proposed mutual cancellation (Issue #290).
     pub cancellation_proposed_by: Option<Address>,
+    /// Tentative winner proposed during the challenge/dispute window (Issue #797).
+    pub proposed_winner: Option<Address>,
+    /// Ledger sequence after which a pending settlement can be finalized (Issue #797).
+    pub challenge_until_ledger: u32,
     /// Unique match game code identifier.
     pub game_code: String,
 }
@@ -522,12 +686,16 @@ pub struct MatchCreatedEvent {
     pub token: Address,
     /// Per-player amount locked for the match.
     pub wager_amount: i128,
+    /// Maximum match duration in seconds before the match expires.
+    pub max_duration_seconds: u64,
 }
 
 /// Published immediately after the joining player's wager has been deposited.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MatchJoinedEvent {
+    /// Identifier supplied by the client for this match.
+    pub game_code: String,
     /// The match nonce, shared with the existing match lifecycle topics.
     pub match_id: u64,
     pub token: Address,
@@ -733,6 +901,56 @@ pub struct TournamentMatchesCancelledEvent {
     pub token: Address,
 }
 
+/// Published when a tournament is cancelled (Issue #820).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TournamentCancelledEvent {
+    pub tournament_id: String,
+    pub token: Address,
+    pub participant_count: u32,
+    pub total_pool: i128,
+    pub cancelled_at: u64,
+}
+
+/// Published when a player claims a buy-in refund from a cancelled tournament (Issue #820).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TournamentRefundClaimedEvent {
+    pub tournament_id: String,
+    pub player: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub claimed_at: u64,
+}
+
+/// Published when a tournament advances to a new stage checkpoint.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StageCheckpointEvent {
+    pub tournament_id: String,
+    pub stage: u32,
+    pub timestamp: u64,
+}
+
+/// Published when a portion of protocol fees is accrued to a referrer (Issue #822).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferralFeeAccruedEvent {
+    pub game_code: String,
+    pub referrer: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
+/// Published when a referrer claims accrued referral fees (Issue #822).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReferralFeeClaimedEvent {
+    pub referrer: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Published when a match passes its configured expiration time.
@@ -747,6 +965,16 @@ pub struct MatchExpiredEvent {
 pub struct MatchTimeoutClaimedEvent {
     pub game_code: String,
     pub claimant: Address,
+}
+
+/// Published when a player raises a dispute on an active match.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeRaisedEvent {
+    pub game_code: String,
+    pub raised_by: Address,
+    pub created_at: u64,
+    pub release_at: u64,
 }
 
 #[contracttype]
@@ -781,6 +1009,111 @@ pub struct AdminActionProposal {
     pub confirmations: Vec<Address>,
     /// Whether the proposal has already executed.
     pub executed: bool,
+}
+
+/// Multi-signature proposal to withdraw accumulated treasury fees (Issue #880).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryWithdrawalProposal {
+    /// Monotonic proposal identifier.
+    pub id: u64,
+    /// Token to withdraw.
+    pub token: Address,
+    /// Amount of token units to withdraw.
+    pub amount: i128,
+    /// Destination address for the withdrawal.
+    pub recipient: Address,
+    /// Ordered list of distinct admin signer approvals.
+    pub approvals: Vec<Address>,
+    /// Whether the withdrawal has already executed.
+    pub executed: bool,
+}
+
+/// Per-token maximum treasury withdrawal amount within a fixed time epoch (Issue #880).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryEpochLimit {
+    /// Maximum amount that may leave the treasury for this token per epoch.
+    pub max_amount: i128,
+    /// Duration of one epoch in seconds.
+    pub epoch_duration_seconds: u64,
+}
+
+/// Recorded treasury withdrawal usage for the active per-token epoch (Issue #880).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryEpochUsage {
+    /// Epoch identifier derived from ledger timestamp and epoch duration.
+    pub epoch: u64,
+    /// Amount already swept or withdrawn during this epoch.
+    pub amount_withdrawn: i128,
+}
+
+/// Event emitted when an admin signer proposes a treasury withdrawal (Issue #880).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryWithdrawalProposedEvent {
+    pub proposal_id: u64,
+    pub proposer: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub recipient: Address,
+}
+
+/// Event emitted when an admin signer approves a treasury withdrawal (Issue #880).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryWithdrawalApprovedEvent {
+    pub proposal_id: u64,
+    pub signer: Address,
+    pub approvals: u32,
+}
+
+/// Event emitted when a treasury withdrawal is executed (Issue #880).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryWithdrawnEvent {
+    pub proposal_id: u64,
+    pub token: Address,
+    pub amount: i128,
+    pub recipient: Address,
+}
+
+/// Pending timelocked contract WASM upgrade proposal (Issue #879).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeProposal {
+    /// Hash of the uploaded replacement WASM module.
+    pub new_wasm_hash: BytesN<32>,
+    /// Ledger timestamp when the proposal was created.
+    pub proposed_at: u64,
+    /// Earliest ledger timestamp when the upgrade may execute.
+    pub execute_after: u64,
+}
+
+/// Event emitted when a timelocked upgrade is proposed (Issue #879).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeProposedEvent {
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
+    pub proposed_at: u64,
+    pub execute_after: u64,
+}
+
+/// Event emitted when a pending upgrade is cancelled (Issue #879).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeCancelledEvent {
+    pub admin: Address,
+}
+
+/// Event emitted when a timelocked upgrade executes (Issue #879).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeExecutedEvent {
+    pub admin: Address,
+    pub new_wasm_hash: BytesN<32>,
 }
 
 #[contracttype]
@@ -968,8 +1301,8 @@ pub fn emit_match_settled(env: &Env, match_id: u64, winner: &Address, payout: i1
 }
 
 /// Reentrancy guard that locks guarded escrow functions for the duration of a
-/// transaction, preventing cross-contract re-entry. The lock is set
-/// on entry via `acquire_reentrancy` or `ReentrancyGuard::new` and cleared on exit.
+/// transaction, preventing cross-contract re-entry. The lock is set on entry and
+/// cleared on exit by `Drop`, so every return path releases it automatically.
 struct ReentrancyGuard<'a> {
     env: &'a Env,
 }
@@ -999,28 +1332,10 @@ impl<'a> Drop for ReentrancyGuard<'a> {
     }
 }
 
-fn acquire_reentrancy(env: &Env) {
-    let key = symbol_short!("reentr");
-    if env
-        .storage()
-        .instance()
-        .get::<_, bool>(&key)
-        .unwrap_or(false)
-    {
-        panic_with_error!(env, EscrowError::ReentrancyGuard);
-    }
-    env.storage().instance().set(&key, &true);
-}
-
-fn release_reentrancy(env: &Env) {
-    env.storage()
-        .instance()
-        .set(&symbol_short!("reentr"), &false);
-}
-
 /// Overflow-checked addition of two i128 token/fee amounts. Panics with
 /// `EscrowError::InvariantViolated` instead of wrapping, so no arithmetic on funds can
 /// ever silently exceed i128 bounds.
+#[inline(never)]
 fn checked_add(env: &Env, a: i128, b: i128) -> i128 {
     a.checked_add(b)
         .unwrap_or_else(|| panic_with_error!(env, EscrowError::InvariantViolated))
@@ -1028,6 +1343,7 @@ fn checked_add(env: &Env, a: i128, b: i128) -> i128 {
 
 /// Overflow-checked subtraction. Panics with `EscrowError::InvariantViolated` on
 /// underflow rather than wrapping into a large positive balance.
+#[inline(never)]
 fn checked_sub(env: &Env, a: i128, b: i128) -> i128 {
     a.checked_sub(b)
         .unwrap_or_else(|| panic_with_error!(env, EscrowError::InvariantViolated))
@@ -1037,6 +1353,7 @@ fn checked_sub(env: &Env, a: i128, b: i128) -> i128 {
 /// overflow before the division. Used for fee (bps) and pari-mutuel payout
 /// math where `a * b` can exceed i128 for large wagers. Panics with
 /// `EscrowError::InvariantViolated` on overflow or a zero/negative denominator.
+#[inline(never)]
 fn checked_mul_div(env: &Env, a: i128, b: i128, denom: i128) -> i128 {
     if denom <= 0 {
         panic_with_error!(env, EscrowError::InvariantViolated);
@@ -1153,6 +1470,8 @@ pub enum DataKey {
     PausedUntilLedger,
     /// Ledger sequence when admin requested unpause (Issue #550).
     UnpauseRequestedLedger,
+    /// Ledger timestamp after which a cooldown unpause may be confirmed (Issue #699).
+    UnpauseUnlockTime,
     /// Contract pause state boolean key (Issue #550).
     IsPaused,
     /// Protocol fee discount tier of an organizer (Issue #578).
@@ -1167,6 +1486,120 @@ pub enum DataKey {
     ArbiterThreshold,
     /// Pending dispute proposal for a match (Issue #681).
     Dispute(String),
+    /// Total locked wager balance per token address (Issue #738).
+    TotalLockedBalance(Address),
+    /// Historical match IDs (nonces) associated with a player address (Issue #736).
+    PlayerMatches(Address),
+    /// Multi-token collateral fee discount tier info for a player (Issue #739).
+    PlayerTier(Address),
+    /// Authorized operator allowed to assign player collateral tiers (Issue #739).
+    TierOperator,
+    /// Immutable referrer address registered by a player (Issue #822).
+    PlayerReferrer(Address),
+    /// Global referral share of protocol fees in basis points (Issue #822).
+    ReferralShareBps,
+    /// Claimable referral fee balance for (referrer, token) (Issue #822).
+    ReferralBalance(Address, Address),
+    /// Pending new admin address for two-step admin ownership transfer (Issue #823).
+    PendingAdmin,
+    /// Per-token side-bet stake and pool limits (Issue #824).
+    SideBetLimits(Address),
+    /// Deprecated token flag blocking new deposits while permitting settlements (Issue #825).
+    DeprecatedAsset(Address),
+    /// Pending rematch proposal keyed by new game code (Issue #826).
+    RematchProposal(String),
+    /// Per-token accrued protocol fee ledger retained for treasury sweeping (Issue #827).
+    AccruedProtocolFees(Address),
+    /// Authorized treasury collector allowed to sweep accrued protocol fees (Issue #827).
+    TreasuryCollector,
+    /// Opt-in daily wager volume cap record for a player (Issue #878).
+    PlayerDailyCap(Address),
+    /// Seconds before match expiration when side betting closes.
+    SideBetCutoff,
+    /// Multi-signature treasury withdrawal proposal keyed by proposal ID (Issue #880).
+    TreasuryWithdrawal(u64),
+    /// Monotonic counter for treasury withdrawal proposal IDs (Issue #880).
+    TreasuryWithdrawalCounter,
+    /// Required distinct signer approvals for treasury withdrawals (Issue #880).
+    TreasuryWithdrawalThreshold,
+    /// Per-token treasury withdrawal epoch limit configuration (Issue #880).
+    TreasuryEpochLimit(Address),
+    /// Per-token treasury withdrawal usage for the active epoch (Issue #880).
+    TreasuryEpochUsage(Address),
+    /// Pending timelocked contract upgrade proposal (Issue #879).
+    PendingUpgrade,
+}
+
+/// Default TTL in seconds for an on-chain rematch proposal (10 minutes, Issue #826).
+pub const REMATCH_PROPOSAL_TTL_SECS: u64 = 600;
+
+/// Admin transfer proposed event (Issue #823).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferProposedEvent {
+    pub current_admin: Address,
+    pub new_admin: Address,
+    pub proposed_at: u64,
+}
+
+/// Admin transfer completed event (Issue #823).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferCompletedEvent {
+    pub previous_admin: Address,
+    pub new_admin: Address,
+}
+
+/// Admin transfer cancelled event (Issue #823).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferCancelledEvent {
+    pub current_admin: Address,
+    pub cancelled_admin: Address,
+}
+
+/// Per-token side-bet stake ceiling and pool cap configuration (Issue #824).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SideBetLimits {
+    pub min_bet: i128,
+    pub max_bet_per_bettor: i128,
+    pub max_pool_total: i128,
+}
+
+/// Event emitted when side-bet limits are updated for a token (Issue #824).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SideBetLimitsUpdatedEvent {
+    pub token: Address,
+    pub min_bet: i128,
+    pub max_bet_per_bettor: i128,
+    pub max_pool_total: i128,
+}
+
+/// Pending on-chain rematch proposal locking the proposer's stake (Issue #826).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RematchProposal {
+    pub parent_game_code: String,
+    pub new_game_code: String,
+    pub proposer: Address,
+    pub opponent: Address,
+    pub token: Address,
+    pub wager_amount: i128,
+    pub expires_at: u64,
+}
+
+/// Event emitted when a rematch proposal is accepted and the new match starts (Issue #826).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RematchAcceptedEvent {
+    pub parent_game_code: String,
+    pub new_game_code: String,
+    pub player1: Address,
+    pub player2: Address,
+    pub token: Address,
+    pub wager_amount: i128,
 }
 
 /// Aggregated operational metrics for off-chain indexing and monitoring (Issue #288).
@@ -1226,8 +1659,7 @@ impl ChessterEscrow {
 
     /// Sets the coordinator's Ed25519 public key for signature verification.
     pub fn set_coordinator_pubkey(env: Env, pubkey: BytesN<32>) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&symbol_short!("pubkey"), &pubkey);
@@ -1248,8 +1680,7 @@ impl ChessterEscrow {
     /// # Arguments
     /// * `env` - Environment reference.
     pub fn pause(env: Env) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "paused"), &true);
@@ -1266,8 +1697,7 @@ impl ChessterEscrow {
     /// # Arguments
     /// * `env` - Environment reference.
     pub fn unpause(env: Env) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "paused"), &false);
@@ -1281,8 +1711,7 @@ impl ChessterEscrow {
 
     /// Sets the designated pause guardian address (Admin / coordinator only) (Issue #550).
     pub fn set_pause_guardian(env: Env, guardian: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&DataKey::PauseGuardian, &guardian);
@@ -1325,8 +1754,7 @@ impl ChessterEscrow {
 
     /// Requests an unpause, initiating the timelock countdown (Admin / coordinator only) (Issue #550).
     pub fn request_unpause(env: Env) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         let current_ledger = env.ledger().sequence();
         env.storage()
             .instance()
@@ -1361,6 +1789,76 @@ impl ChessterEscrow {
             (Symbol::new(&env, "v1"), symbol_short!("unpause")),
             ContractUnpausedEvent { coordinator },
         );
+    }
+
+    /// Requests a cooldown unpause (coordinator/admin only) (Issue #699).
+    ///
+    /// The contract must be paused. The unlock time is `now + UNPAUSE_COOLDOWN_SECONDS`;
+    /// a repeated request restarts the cooldown. Cancel with `abort_cooldown_unpause`.
+    pub fn request_cooldown_unpause(env: Env, admin: Address) {
+        admin.require_auth();
+        Self::require_coordinator_admin(&env, &admin);
+        if !Self::is_paused(env.clone()) {
+            panic_with_error!(&env, EscrowError::NotPaused);
+        }
+        let unlock_time = env
+            .ledger()
+            .timestamp()
+            .checked_add(UNPAUSE_COOLDOWN_SECONDS)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
+        env.storage()
+            .instance()
+            .set(&DataKey::UnpauseUnlockTime, &unlock_time);
+        Self::bump_instance_ttl(&env);
+    }
+
+    /// Confirms a pending cooldown unpause once its cooldown has elapsed (coordinator/admin only) (Issue #699).
+    pub fn confirm_cooldown_unpause(env: Env, admin: Address) {
+        admin.require_auth();
+        Self::require_coordinator_admin(&env, &admin);
+        let unlock_time: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::UnpauseUnlockTime)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::NoPendingUnpause));
+        if env.ledger().timestamp() < unlock_time {
+            panic_with_error!(&env, EscrowErrorExt::CooldownActive);
+        }
+
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "paused"), &false);
+        env.storage().instance().set(&DataKey::IsPaused, &false);
+        env.storage().instance().remove(&DataKey::UnpauseUnlockTime);
+        Self::bump_instance_ttl(&env);
+
+        let coordinator = Self::get_coordinator(env.clone());
+        env.events().publish(
+            (Symbol::new(&env, "v1"), symbol_short!("unpause")),
+            ContractUnpausedEvent { coordinator },
+        );
+    }
+
+    /// Aborts a pending cooldown unpause, leaving the contract paused (coordinator/admin only) (Issue #699).
+    pub fn abort_cooldown_unpause(env: Env, admin: Address) {
+        admin.require_auth();
+        Self::require_coordinator_admin(&env, &admin);
+        if !env.storage().instance().has(&DataKey::UnpauseUnlockTime) {
+            panic_with_error!(&env, EscrowErrorExt::NoPendingUnpause);
+        }
+        env.storage().instance().remove(&DataKey::UnpauseUnlockTime);
+        Self::bump_instance_ttl(&env);
+    }
+
+    /// Returns the unlock timestamp of a pending cooldown unpause, if any (Issue #699).
+    pub fn get_cooldown_unpause_unlock_time(env: Env) -> Option<u64> {
+        env.storage().instance().get(&DataKey::UnpauseUnlockTime)
+    }
+
+    fn require_coordinator_admin(env: &Env, admin: &Address) {
+        if *admin != Self::get_coordinator(env.clone()) {
+            panic_with_error!(env, EscrowError::Unauthorized);
+        }
     }
 
     /// Returns whether the contract is currently paused.
@@ -1404,8 +1902,7 @@ impl ChessterEscrow {
     /// # Arguments
     /// * `env` - Environment reference.
     pub fn authorize_migration(env: Env) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
         if !Self::is_paused(env.clone()) {
             panic_with_error!(&env, EscrowError::NotPaused);
         }
@@ -1425,8 +1922,7 @@ impl ChessterEscrow {
     /// # Arguments
     /// * `env` - Environment reference.
     pub fn revoke_migration(env: Env) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&Self::migration_key(&env), &false);
@@ -1473,8 +1969,7 @@ impl ChessterEscrow {
     /// # Returns
     /// * `i128` - Amount transferred to the treasury vault.
     pub fn emergency_drain(env: Env, token: Address) -> i128 {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
         let _guard = ReentrancyGuard::new(&env);
 
         if !Self::is_paused(env.clone()) {
@@ -1495,14 +1990,14 @@ impl ChessterEscrow {
             panic_with_error!(&env, EscrowError::NothingToDrain);
         }
 
-        token_client.transfer(&env.current_contract_address(), &treasury_vault, &amount);
+        Self::transfer_from_contract(&env, &token, &treasury_vault, amount);
 
         // The full balance (including any locked escrow) has moved to the secure
         // treasury vault, so the on-chain locked accounting no longer reflects
         // funds held by this contract. Clear it for the drained token.
-        env.storage()
-            .instance()
-            .set(&Self::locked_key(&env, &token), &0i128);
+        let locked_key = Self::locked_key(&token);
+        env.storage().persistent().set(&locked_key, &0i128);
+        Self::bump_entry_ttl(&env, &locked_key);
 
         // Consume the migration authorization so a single approval cannot be
         // replayed for a second drain.
@@ -1535,8 +2030,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `gov_token` - Governance token contract address.
     pub fn set_gov_token(env: Env, gov_token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "gov_tok"), &gov_token);
@@ -1573,8 +2067,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `token` - Token contract address to add.
     pub fn add_supported_token(env: Env, token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         let key = (Symbol::new(&env, "sup_tok"), token);
         env.storage().instance().set(&key, &true);
     }
@@ -1585,8 +2078,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `token` - Token contract address to remove.
     pub fn remove_supported_token(env: Env, token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         let key = (Symbol::new(&env, "sup_tok"), token);
         env.storage().instance().remove(&key);
     }
@@ -1660,8 +2152,7 @@ impl ChessterEscrow {
     /// * `organizer` - Organizer address whose tier is configured.
     /// * `tier` - Protocol fee discount tier to assign.
     pub fn set_organizer_tier(env: Env, organizer: Address, tier: OrganizerTier) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         let key = DataKey::OrganizerTier(organizer.clone());
         env.storage().persistent().set(&key, &tier);
         Self::bump_entry_ttl(&env, &key);
@@ -1715,6 +2206,70 @@ impl ChessterEscrow {
         }
         let (discount, _) = mul_div_bps(env, standard_fee, discount_bps);
         checked_sub(env, standard_fee, discount)
+    }
+
+    /// Designates an authorized tier operator able to manage player collateral tiers
+    /// in addition to the coordinator (Coordinator/admin only) (Issue #739).
+    pub fn set_tier_operator(env: Env, operator: Address) {
+        Self::require_coordinator(&env);
+        env.storage()
+            .instance()
+            .set(&DataKey::TierOperator, &operator);
+    }
+
+    /// Returns the currently designated tier operator, if configured (Issue #739).
+    pub fn get_tier_operator(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::TierOperator)
+    }
+
+    /// Sets or updates a player's multi-token collateral fee discount tier and
+    /// expiration timestamp (Coordinator or designated TierOperator only) (Issue #739).
+    pub fn set_player_tier(
+        env: Env,
+        operator: Address,
+        player: Address,
+        tier: TierLevel,
+        expires_at: u64,
+    ) {
+        operator.require_auth();
+        let coordinator = Self::get_coordinator(env.clone());
+        let is_authorized = operator == coordinator
+            || Self::get_tier_operator(env.clone())
+                .map(|op| op == operator)
+                .unwrap_or(false);
+        if !is_authorized {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+
+        let key = DataKey::PlayerTier(player.clone());
+        let info = PlayerTierInfo { tier, expires_at };
+        env.storage().persistent().set(&key, &info);
+        Self::bump_entry_ttl(&env, &key);
+    }
+
+    /// Retrieves a player's stored collateral fee discount tier info, if any (Issue #739).
+    pub fn get_player_tier(env: Env, player: Address) -> Option<PlayerTierInfo> {
+        env.storage().persistent().get(&DataKey::PlayerTier(player))
+    }
+
+    /// Calculates the discounted protocol fee in basis points for a player based on
+    /// their active (non-expired) multi-token collateral tier (Issue #739).
+    pub fn calculate_discounted_fee_bps(env: Env, player: Address, base_fee_bps: u32) -> u32 {
+        if let Some(info) = env
+            .storage()
+            .persistent()
+            .get::<_, PlayerTierInfo>(&DataKey::PlayerTier(player))
+        {
+            if env.ledger().timestamp() <= info.expires_at {
+                return match info.tier {
+                    TierLevel::Gold => base_fee_bps / 2,
+                    TierLevel::Silver => (base_fee_bps.saturating_mul(75)) / 100,
+                    TierLevel::Bronze => (base_fee_bps.saturating_mul(90)) / 100,
+                    TierLevel::Standard => base_fee_bps,
+                };
+            }
+        }
+        base_fee_bps
     }
 
     /// Retrieves current match creation nonce counter (Issue #34).
@@ -1791,8 +2346,7 @@ impl ChessterEscrow {
     /// Schedules an emergency escrow evacuation with a 7-day timelock delay (Issue #285).
     /// Restricted to coordinator admin authority.
     pub fn schedule_emergency_drain(env: Env, recipient: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let unlock_timestamp = env.ledger().timestamp() + EMERGENCY_DRAIN_TIMELOCK_SECS;
         let schedule = (recipient.clone(), unlock_timestamp);
@@ -1808,8 +2362,7 @@ impl ChessterEscrow {
     /// Cancels a previously scheduled emergency drain (Issue #285).
     /// Restricted to coordinator admin authority.
     pub fn cancel_emergency_drain(env: Env) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         env.storage().persistent().remove(&DataKey::DrainSchedule);
         env.events()
@@ -1819,8 +2372,7 @@ impl ChessterEscrow {
     /// Executes a scheduled emergency drain after the 7-day timelock has expired (Issue #285).
     /// Evacuates the contract's entire balance of the specified token to the registered cold recipient.
     pub fn execute_emergency_drain(env: Env, token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let (recipient, unlock_timestamp): (Address, u64) = env
             .storage()
@@ -1989,8 +2541,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `treasury_vault` - Treasury vault wallet contract address.
     pub fn set_treasury_vault(env: Env, treasury_vault: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "trsy_vlt"), &treasury_vault);
@@ -2014,8 +2565,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `fee_bps` - Tournament fee basis points (max 500 = 5%).
     pub fn set_tournament_fee_bps(env: Env, fee_bps: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         if fee_bps > MAX_TOURNAMENT_FEE_BPS {
             panic_with_error!(&env, EscrowError::InvalidWager);
         }
@@ -2089,8 +2639,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `native_token` - Address of native XLM SAC token.
     pub fn set_native_xlm_address(env: Env, native_token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "xlm_tok"), &native_token);
@@ -2132,8 +2681,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `signer` - Address to grant multisig signing authority.
     pub fn add_admin_signer(env: Env, signer: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         let key = Self::signers_key(&env);
         let mut signers = Self::get_signers(&env);
         if !signers.contains(&signer) {
@@ -2149,8 +2697,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `signer` - Address to revoke multisig signing authority.
     pub fn remove_admin_signer(env: Env, signer: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         let key = Self::signers_key(&env);
         let signers = Self::get_signers(&env);
         if !signers.contains(&signer) {
@@ -2212,8 +2759,7 @@ impl ChessterEscrow {
     /// * `admin2` - Second admin address.
     /// * `admin3` - Third admin address.
     pub fn set_multisig_admins(env: Env, admin1: Address, admin2: Address, admin3: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         // Ensure all three addresses are distinct
         if admin1 == admin2 || admin2 == admin3 || admin1 == admin3 {
@@ -2539,8 +3085,7 @@ impl ChessterEscrow {
 
     /// Stores the guardian allowlist and approval threshold for emergency admin actions.
     pub fn set_guardians(env: Env, guardians: Vec<Address>, threshold: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         if threshold == 0 || threshold > guardians.len() {
             panic_with_error!(&env, EscrowError::InvalidWagerLimit);
@@ -2789,43 +3334,141 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `new_wasm_hash` - 32-byte WASM hash of the upgraded contract.
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
         env.deployer()
             .update_current_contract_wasm(new_wasm_hash.clone());
         env.events()
             .publish((symbol_short!("upgraded"), coordinator), new_wasm_hash);
     }
 
+    fn require_upgrade_admin(env: &Env, admin: &Address) {
+        admin.require_auth();
+        if *admin != Self::get_coordinator(env.clone()) && !Self::is_authorized_signer(env, admin) {
+            panic_with_error!(env, EscrowError::UnauthorizedSigner);
+        }
+    }
+
+    /// Proposes a timelocked in-place WASM upgrade (Issue #879).
+    ///
+    /// The proposal becomes executable after `TIMELOCK_DELAY_SECONDS` (48 hours).
+    pub fn propose_upgrade(env: Env, admin: Address, new_wasm_hash: BytesN<32>) {
+        Self::require_upgrade_admin(&env, &admin);
+        if env.storage().instance().has(&DataKey::PendingUpgrade) {
+            panic_with_error!(&env, EscrowErrorExt::UpgradeAlreadyPending);
+        }
+
+        let proposed_at = env.ledger().timestamp();
+        let execute_after = proposed_at
+            .checked_add(TIMELOCK_DELAY_SECONDS)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowError::InvariantViolated));
+        let proposal = UpgradeProposal {
+            new_wasm_hash: new_wasm_hash.clone(),
+            proposed_at,
+            execute_after,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingUpgrade, &proposal);
+        Self::bump_instance_ttl(&env);
+
+        env.events().publish(
+            (symbol_short!("upgrade"), symbol_short!("proposed")),
+            UpgradeProposedEvent {
+                admin,
+                new_wasm_hash,
+                proposed_at,
+                execute_after,
+            },
+        );
+    }
+
+    /// Cancels a pending timelocked WASM upgrade (Issue #879).
+    pub fn cancel_upgrade(env: Env, admin: Address) {
+        Self::require_upgrade_admin(&env, &admin);
+        if !env.storage().instance().has(&DataKey::PendingUpgrade) {
+            panic_with_error!(&env, EscrowErrorExt::NoPendingUpgrade);
+        }
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        Self::bump_instance_ttl(&env);
+        env.events().publish(
+            (symbol_short!("upgrade"), symbol_short!("cancelled")),
+            UpgradeCancelledEvent { admin },
+        );
+    }
+
+    /// Executes a pending WASM upgrade after its 48-hour timelock expires (Issue #879).
+    pub fn execute_upgrade(env: Env, admin: Address) {
+        Self::require_upgrade_admin(&env, &admin);
+        let proposal: UpgradeProposal = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::NoPendingUpgrade));
+        if env.ledger().timestamp() < proposal.execute_after {
+            panic_with_error!(&env, EscrowErrorExt::TimelockNotExpired);
+        }
+
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        Self::bump_instance_ttl(&env);
+        env.events().publish(
+            (symbol_short!("upgrade"), symbol_short!("executed")),
+            UpgradeExecutedEvent {
+                admin,
+                new_wasm_hash: proposal.new_wasm_hash.clone(),
+            },
+        );
+        env.deployer()
+            .update_current_contract_wasm(proposal.new_wasm_hash);
+    }
+
+    /// Returns the pending timelocked WASM upgrade proposal, if any (Issue #879).
+    pub fn get_pending_upgrade(env: Env) -> Option<UpgradeProposal> {
+        env.storage().instance().get(&DataKey::PendingUpgrade)
+    }
+
     // -----------------------------------------------------------------------
     // Balance Invariant Helpers (Issue #42)
     // -----------------------------------------------------------------------
 
-    fn locked_key(env: &Env, token: &Address) -> (Symbol, Address) {
-        (Symbol::new(env, "lk_tok"), token.clone())
+    fn locked_key(token: &Address) -> DataKey {
+        DataKey::TotalLockedBalance(token.clone())
     }
 
     fn add_locked(env: &Env, token: &Address, amount: i128) {
-        let key = Self::locked_key(env, token);
-        let cur = env.storage().instance().get::<_, i128>(&key).unwrap_or(0);
+        let key = Self::locked_key(token);
+        let cur = env.storage().persistent().get::<_, i128>(&key).unwrap_or(0);
         env.storage()
-            .instance()
+            .persistent()
             .set(&key, &checked_add(env, cur, amount));
+        Self::bump_entry_ttl(env, &key);
     }
 
     fn sub_locked(env: &Env, token: &Address, amount: i128) {
-        let key = Self::locked_key(env, token);
-        let cur = env.storage().instance().get::<_, i128>(&key).unwrap_or(0);
+        let key = Self::locked_key(token);
+        let cur = env.storage().persistent().get::<_, i128>(&key).unwrap_or(0);
         env.storage()
-            .instance()
+            .persistent()
             .set(&key, &checked_sub(env, cur, amount));
+        Self::bump_entry_ttl(env, &key);
     }
 
     fn get_locked(env: &Env, token: &Address) -> i128 {
         env.storage()
-            .instance()
-            .get(&Self::locked_key(env, token))
+            .persistent()
+            .get(&Self::locked_key(token))
             .unwrap_or(0)
+    }
+
+    fn record_player_match(env: &Env, player: &Address, match_id: u64) {
+        let key = DataKey::PlayerMatches(player.clone());
+        let mut history: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(env));
+        history.push_back(match_id);
+        env.storage().persistent().set(&key, &history);
+        Self::bump_entry_ttl(env, &key);
     }
 
     /// Asserts the contract token balance covers all currently escrowed (locked)
@@ -2893,8 +3536,7 @@ impl ChessterEscrow {
     /// * `min_wager` - Minimum allowable wager amount (must be > 0).
     /// * `max_wager` - Maximum allowable wager amount (must be >= min_wager).
     pub fn set_wager_limits(env: Env, min_wager: i128, max_wager: i128) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         Self::set_wager_limits_internal(&env, min_wager, max_wager);
     }
 
@@ -2977,15 +3619,13 @@ impl ChessterEscrow {
     /// * `min_wager` - Minimum allowable wager for token (must be > 0).
     /// * `max_wager` - Maximum allowable wager for token (must be >= min_wager).
     pub fn set_token_wager_limits(env: Env, token: Address, min_wager: i128, max_wager: i128) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         Self::set_token_wager_limits_internal(&env, &token, min_wager, max_wager);
     }
 
     /// Removes token-specific wager limits, falling back to global limits (Coordinator only) (Issue #23).
     pub fn remove_token_wager_limits(env: Env, token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let key = (Symbol::new(&env, "tok_wlim"), token);
         env.storage().instance().remove(&key);
@@ -3014,8 +3654,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `scale_bps` - Scale factor in basis points (must be > 0).
     pub fn scale_wager_limits(env: Env, scale_bps: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         if scale_bps == 0 {
             panic_with_error!(&env, EscrowError::InvalidWagerLimit);
@@ -3040,8 +3679,7 @@ impl ChessterEscrow {
 
     /// Scales token-specific wager limits dynamically by a scale factor in basis points (Coordinator only) (Issue #23).
     pub fn scale_token_wager_limits(env: Env, token: Address, scale_bps: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         if scale_bps == 0 {
             panic_with_error!(&env, EscrowError::InvalidWagerLimit);
@@ -3070,16 +3708,14 @@ impl ChessterEscrow {
 
     /// Admin-gated: add a token to the wager-asset whitelist (Issue #40).
     pub fn add_whitelisted_token(env: Env, token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         Self::add_whitelisted_token_with_decimals_internal(&env, token, 7);
     }
 
     /// Admin-gated: whitelist a wager token and record its decimal precision (Issue #504).
     pub fn add_whitelisted_token_decimals(env: Env, token: Address, decimals: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         Self::add_whitelisted_token_with_decimals_internal(&env, token, decimals);
     }
@@ -3113,8 +3749,7 @@ impl ChessterEscrow {
 
     /// Admin-gated: remove a token from the wager-asset whitelist (Issue #40).
     pub fn remove_whitelisted_token(env: Env, token: Address) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let key = Self::whitelist_key(&env);
         let tokens: Vec<Address> = env
@@ -3172,19 +3807,90 @@ impl ChessterEscrow {
         filtered
     }
 
+    #[inline(never)]
     fn bump_instance_ttl(env: &Env) {
         env.storage()
             .instance()
             .extend_ttl(STORAGE_TTL_THRESHOLD, STORAGE_TTL_EXTENDED);
     }
 
+    #[inline(never)]
+    fn transfer_from_contract(env: &Env, token: &Address, to: &Address, amount: i128) {
+        token::Client::new(env, token).transfer(&env.current_contract_address(), to, &amount);
+    }
+
+    #[inline(never)]
+    fn require_coordinator(env: &Env) -> Address {
+        let coordinator = Self::get_coordinator(env.clone());
+        coordinator.require_auth();
+        coordinator
+    }
+
+    #[inline(never)]
+    fn require_not_paused(env: &Env) {
+        if Self::is_paused(env.clone()) {
+            panic_with_error!(env, EscrowError::ContractPaused);
+        }
+    }
+
+    #[inline(never)]
+    fn require_admin(env: &Env, admin: &Address) {
+        admin.require_auth();
+        if *admin != Self::get_coordinator(env.clone()) {
+            panic_with_error!(env, EscrowError::Unauthorized);
+        }
+    }
+
+    #[inline(never)]
+    fn load_metrics(env: &Env) -> PlatformMetrics {
+        env.storage()
+            .persistent()
+            .get::<_, PlatformMetrics>(&DataKey::Metrics)
+            .unwrap_or(PlatformMetrics {
+                total_matches_created: 0,
+                active_matches_count: 0,
+                total_volume_xlm: 0,
+                total_rake_collected: 0,
+            })
+    }
+
+    #[inline(never)]
+    fn save_metrics(env: &Env, metrics: &PlatformMetrics) {
+        env.storage().persistent().set(&DataKey::Metrics, metrics);
+        Self::bump_entry_ttl(env, &DataKey::Metrics);
+    }
+
+    #[inline(never)]
+    fn decrement_active_matches(env: &Env) {
+        let mut metrics = Self::load_metrics(env);
+        metrics.active_matches_count = metrics.active_matches_count.saturating_sub(1);
+        Self::save_metrics(env, &metrics);
+    }
+
+    #[inline(never)]
+    fn add_metrics_volume(env: &Env, token: &Address, amount: i128, new_match: bool) {
+        let mut metrics = Self::load_metrics(env);
+        if new_match {
+            metrics.total_matches_created += 1;
+            metrics.active_matches_count += 1;
+        }
+        let decimals = Self::asset_decimals(env, token);
+        metrics.total_volume_xlm += Self::normalize_wager(env, amount, decimals);
+        Self::save_metrics(env, &metrics);
+    }
+
+    #[inline(never)]
+    fn bump_persistent_val(env: &Env, key: Val) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, STORAGE_TTL_THRESHOLD, STORAGE_TTL_EXTENDED);
+    }
+
     fn bump_entry_ttl<K>(env: &Env, key: &K)
     where
         K: IntoVal<Env, Val>,
     {
-        env.storage()
-            .persistent()
-            .extend_ttl(key, STORAGE_TTL_THRESHOLD, STORAGE_TTL_EXTENDED);
+        Self::bump_persistent_val(env, key.into_val(env));
     }
 
     fn load_match(env: &Env, game_code: &String) -> Match {
@@ -3396,8 +4102,7 @@ impl ChessterEscrow {
     /// asset (Coordinator only) (Issue #431). Validates the fee tier and wager
     /// bounds before persisting, and publishes an `asset_config_updated` event.
     pub fn set_asset_config(env: Env, token: Address, config: AssetConfig) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         // Reuses InvalidWager, mirroring the existing set_fee_bps convention,
         // since EscrowError has no spare case slots (see the comment above).
@@ -3511,6 +4216,119 @@ impl ChessterEscrow {
         Self::create_match_internal(env, game_code, player1, token, amount, max_duration_seconds);
     }
 
+    fn validate_identifier(code: &String) -> Result<(), EscrowErrorExt> {
+        let len = code.len();
+        if !(MIN_GAME_CODE_LEN..=MAX_GAME_CODE_LEN).contains(&len) {
+            return Err(EscrowErrorExt::InvalidGameCode);
+        }
+        let mut buf = [0u8; MAX_GAME_CODE_LEN as usize];
+        let slice = &mut buf[..len as usize];
+        code.copy_into_slice(slice);
+        if !slice
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+        {
+            return Err(EscrowErrorExt::InvalidGameCode);
+        }
+        Ok(())
+    }
+
+    pub fn set_player_daily_cap(env: Env, player: Address, max_daily_wager: i128) {
+        player.require_auth();
+        if max_daily_wager < 0 {
+            panic_with_error!(&env, EscrowError::InvalidWager);
+        }
+
+        let now = env.ledger().timestamp();
+        let key = DataKey::PlayerDailyCap(player);
+        let existing: Option<PlayerDailyCap> = env.storage().persistent().get(&key);
+
+        let Some(mut record) = existing else {
+            if max_daily_wager == 0 {
+                return;
+            }
+            let record = PlayerDailyCap {
+                cap_amount: max_daily_wager,
+                spent_today: 0,
+                window_start: now,
+                pending_cap: None,
+                pending_effective_at: 0,
+            };
+            env.storage().persistent().set(&key, &record);
+            Self::bump_entry_ttl(&env, &key);
+            return;
+        };
+
+        Self::apply_player_daily_cap_state(&mut record, now);
+        let is_removal = record.cap_amount > 0 && max_daily_wager == 0;
+        let is_increase = record.cap_amount > 0 && max_daily_wager > record.cap_amount;
+        if is_removal || is_increase {
+            record.pending_cap = Some(max_daily_wager);
+            record.pending_effective_at = now.saturating_add(DAILY_WAGER_CAP_COOLDOWN_SECS);
+        } else {
+            record.cap_amount = max_daily_wager;
+            record.pending_cap = None;
+            record.pending_effective_at = 0;
+        }
+        env.storage().persistent().set(&key, &record);
+        Self::bump_entry_ttl(&env, &key);
+    }
+
+    pub fn get_player_daily_cap(env: Env, player: Address) -> Option<PlayerDailyCap> {
+        let key = DataKey::PlayerDailyCap(player);
+        let mut record: PlayerDailyCap = env.storage().persistent().get(&key)?;
+        if Self::apply_player_daily_cap_state(&mut record, env.ledger().timestamp()) {
+            env.storage().persistent().set(&key, &record);
+            Self::bump_entry_ttl(&env, &key);
+        }
+        Some(record)
+    }
+
+    fn apply_player_daily_cap_state(record: &mut PlayerDailyCap, now: u64) -> bool {
+        let mut changed = false;
+
+        if record.pending_effective_at > 0 && now >= record.pending_effective_at {
+            if let Some(pending_cap) = record.pending_cap {
+                record.cap_amount = pending_cap;
+            }
+            record.pending_cap = None;
+            record.pending_effective_at = 0;
+            changed = true;
+        }
+
+        if record.window_start == 0 {
+            record.window_start = now;
+            changed = true;
+        } else if now
+            >= record
+                .window_start
+                .saturating_add(DAILY_WAGER_CAP_WINDOW_SECS)
+        {
+            record.spent_today = 0;
+            record.window_start = now;
+            changed = true;
+        }
+
+        changed
+    }
+
+    fn enforce_player_daily_cap(env: &Env, player: &Address, amount: i128) {
+        let key = DataKey::PlayerDailyCap(player.clone());
+        let Some(mut record) = env.storage().persistent().get::<_, PlayerDailyCap>(&key) else {
+            return;
+        };
+
+        Self::apply_player_daily_cap_state(&mut record, env.ledger().timestamp());
+        let next_spent = checked_add(env, record.spent_today, amount);
+        if record.cap_amount > 0 && next_spent > record.cap_amount {
+            panic_with_error!(env, EscrowError::WagerAboveMaximum);
+        }
+
+        record.spent_today = next_spent;
+        env.storage().persistent().set(&key, &record);
+        Self::bump_entry_ttl(env, &key);
+    }
+
     fn create_match_internal(
         env: Env,
         game_code: String,
@@ -3519,21 +4337,28 @@ impl ChessterEscrow {
         amount: i128,
         max_duration_seconds: u64,
     ) {
-        acquire_reentrancy(&env);
+        let _guard = ReentrancyGuard::new(&env);
         player1.require_auth();
+
+        if let Err(err) = Self::validate_identifier(&game_code) {
+            panic_with_error!(&env, err);
+        }
 
         if !(MIN_MATCH_DURATION_SECS..=MAX_MATCH_DURATION_SECS).contains(&max_duration_seconds) {
             panic_with_error!(&env, EscrowError::InvalidMatchDuration);
         }
 
-        if Self::is_paused(env.clone()) {
-            panic_with_error!(&env, EscrowError::ContractPaused);
+        Self::require_not_paused(&env);
+
+        if Self::is_asset_deprecated(env.clone(), token.clone()) {
+            panic_with_error!(&env, EscrowErrorExt::AssetDeprecated);
         }
 
         if env.storage().persistent().has(&game_code) {
             panic_with_error!(&env, EscrowError::MatchAlreadyExists);
         }
         Self::validate_wager_amount(&env, &token, amount);
+        Self::enforce_player_daily_cap(&env, &player1, amount);
 
         let player1_key = (Symbol::new(&env, "act_m"), player1.clone());
         let active_matches: Vec<String> = env
@@ -3569,28 +4394,15 @@ impl ChessterEscrow {
             max_duration_seconds,
             cancellation_proposed_by: None,
             cancellation_proposed_at: None,
+            proposed_winner: None,
+            challenge_until_ledger: 0,
         };
 
         env.storage().persistent().set(&game_code, &m);
         Self::bump_entry_ttl(&env, &game_code);
 
         // Update platform metrics (Issue #288)
-        let mut metrics = env
-            .storage()
-            .persistent()
-            .get::<_, PlatformMetrics>(&DataKey::Metrics)
-            .unwrap_or(PlatformMetrics {
-                total_matches_created: 0,
-                active_matches_count: 0,
-                total_volume_xlm: 0,
-                total_rake_collected: 0,
-            });
-        metrics.total_matches_created += 1;
-        metrics.active_matches_count += 1;
-        let decimals = Self::asset_decimals(&env, &token);
-        metrics.total_volume_xlm += Self::normalize_wager(&env, amount, decimals);
-        env.storage().persistent().set(&DataKey::Metrics, &metrics);
-        Self::bump_entry_ttl(&env, &DataKey::Metrics);
+        Self::add_metrics_volume(&env, &token, amount, true);
 
         let mut updated_matches = active_matches.clone();
         updated_matches.push_back(game_code.clone());
@@ -3598,6 +4410,7 @@ impl ChessterEscrow {
             .persistent()
             .set(&player1_key, &updated_matches);
         Self::bump_entry_ttl(&env, &player1_key);
+        Self::record_player_match(&env, &player1, next_nonce);
         Self::bump_instance_ttl(&env);
 
         emit_match_event(
@@ -3617,9 +4430,9 @@ impl ChessterEscrow {
                 player1,
                 token,
                 wager_amount: amount,
+                max_duration_seconds,
             },
         );
-        release_reentrancy(&env);
     }
 
     /// Joins an existing pending match and deposits Player 2's wager.
@@ -3633,17 +4446,19 @@ impl ChessterEscrow {
     }
 
     fn join_match_internal(env: Env, game_code: String, player2: Address) {
-        acquire_reentrancy(&env);
+        let _guard = ReentrancyGuard::new(&env);
         player2.require_auth();
 
-        if Self::is_paused(env.clone()) {
-            panic_with_error!(&env, EscrowError::ContractPaused);
-        }
+        Self::require_not_paused(&env);
 
         let mut m = Self::load_match(&env, &game_code);
 
         if m.status != MatchStatus::Pending {
             panic_with_error!(&env, EscrowError::MatchNotPending);
+        }
+
+        if Self::is_asset_deprecated(env.clone(), m.token.clone()) {
+            panic_with_error!(&env, EscrowErrorExt::AssetDeprecated);
         }
 
         let timeout = if m.max_duration_seconds > 0 {
@@ -3673,10 +4488,17 @@ impl ChessterEscrow {
             panic_with_error!(&env, EscrowError::MaxActiveMatchesReached);
         }
 
+        Self::enforce_player_daily_cap(&env, &player2, m.wager_amount);
+
         Self::deposit_wager(&env, &m.token, &player2, m.wager_amount);
         env.events().publish(
-            (Symbol::new(&env, "match_joined"), m.nonce),
+            (
+                Symbol::new(&env, "v1"),
+                symbol_short!("joined"),
+                game_code.clone(),
+            ),
             MatchJoinedEvent {
+                game_code: game_code.clone(),
                 match_id: m.nonce,
                 token: m.token.clone(),
                 player_black: player2.clone(),
@@ -3693,20 +4515,7 @@ impl ChessterEscrow {
         Self::bump_entry_ttl(&env, &game_code);
 
         // Update platform metrics volume (Issue #288)
-        let mut metrics = env
-            .storage()
-            .persistent()
-            .get::<_, PlatformMetrics>(&DataKey::Metrics)
-            .unwrap_or(PlatformMetrics {
-                total_matches_created: 0,
-                active_matches_count: 0,
-                total_volume_xlm: 0,
-                total_rake_collected: 0,
-            });
-        let decimals = Self::asset_decimals(&env, &m.token);
-        metrics.total_volume_xlm += Self::normalize_wager(&env, m.wager_amount, decimals);
-        env.storage().persistent().set(&DataKey::Metrics, &metrics);
-        Self::bump_entry_ttl(&env, &DataKey::Metrics);
+        Self::add_metrics_volume(&env, &m.token, m.wager_amount, false);
 
         let mut updated_matches = active_matches.clone();
         updated_matches.push_back(game_code.clone());
@@ -3714,6 +4523,7 @@ impl ChessterEscrow {
             .persistent()
             .set(&player2_key, &updated_matches);
         Self::bump_entry_ttl(&env, &player2_key);
+        Self::record_player_match(&env, &player2, m.nonce);
 
         emit_match_event(
             &env,
@@ -3742,7 +4552,6 @@ impl ChessterEscrow {
                 total_staked: m.total_staked,
             },
         );
-        release_reentrancy(&env);
     }
 
     /// Places a spectator side bet backing one player of a match (Issues #35, #459).
@@ -3775,7 +4584,12 @@ impl ChessterEscrow {
         }
 
         let timeout = Self::get_match_timeout(env.clone());
-        if env.ledger().timestamp() >= m.created_at + timeout {
+        let expires_at = m.created_at.saturating_add(timeout);
+        let cutoff = Self::get_side_bet_cutoff(env.clone());
+        if cutoff > 0 && env.ledger().timestamp().saturating_add(cutoff) >= expires_at {
+            panic_with_error!(&env, EscrowError::SideBetClosed);
+        }
+        if env.ledger().timestamp() >= expires_at {
             panic_with_error!(&env, EscrowError::MatchExpired);
         }
 
@@ -3794,12 +4608,52 @@ impl ChessterEscrow {
         if token != m.token {
             panic_with_error!(&env, EscrowErrorExt::SideBetTokenMismatch);
         }
+        if Self::is_asset_deprecated(env.clone(), token.clone()) {
+            panic_with_error!(&env, EscrowErrorExt::AssetDeprecated);
+        }
         Self::validate_wager_amount(&env, &token, amount);
 
         let mut ledger = Self::side_bet_ledger(&env, &game_code)
             .unwrap_or_else(|| Self::new_side_bet_ledger(&game_code, &token));
         if ledger.betting_closed {
             panic_with_error!(&env, EscrowError::SideBetClosed);
+        }
+
+        if let Some(limits) = env
+            .storage()
+            .persistent()
+            .get::<_, SideBetLimits>(&DataKey::SideBetLimits(token.clone()))
+        {
+            if amount < limits.min_bet {
+                panic_with_error!(&env, EscrowErrorExt::SideBetBelowMinimum);
+            }
+            let white_stake: i128 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::SideBetStake(
+                    game_code.clone(),
+                    bettor.clone(),
+                    PlayerColor::White,
+                ))
+                .unwrap_or(0);
+            let black_stake: i128 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::SideBetStake(
+                    game_code.clone(),
+                    bettor.clone(),
+                    PlayerColor::Black,
+                ))
+                .unwrap_or(0);
+            let existing_user_stake = checked_add(&env, white_stake, black_stake);
+            let next_user_stake = checked_add(&env, existing_user_stake, amount);
+            if next_user_stake > limits.max_bet_per_bettor {
+                panic_with_error!(&env, EscrowErrorExt::SideBetExceedsMaxPerBettor);
+            }
+            let next_pool_total = checked_add(&env, ledger.outstanding, amount);
+            if next_pool_total > limits.max_pool_total {
+                panic_with_error!(&env, EscrowErrorExt::SideBetPoolCapReached);
+            }
         }
 
         Self::deposit_wager(&env, &token, &bettor, amount);
@@ -3835,8 +4689,7 @@ impl ChessterEscrow {
 
     /// Stops new side bets on a live match, e.g. once the game reaches move 10 (Coordinator only) (Issue #459).
     pub fn close_side_betting(env: Env, game_code: String) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let m = Self::load_match(&env, &game_code);
         if m.status != MatchStatus::Pending && m.status != MatchStatus::Active {
@@ -3847,6 +4700,14 @@ impl ChessterEscrow {
             .unwrap_or_else(|| Self::new_side_bet_ledger(&game_code, &m.token));
         ledger.betting_closed = true;
         Self::store_side_bet_ledger(&env, &ledger);
+
+        env.events().publish(
+            (symbol_short!("side_cls"), game_code.clone()),
+            SideBetClosedEvent {
+                game_code,
+                closed_at: env.ledger().timestamp(),
+            },
+        );
     }
 
     /// Withdraws everything a spectator is owed from a settled side pool (Issue #459).
@@ -3906,15 +4767,15 @@ impl ChessterEscrow {
         Self::sub_locked(&env, &ledger.token, released);
         Self::store_side_bet_ledger(&env, &ledger);
 
-        let token_client = token::Client::new(&env, &ledger.token);
         if payout > 0 {
-            token_client.transfer(&env.current_contract_address(), &bettor, &payout);
+            Self::transfer_from_contract(&env, &ledger.token, &bettor, payout);
         }
         if treasury_remainder > 0 {
-            token_client.transfer(
-                &env.current_contract_address(),
+            Self::transfer_from_contract(
+                &env,
+                &ledger.token,
                 &Self::side_bet_fee_recipient(&env),
-                &treasury_remainder,
+                treasury_remainder,
             );
         }
         Self::assert_balance_invariant(&env, &ledger.token);
@@ -3922,19 +4783,28 @@ impl ChessterEscrow {
         env.events().publish(
             (symbol_short!("side_clm"), game_code.clone()),
             SideBetClaimedEvent {
-                game_code,
-                bettor,
+                game_code: game_code.clone(),
+                bettor: bettor.clone(),
                 payout,
                 treasury_remainder,
             },
         );
+        if ledger.outcome == SideBetOutcome::Refund {
+            env.events().publish(
+                (symbol_short!("side_ref"), game_code.clone()),
+                SideBetRefundedEvent {
+                    game_code,
+                    bettor,
+                    amount: payout,
+                },
+            );
+        }
         payout
     }
 
     /// Sets the protocol fee taken from losing side pools, at most `MAX_SIDE_BET_FEE_BPS` (Coordinator only) (Issue #459).
     pub fn set_side_bet_fee_bps(env: Env, fee_bps: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         // Reuses InvalidWager, mirroring the existing set_fee_bps convention.
         if fee_bps > MAX_SIDE_BET_FEE_BPS {
             panic_with_error!(&env, EscrowError::InvalidWager);
@@ -3956,6 +4826,32 @@ impl ChessterEscrow {
     /// Side pool for a match, if any bets were placed or betting was closed (Issue #459).
     pub fn get_side_bet_ledger(env: Env, game_code: String) -> Option<SideBetLedger> {
         Self::side_bet_ledger(&env, &game_code)
+    }
+
+    /// Returns a single read-only summary of a match's side-betting market.
+    pub fn get_match_side_bet_summary(env: Env, game_code: String) -> SideBetSummary {
+        let ledger = Self::side_bet_ledger(&env, &game_code);
+        SideBetSummary {
+            total_white_bets: ledger.as_ref().map_or(0, |value| value.total_white_bets),
+            total_black_bets: ledger.as_ref().map_or(0, |value| value.total_black_bets),
+            betting_closed: ledger.as_ref().is_some_and(|value| value.betting_closed),
+            fee_bps: Self::get_side_bet_fee_bps(env),
+        }
+    }
+
+    /// Configures how many seconds before match expiration side betting closes (Coordinator only).
+    pub fn set_side_bet_cutoff(env: Env, secs: u64) {
+        Self::require_coordinator(&env);
+        env.storage().instance().set(&DataKey::SideBetCutoff, &secs);
+        Self::bump_instance_ttl(&env);
+    }
+
+    /// Returns the configured side-bet cutoff window in seconds; zero disables the cutoff.
+    pub fn get_side_bet_cutoff(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::SideBetCutoff)
+            .unwrap_or(0)
     }
 
     /// Unclaimed stake a bettor holds on one side of a match (Issue #459).
@@ -4063,11 +4959,8 @@ impl ChessterEscrow {
                 Self::sub_locked(env, &ledger.token, fee);
                 Self::store_side_bet_ledger(env, &ledger);
                 if fee > 0 {
-                    token::Client::new(env, &ledger.token).transfer(
-                        &env.current_contract_address(),
-                        &Self::side_bet_fee_recipient(env),
-                        &fee,
-                    );
+                    let fee_recipient = Self::side_bet_fee_recipient(env);
+                    Self::route_protocol_fee(env, &ledger.token, fee, &fee_recipient);
                 }
             }
             // Draws, refunds and results nobody backed return every stake without a fee.
@@ -4100,7 +4993,6 @@ impl ChessterEscrow {
         );
         Self::sub_locked(env, &m.token, total);
 
-        let token_client = token::Client::new(env, &m.token);
         let winning_staked = match winner {
             Some(w) if *w == m.player1 => pool.total_player1_side_staked,
             Some(_) => pool.total_player2_side_staked,
@@ -4116,7 +5008,7 @@ impl ChessterEscrow {
                 }
                 _ => bet.amount,
             };
-            token_client.transfer(&env.current_contract_address(), &bet.spectator, &amount);
+            Self::transfer_from_contract(env, &m.token, &bet.spectator, amount);
         }
         Self::bump_entry_ttl(env, &pool_key);
     }
@@ -4177,10 +5069,9 @@ impl ChessterEscrow {
 
         if is_canceled {
             Self::assert_balance_invariant(&env, &m.token);
-            let token_client = token::Client::new(&env, &m.token);
-            token_client.transfer(&env.current_contract_address(), &m.player1, &m.wager_amount);
+            Self::transfer_from_contract(&env, &m.token, &m.player1, m.wager_amount);
             if let Some(p2) = m.player2.clone() {
-                token_client.transfer(&env.current_contract_address(), &p2, &m.wager_amount);
+                Self::transfer_from_contract(&env, &m.token, &p2, m.wager_amount);
             }
 
             Self::sub_locked(&env, &m.token, m.total_staked);
@@ -4191,19 +5082,7 @@ impl ChessterEscrow {
             Self::remove_from_active_lists(&env, &game_code, &m);
 
             // Update platform metrics (Issue #288)
-            let mut metrics = env
-                .storage()
-                .persistent()
-                .get::<_, PlatformMetrics>(&DataKey::Metrics)
-                .unwrap_or(PlatformMetrics {
-                    total_matches_created: 0,
-                    active_matches_count: 0,
-                    total_volume_xlm: 0,
-                    total_rake_collected: 0,
-                });
-            metrics.active_matches_count = metrics.active_matches_count.saturating_sub(1);
-            env.storage().persistent().set(&DataKey::Metrics, &metrics);
-            Self::bump_entry_ttl(&env, &DataKey::Metrics);
+            Self::decrement_active_matches(&env);
 
             Self::emit_match_cancelled(&env, &game_code, &m, Symbol::new(&env, "mutual"));
         }
@@ -4222,48 +5101,66 @@ impl ChessterEscrow {
         player1.require_auth();
         let _guard = ReentrancyGuard::new(&env);
 
-        let mut m = Self::load_match(&env, &game_code);
+        let m = Self::load_match(&env, &game_code);
 
         if m.player1 != player1 {
             panic_with_error!(&env, EscrowError::Unauthorized);
         }
+        Self::refund_unjoined_match(&env, &game_code, m, Symbol::new(&env, "cancelled"));
+    }
+
+    /// Lets the creator of a match that nobody has joined cancel it and reclaim the wager once
+    /// `CREATOR_CANCEL_WINDOW_SECS` (24 hours) has passed since creation (Issue #666). This keeps
+    /// funds from staying locked when the coordinator is unavailable.
+    ///
+    /// # Arguments
+    /// * `env` - Environment reference.
+    /// * `creator` - Address of the match creator (must be `player1`).
+    /// * `game_code` - Unique match game code.
+    pub fn creator_cancel_expired_match(env: Env, creator: Address, game_code: String) {
+        creator.require_auth();
+        let _guard = ReentrancyGuard::new(&env);
+
+        let m = Self::load_match(&env, &game_code);
+
+        if m.player1 != creator {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+        let unlock_at = m.created_at.saturating_add(CREATOR_CANCEL_WINDOW_SECS);
+        if env.ledger().timestamp() < unlock_at {
+            panic_with_error!(&env, EscrowErrorExt::MatchNotExpired);
+        }
+        Self::refund_unjoined_match(&env, &game_code, m, Symbol::new(&env, "expired"));
+    }
+
+    /// Refunds the creator's wager on a match that has not been joined, marks it `Refunded`,
+    /// and emits a `MatchCancelledEvent` with `reason`. Callers must already have required the
+    /// creator's auth and checked that the caller is the match creator.
+    fn refund_unjoined_match(env: &Env, game_code: &String, mut m: Match, reason: Symbol) {
         if m.status != MatchStatus::Pending {
-            panic_with_error!(&env, EscrowError::MatchNotPending);
+            panic_with_error!(env, EscrowError::MatchNotPending);
         }
         if m.player2.is_some() {
-            panic_with_error!(&env, EscrowError::AlreadyJoined);
+            panic_with_error!(env, EscrowError::AlreadyJoined);
         }
 
-        Self::assert_balance_invariant(&env, &m.token);
-        let token_client = token::Client::new(&env, &m.token);
-        token_client.transfer(&env.current_contract_address(), &m.player1, &m.wager_amount);
+        Self::assert_balance_invariant(env, &m.token);
+        Self::transfer_from_contract(env, &m.token, &m.player1, m.wager_amount);
 
-        Self::sub_locked(&env, &m.token, m.total_staked);
-        Self::settle_side_bets(&env, &game_code, &m, None);
-        Self::assert_balance_invariant(&env, &m.token);
+        Self::sub_locked(env, &m.token, m.total_staked);
+        Self::settle_side_bets(env, game_code, &m, None);
+        Self::assert_balance_invariant(env, &m.token);
 
         m.status = MatchStatus::Refunded;
-        Self::remove_from_active_lists(&env, &game_code, &m);
+        Self::remove_from_active_lists(env, game_code, &m);
 
         // Update platform metrics (Issue #288)
-        let mut metrics = env
-            .storage()
-            .persistent()
-            .get::<_, PlatformMetrics>(&DataKey::Metrics)
-            .unwrap_or(PlatformMetrics {
-                total_matches_created: 0,
-                active_matches_count: 0,
-                total_volume_xlm: 0,
-                total_rake_collected: 0,
-            });
-        metrics.active_matches_count = metrics.active_matches_count.saturating_sub(1);
-        env.storage().persistent().set(&DataKey::Metrics, &metrics);
-        Self::bump_entry_ttl(&env, &DataKey::Metrics);
+        Self::decrement_active_matches(env);
 
-        env.storage().persistent().set(&game_code, &m);
-        Self::bump_entry_ttl(&env, &game_code);
+        env.storage().persistent().set(game_code, &m);
+        Self::bump_entry_ttl(env, game_code);
 
-        Self::emit_match_cancelled(&env, &game_code, &m, Symbol::new(&env, "cancelled"));
+        Self::emit_match_cancelled(env, game_code, &m, reason);
     }
 
     /// Requests a cooperative mutual draw for an active match (Issue #20).
@@ -4397,8 +5294,7 @@ impl ChessterEscrow {
     /// * `winner` - Optional winner address, or None for a draw.
     pub fn resolve_match(env: Env, game_code: String, winner: Option<Address>) {
         let _guard = ReentrancyGuard::new(&env);
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
 
         Self::ensure_dispute_not_locked(&env, &game_code);
 
@@ -4490,8 +5386,7 @@ impl ChessterEscrow {
     /// Coordinator forfeits an active match on behalf of a disconnected/timing out player (Issue #39).
     pub fn forfeit_match(env: Env, game_code: String, forfeiting_player: Address) {
         let _guard = ReentrancyGuard::new(&env);
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
 
         Self::ensure_dispute_not_locked(&env, &game_code);
 
@@ -4576,8 +5471,6 @@ impl ChessterEscrow {
         m: &mut Match,
         winner: Option<Address>,
     ) -> i128 {
-        let token_client = token::Client::new(env, &m.token);
-
         Self::assert_balance_invariant(env, &m.token);
 
         if let Some(w) = winner.clone() {
@@ -4593,7 +5486,9 @@ impl ChessterEscrow {
         // a window where the match still looks unresolved. ---
         let admin_fee: i128 = if let Some(ref w) = winner {
             let admin_bps = Self::get_effective_fee_bps(env.clone(), w.clone());
-            let standard_fee = Self::normalized_fee(env, &m.token, m.total_staked, admin_bps);
+            let discounted_bps =
+                Self::calculate_discounted_fee_bps(env.clone(), w.clone(), admin_bps);
+            let standard_fee = Self::normalized_fee(env, &m.token, m.total_staked, discounted_bps);
             // Issue #578: apply the tier discount of the match creator
             // (`player1`), the match organizer, to the standard protocol fee.
             Self::organizer_discounted_fee(env, standard_fee, &m.player1)
@@ -4612,11 +5507,54 @@ impl ChessterEscrow {
         // --- INTERACTIONS: external token transfers only after state is final. ---
         if let Some(w) = winner.clone() {
             let winner_pay = checked_sub(env, m.total_staked, admin_fee);
-            token_client.transfer(&env.current_contract_address(), &w, &winner_pay);
+            Self::transfer_from_contract(env, &m.token, &w, winner_pay);
             let fee_recipient =
                 Self::get_treasury_vault(env.clone()).unwrap_or_else(|| coordinator.clone());
             if admin_fee > 0 {
-                token_client.transfer(&env.current_contract_address(), &fee_recipient, &admin_fee);
+                let share_bps: u32 = env
+                    .storage()
+                    .instance()
+                    .get(&DataKey::ReferralShareBps)
+                    .unwrap_or(0);
+                let mut treasury_fee = admin_fee;
+                if share_bps > 0 {
+                    let loser = if w == m.player1 {
+                        m.player2.clone().unwrap_or_else(|| m.player1.clone())
+                    } else {
+                        m.player1.clone()
+                    };
+                    if let Some(referrer) = env
+                        .storage()
+                        .persistent()
+                        .get::<_, Address>(&DataKey::PlayerReferrer(loser))
+                    {
+                        let referrer_cut =
+                            checked_mul_div(env, admin_fee, share_bps as i128, BPS_DENOMINATOR);
+                        if referrer_cut > 0 {
+                            treasury_fee = checked_sub(env, admin_fee, referrer_cut);
+                            let bal_key =
+                                DataKey::ReferralBalance(referrer.clone(), m.token.clone());
+                            let prev: i128 = env.storage().persistent().get(&bal_key).unwrap_or(0);
+                            env.storage()
+                                .persistent()
+                                .set(&bal_key, &checked_add(env, prev, referrer_cut));
+                            Self::bump_entry_ttl(env, &bal_key);
+                            Self::add_locked(env, &m.token, referrer_cut);
+                            env.events().publish(
+                                (symbol_short!("referral"), symbol_short!("accrued")),
+                                ReferralFeeAccruedEvent {
+                                    game_code: game_code.clone(),
+                                    referrer,
+                                    token: m.token.clone(),
+                                    amount: referrer_cut,
+                                },
+                            );
+                        }
+                    }
+                }
+                if treasury_fee > 0 {
+                    Self::route_protocol_fee(env, &m.token, treasury_fee, &fee_recipient);
+                }
                 let fee_key = DataKey::TotalFeesCollected(m.token.clone());
                 let total = env
                     .storage()
@@ -4625,13 +5563,17 @@ impl ChessterEscrow {
                     .unwrap_or(0);
                 env.storage()
                     .persistent()
-                    .set(&fee_key, &checked_add(env, total, admin_fee));
+                    .set(&fee_key, &checked_add(env, total, treasury_fee));
                 Self::bump_entry_ttl(env, &fee_key);
+                env.events().publish(
+                    (symbol_short!("escrow"), symbol_short!("fee_paid")),
+                    (m.nonce, m.token.clone(), treasury_fee, fee_recipient),
+                );
             }
         } else {
-            token_client.transfer(&env.current_contract_address(), &m.player1, &m.wager_amount);
+            Self::transfer_from_contract(env, &m.token, &m.player1, m.wager_amount);
             if let Some(p2) = m.player2.clone() {
-                token_client.transfer(&env.current_contract_address(), &p2, &m.wager_amount);
+                Self::transfer_from_contract(env, &m.token, &p2, m.wager_amount);
             }
         }
 
@@ -4674,20 +5616,10 @@ impl ChessterEscrow {
             }
         }
         // Update platform metrics (Issue #288)
-        let mut metrics = env
-            .storage()
-            .persistent()
-            .get::<_, PlatformMetrics>(&DataKey::Metrics)
-            .unwrap_or(PlatformMetrics {
-                total_matches_created: 0,
-                active_matches_count: 0,
-                total_volume_xlm: 0,
-                total_rake_collected: 0,
-            });
+        let mut metrics = Self::load_metrics(env);
         metrics.active_matches_count = metrics.active_matches_count.saturating_sub(1);
         metrics.total_rake_collected += admin_fee;
-        env.storage().persistent().set(&DataKey::Metrics, &metrics);
-        Self::bump_entry_ttl(env, &DataKey::Metrics);
+        Self::save_metrics(env, &metrics);
 
         admin_fee
     }
@@ -4709,8 +5641,7 @@ impl ChessterEscrow {
     /// * `env` - Environment reference.
     /// * `timeout_secs` - Timeout duration in seconds (must be > 0).
     pub fn set_match_timeout(env: Env, timeout_secs: u64) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         if timeout_secs == 0 {
             panic_with_error!(&env, EscrowError::InvalidWager);
@@ -4852,8 +5783,7 @@ impl ChessterEscrow {
     /// * `u32` - Number of expired matches successfully refunded.
     pub fn auto_claim_expired_matches(env: Env, game_codes: Vec<String>) -> u32 {
         let _guard = ReentrancyGuard::new(&env);
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let mut count: u32 = 0;
         let now = env.ledger().timestamp();
@@ -4889,8 +5819,7 @@ impl ChessterEscrow {
     /// whole batch (Issue #503).
     pub fn batch_refund_expired(env: Env, game_codes: Vec<String>) -> u32 {
         let _guard = ReentrancyGuard::new(&env);
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         if game_codes.is_empty() || game_codes.len() > MAX_BATCH_REFUNDS {
             panic_with_error!(&env, EscrowError::InvalidBatchSize);
@@ -5016,17 +5945,7 @@ impl ChessterEscrow {
     /// # Returns
     /// * `Result<PlatformMetrics, EscrowError>` - Aggregated platform counters.
     pub fn get_platform_metrics(env: Env) -> Result<PlatformMetrics, EscrowError> {
-        let metrics = env
-            .storage()
-            .persistent()
-            .get::<_, PlatformMetrics>(&DataKey::Metrics)
-            .unwrap_or(PlatformMetrics {
-                total_matches_created: 0,
-                active_matches_count: 0,
-                total_volume_xlm: 0,
-                total_rake_collected: 0,
-            });
-        Ok(metrics)
+        Ok(Self::load_metrics(&env))
     }
 
     /// Records a sponsored player deposit invocation funded by a sponsor keypair (Issue #289).
@@ -5045,11 +5964,9 @@ impl ChessterEscrow {
         amount: i128,
     ) {
         sponsor.require_auth();
-        acquire_reentrancy(&env);
+        let _guard = ReentrancyGuard::new(&env);
 
-        if Self::is_paused(env.clone()) {
-            panic_with_error!(&env, EscrowError::ContractPaused);
-        }
+        Self::require_not_paused(&env);
 
         if amount <= 0 {
             panic_with_error!(&env, EscrowError::InvalidWager);
@@ -5101,20 +6018,7 @@ impl ChessterEscrow {
             Self::bump_entry_ttl(&env, &player2_key);
 
             // Update platform metrics volume
-            let mut metrics = env
-                .storage()
-                .persistent()
-                .get::<_, PlatformMetrics>(&DataKey::Metrics)
-                .unwrap_or(PlatformMetrics {
-                    total_matches_created: 0,
-                    active_matches_count: 0,
-                    total_volume_xlm: 0,
-                    total_rake_collected: 0,
-                });
-            let decimals = Self::asset_decimals(&env, &m.token);
-            metrics.total_volume_xlm += Self::normalize_wager(&env, amount, decimals);
-            env.storage().persistent().set(&DataKey::Metrics, &metrics);
-            Self::bump_entry_ttl(&env, &DataKey::Metrics);
+            Self::add_metrics_volume(&env, &m.token, amount, false);
 
             // Record cumulative sponsorship for player
             let sp_key = (Symbol::new(&env, "sp_exp"), player.clone());
@@ -5201,6 +6105,8 @@ impl ChessterEscrow {
                 max_duration_seconds: MATCH_EXPIRATION_SECS,
                 cancellation_proposed_by: None,
                 cancellation_proposed_at: None,
+                proposed_winner: None,
+                challenge_until_ledger: 0,
             };
 
             env.storage().persistent().set(&game_code, &m);
@@ -5214,22 +6120,7 @@ impl ChessterEscrow {
             Self::bump_entry_ttl(&env, &player1_key);
             Self::bump_instance_ttl(&env);
 
-            let mut metrics = env
-                .storage()
-                .persistent()
-                .get::<_, PlatformMetrics>(&DataKey::Metrics)
-                .unwrap_or(PlatformMetrics {
-                    total_matches_created: 0,
-                    active_matches_count: 0,
-                    total_volume_xlm: 0,
-                    total_rake_collected: 0,
-                });
-            metrics.total_matches_created += 1;
-            metrics.active_matches_count += 1;
-            let decimals = Self::asset_decimals(&env, &token);
-            metrics.total_volume_xlm += Self::normalize_wager(&env, amount, decimals);
-            env.storage().persistent().set(&DataKey::Metrics, &metrics);
-            Self::bump_entry_ttl(&env, &DataKey::Metrics);
+            Self::add_metrics_volume(&env, &token, amount, true);
 
             let sp_key = (Symbol::new(&env, "sp_exp"), player.clone());
             let current_sponsored: i128 = env.storage().persistent().get(&sp_key).unwrap_or(0);
@@ -5249,6 +6140,7 @@ impl ChessterEscrow {
                     player1: player.clone(),
                     token,
                     wager_amount: amount,
+                    max_duration_seconds: MATCH_EXPIRATION_SECS,
                 },
             );
 
@@ -5266,8 +6158,6 @@ impl ChessterEscrow {
                 },
             );
         }
-
-        release_reentrancy(&env);
     }
 
     /// Returns cumulative sponsored deposit amount received by a player (Issue #289).
@@ -5413,13 +6303,11 @@ impl ChessterEscrow {
     }
 
     fn execute_refund(env: &Env, game_code: &String, m: &mut Match, reason: Symbol) {
-        let token_client = token::Client::new(env, &m.token);
-
         Self::assert_balance_invariant(env, &m.token);
 
-        token_client.transfer(&env.current_contract_address(), &m.player1, &m.wager_amount);
+        Self::transfer_from_contract(env, &m.token, &m.player1, m.wager_amount);
         if let Some(p2) = m.player2.clone() {
-            token_client.transfer(&env.current_contract_address(), &p2, &m.wager_amount);
+            Self::transfer_from_contract(env, &m.token, &p2, m.wager_amount);
         }
 
         Self::sub_locked(env, &m.token, m.total_staked);
@@ -5433,19 +6321,7 @@ impl ChessterEscrow {
         Self::remove_from_active_lists(env, game_code, m);
 
         // Update platform metrics (Issue #288)
-        let mut metrics = env
-            .storage()
-            .persistent()
-            .get::<_, PlatformMetrics>(&DataKey::Metrics)
-            .unwrap_or(PlatformMetrics {
-                total_matches_created: 0,
-                active_matches_count: 0,
-                total_volume_xlm: 0,
-                total_rake_collected: 0,
-            });
-        metrics.active_matches_count = metrics.active_matches_count.saturating_sub(1);
-        env.storage().persistent().set(&DataKey::Metrics, &metrics);
-        Self::bump_entry_ttl(env, &DataKey::Metrics);
+        Self::decrement_active_matches(env);
 
         emit_match_event(
             env,
@@ -5479,8 +6355,6 @@ impl ChessterEscrow {
     /// Splits an Active match's remaining locked collateral evenly between both players and marks
     /// the match `EmergencyRefunded`, bypassing the coordinator-settlement path entirely (Issue #433).
     fn execute_emergency_refund(env: &Env, game_code: &String, m: &mut Match) {
-        let token_client = token::Client::new(env, &m.token);
-
         Self::assert_balance_invariant(env, &m.token);
 
         let p2 = m
@@ -5490,8 +6364,8 @@ impl ChessterEscrow {
 
         let half_wager = m.total_staked / 2;
         let remaining_half = m.total_staked - half_wager;
-        token_client.transfer(&env.current_contract_address(), &m.player1, &half_wager);
-        token_client.transfer(&env.current_contract_address(), &p2, &remaining_half);
+        Self::transfer_from_contract(env, &m.token, &m.player1, half_wager);
+        Self::transfer_from_contract(env, &m.token, &p2, remaining_half);
 
         Self::sub_locked(env, &m.token, m.total_staked);
         Self::settle_side_bets(env, game_code, m, None);
@@ -5504,19 +6378,7 @@ impl ChessterEscrow {
         Self::remove_from_active_lists(env, game_code, m);
 
         // Update platform metrics (Issue #288)
-        let mut metrics = env
-            .storage()
-            .persistent()
-            .get::<_, PlatformMetrics>(&DataKey::Metrics)
-            .unwrap_or(PlatformMetrics {
-                total_matches_created: 0,
-                active_matches_count: 0,
-                total_volume_xlm: 0,
-                total_rake_collected: 0,
-            });
-        metrics.active_matches_count = metrics.active_matches_count.saturating_sub(1);
-        env.storage().persistent().set(&DataKey::Metrics, &metrics);
-        Self::bump_entry_ttl(env, &DataKey::Metrics);
+        Self::decrement_active_matches(env);
 
         emit_match_event(
             env,
@@ -5575,10 +6437,20 @@ impl ChessterEscrow {
     /// * `extend_to` - New TTL to extend to in ledgers (0 = use default).
     pub fn extend_contract_ttl(env: Env, admin: Address, threshold: u32, extend_to: u32) {
         admin.require_auth();
-        Self::require_admin(&env, &admin);
+        if admin != Self::get_coordinator(env.clone()) {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
 
-        let t = if threshold == 0 { STORAGE_TTL_THRESHOLD } else { threshold };
-        let e = if extend_to == 0 { STORAGE_TTL_EXTENDED } else { extend_to };
+        let t = if threshold == 0 {
+            STORAGE_TTL_THRESHOLD
+        } else {
+            threshold
+        };
+        let e = if extend_to == 0 {
+            STORAGE_TTL_EXTENDED
+        } else {
+            extend_to
+        };
 
         env.storage().instance().extend_ttl(t, e);
     }
@@ -5623,16 +6495,31 @@ impl ChessterEscrow {
         }
 
         let created_at = env.ledger().timestamp();
+        let release_at = created_at + DISPUTE_TIMELOCK_SECS;
         let dispute = Dispute {
             game_code: game_code.clone(),
-            raised_by: player,
+            raised_by: player.clone(),
             created_at,
-            release_at: created_at + DISPUTE_TIMELOCK_SECS,
+            release_at,
             status: DisputeStatus::Locked,
         };
 
         env.storage().persistent().set(&key, &dispute);
         Self::bump_entry_ttl(&env, &key);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "v1"),
+                symbol_short!("dispute"),
+                game_code.clone(),
+            ),
+            DisputeRaisedEvent {
+                game_code,
+                raised_by: player,
+                created_at,
+                release_at,
+            },
+        );
     }
 
     /// Retrieves dispute details for a match.
@@ -5659,8 +6546,7 @@ impl ChessterEscrow {
     /// * `winner` - Optional winner address, or None for draw.
     pub fn resolve_dispute(env: Env, game_code: String, winner: Option<Address>) {
         let _guard = ReentrancyGuard::new(&env);
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
 
         let key = Self::dispute_key(&env, &game_code);
         let mut dispute: Dispute = env
@@ -5691,8 +6577,7 @@ impl ChessterEscrow {
     /// * `resolutions` - Vector of match resolutions.
     pub fn batch_resolve_matches(env: Env, resolutions: Vec<MatchResolution>) {
         let _guard = ReentrancyGuard::new(&env);
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
 
         let len = resolutions.len();
         if resolutions.is_empty() || len > MAX_BATCH_RESOLUTIONS {
@@ -5742,8 +6627,7 @@ impl ChessterEscrow {
         tournament_id: String,
         game_codes: Vec<String>,
     ) -> u32 {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
         let _guard = ReentrancyGuard::new(&env);
 
         let count = game_codes.len();
@@ -5805,22 +6689,18 @@ impl ChessterEscrow {
     /// * `admin` - Admin address authorization.
     /// * `arbiters` - Vector of arbiter addresses.
     /// * `threshold` - Required number of distinct approvals (M in M-of-N).
-    pub fn set_arbiters(
-        env: Env,
-        admin: Address,
-        arbiters: Vec<Address>,
-        threshold: u32,
-    ) {
+    pub fn set_arbiters(env: Env, admin: Address, arbiters: Vec<Address>, threshold: u32) {
         admin.require_auth();
+        if admin != Self::get_coordinator(env.clone()) {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
         let _guard = ReentrancyGuard::new(&env);
 
-        if threshold == 0 || threshold as usize > arbiters.len() {
+        if threshold == 0 || threshold > arbiters.len() {
             panic_with_error!(&env, EscrowError::InvalidTournament);
         }
 
-        env.storage()
-            .instance()
-            .set(&DataKey::Arbiters, &arbiters);
+        env.storage().instance().set(&DataKey::Arbiters, &arbiters);
         env.storage()
             .instance()
             .set(&DataKey::ArbiterThreshold, &threshold);
@@ -5878,11 +6758,11 @@ impl ChessterEscrow {
             .get(&DataKey::Dispute(match_id.clone()))
             .unwrap_or_else(|| panic_with_error!(&env, EscrowError::DisputeNotFound));
 
-        if proposal.approvals.iter().any(|a| a == &arbiter) {
+        if proposal.approvals.iter().any(|a| a == arbiter) {
             panic_with_error!(&env, EscrowError::AlreadyApproved);
         }
 
-        proposal.approvals.push_back(arbiter);
+        proposal.approvals.push_back(arbiter.clone());
 
         let threshold: u32 = env
             .storage()
@@ -5890,7 +6770,7 @@ impl ChessterEscrow {
             .get(&DataKey::ArbiterThreshold)
             .unwrap_or(2);
 
-        if proposal.approvals.len() >= threshold as usize {
+        if proposal.approvals.len() >= threshold {
             let mut m = Self::load_match(&env, &match_id);
             Self::settle_match(
                 &env,
@@ -5899,9 +6779,7 @@ impl ChessterEscrow {
                 &mut m,
                 Some(proposal.winner.clone()),
             );
-            env.storage()
-                .instance()
-                .remove(&DataKey::Dispute(match_id));
+            env.storage().instance().remove(&DataKey::Dispute(match_id));
         } else {
             env.storage()
                 .instance()
@@ -5909,17 +6787,83 @@ impl ChessterEscrow {
         }
     }
 
-    fn require_arbiter(env: &Env, arbiter: &Address) -> Result<(), EscrowError> {
+    fn require_arbiter(env: &Env, arbiter: &Address) {
         let arbiters: Vec<Address> = env
             .storage()
             .instance()
             .get(&DataKey::Arbiters)
             .unwrap_or_else(|| Vec::new(env));
 
-        if !arbiters.iter().any(|a| a == arbiter) {
+        if !arbiters.iter().any(|a| a == *arbiter) {
             panic_with_error!(env, EscrowError::Unauthorized);
         }
-        Ok(())
+    }
+
+    /// Coordinator proposes a tentative match resolution, entering `PendingSettlement`
+    /// for `DISPUTE_WINDOW_LEDGERS` ledgers so an arbiter can dispute fraudulent results (Issue #797).
+    pub fn propose_match_resolution(env: Env, game_code: String, winner: Option<Address>) {
+        Self::require_coordinator(&env);
+
+        let mut m = Self::load_match(&env, &game_code);
+        if m.status != MatchStatus::Active {
+            panic_with_error!(&env, EscrowError::MatchNotActive);
+        }
+        if let Some(ref w) = winner {
+            if *w != m.player1 && Some(w.clone()) != m.player2 {
+                panic_with_error!(&env, EscrowError::InvalidWinner);
+            }
+        }
+
+        let challenge_until = env
+            .ledger()
+            .sequence()
+            .saturating_add(DISPUTE_WINDOW_LEDGERS);
+        m.status = MatchStatus::PendingSettlement;
+        m.proposed_winner = winner.clone();
+        m.challenge_until_ledger = challenge_until;
+
+        env.storage().persistent().set(&game_code, &m);
+        Self::bump_entry_ttl(&env, &game_code);
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("prop_res")),
+            (game_code, winner, challenge_until),
+        );
+    }
+
+    /// Finalizes a `PendingSettlement` match once the challenge ledger window has elapsed (Issue #797).
+    pub fn finalize_match(env: Env, game_code: String) {
+        let _guard = ReentrancyGuard::new(&env);
+        let coordinator = Self::get_coordinator(env.clone());
+
+        let mut m = Self::load_match(&env, &game_code);
+        if m.status != MatchStatus::PendingSettlement {
+            panic_with_error!(&env, EscrowErrorExt::InvalidMatchStatus);
+        }
+        if env.ledger().sequence() < m.challenge_until_ledger {
+            panic_with_error!(&env, EscrowErrorExt::DisputeWindowActive);
+        }
+
+        let proposed_winner = m.proposed_winner.clone();
+        Self::settle_match(&env, &coordinator, &game_code, &mut m, proposed_winner);
+    }
+
+    /// Authorized arbiter disputes a `PendingSettlement` match, freezing escrow funds (Issue #797).
+    pub fn dispute_match(env: Env, arbiter: Address, game_code: String) {
+        arbiter.require_auth();
+        Self::require_arbiter(&env, &arbiter);
+
+        let mut m = Self::load_match(&env, &game_code);
+        if m.status != MatchStatus::PendingSettlement {
+            panic_with_error!(&env, EscrowErrorExt::InvalidMatchStatus);
+        }
+
+        m.status = MatchStatus::Disputed;
+        env.storage().persistent().set(&game_code, &m);
+        Self::bump_entry_ttl(&env, &game_code);
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("disputed")),
+            (game_code, arbiter),
+        );
     }
 
     /// Cleans up settled or refunded matches older than 30 days (`STALE_MATCH_THRESHOLD_SECS`) from storage (Issue #41, #380).
@@ -5933,8 +6877,7 @@ impl ChessterEscrow {
     /// # Returns
     /// * `u32` - Number of stale match storage entries removed.
     pub fn gc_stale_matches(env: Env, game_codes: Vec<String>) -> u32 {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let len = game_codes.len();
         if len > MAX_BATCH_GC_MATCHES {
@@ -5961,8 +6904,7 @@ impl ChessterEscrow {
     /// # Returns
     /// * `bool` - True if storage entry was removed, false otherwise.
     pub fn gc_stale_match(env: Env, game_code: String) -> bool {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let now = env.ledger().timestamp();
         Self::gc_stale_match_internal(&env, &game_code, now)
@@ -6017,11 +6959,16 @@ impl ChessterEscrow {
         registration_deadline: u64,
         token: Address,
     ) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
-        if Self::is_paused(env.clone()) {
-            panic_with_error!(&env, EscrowError::ContractPaused);
+        Self::require_not_paused(&env);
+
+        if let Err(err) = Self::validate_identifier(&tournament_id) {
+            panic_with_error!(&env, err);
+        }
+
+        if Self::is_asset_deprecated(env.clone(), token.clone()) {
+            panic_with_error!(&env, EscrowErrorExt::AssetDeprecated);
         }
 
         if !Self::is_token_supported(env.clone(), token.clone()) {
@@ -6088,8 +7035,10 @@ impl ChessterEscrow {
         player.require_auth();
         let _guard = ReentrancyGuard::new(&env);
 
-        if Self::is_paused(env.clone()) {
-            panic_with_error!(&env, EscrowError::ContractPaused);
+        Self::require_not_paused(&env);
+
+        if let Err(err) = Self::validate_identifier(&tournament_id) {
+            panic_with_error!(&env, err);
         }
 
         let mut tournament: TournamentPrizePool = env
@@ -6171,8 +7120,7 @@ impl ChessterEscrow {
         payout_bps: Vec<u32>,
     ) {
         let _guard = ReentrancyGuard::new(&env);
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        let coordinator = Self::require_coordinator(&env);
 
         let mut tournament: TournamentPrizePool = env
             .storage()
@@ -6252,9 +7200,8 @@ impl ChessterEscrow {
         env.storage().persistent().set(&tournament_id, &tournament);
         Self::bump_entry_ttl(&env, &tournament_id);
 
-        let token_client = token::Client::new(&env, &tournament.token);
         if rake > 0 {
-            token_client.transfer(&env.current_contract_address(), &fee_recipient, &rake);
+            Self::transfer_from_contract(&env, &tournament.token, &fee_recipient, rake);
         }
 
         let mut total_distributed: i128 = 0;
@@ -6294,13 +7241,12 @@ impl ChessterEscrow {
 
             if payout > 0 {
                 let is_disqualified = tournament.disqualified.get(winner.clone()).unwrap_or(false);
-
-                if is_disqualified {
-                    // Slashed prize is routed directly to the treasury pool (Issue #222)
-                    token_client.transfer(&env.current_contract_address(), &fee_recipient, &payout);
+                let recipient = if is_disqualified {
+                    &fee_recipient
                 } else {
-                    token_client.transfer(&env.current_contract_address(), &winner, &payout);
-                }
+                    &winner
+                };
+                Self::transfer_from_contract(&env, &tournament.token, recipient, payout);
             }
         }
 
@@ -6321,6 +7267,137 @@ impl ChessterEscrow {
                 tournament_id,
             ),
             (winners, tournament.total_pool, rake),
+        );
+    }
+
+    /// Atomically distributes a tournament prize pool among ranked recipients and
+    /// remits the protocol fee to the treasury (Coordinator only).
+    ///
+    /// The sum of every recipient's `bps` plus the configured tournament fee bps
+    /// must equal exactly 10,000. Each share and the fee are rounded down; the
+    /// rounding remainder is added to the first recipient (1st place), so exactly
+    /// `total_pool` tokens leave the contract and none are orphaned. All transfers
+    /// run in one transaction: if any transfer fails, every transfer is reverted.
+    /// The pool is paid out of the contract's locked (escrowed) balance for `token`.
+    /// A `tournament_id` can be paid out only once.
+    ///
+    /// # Arguments
+    /// * `coordinator` - Coordinator address authorizing the payout.
+    /// * `tournament_id` - Numeric tournament identifier (replay protection key).
+    /// * `token` - Token the pool is denominated in.
+    /// * `total_pool` - Total pool to distribute (prizes plus protocol fee).
+    /// * `recipients` - Ranked recipients; index 0 is 1st place.
+    pub fn resolve_tournament_payout(
+        env: Env,
+        coordinator: Address,
+        tournament_id: u64,
+        token: Address,
+        total_pool: i128,
+        recipients: Vec<PayoutRecipient>,
+    ) {
+        let _guard = ReentrancyGuard::new(&env);
+        coordinator.require_auth();
+        if coordinator != Self::get_coordinator(env.clone()) {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+        Self::require_not_paused(&env);
+        if total_pool <= 0 {
+            panic_with_error!(&env, EscrowError::InvalidWager);
+        }
+        if recipients.is_empty() || recipients.len() > MAX_PAYOUT_RECIPIENTS {
+            panic_with_error!(&env, EscrowErrorExt::InvalidPayoutDistribution);
+        }
+
+        let done_key = (Symbol::new(&env, "tpo_done"), tournament_id);
+        if env.storage().persistent().has(&done_key) {
+            panic_with_error!(&env, EscrowErrorExt::TournamentPayoutAlreadyResolved);
+        }
+
+        let mut total_bps: u32 = 0;
+        for i in 0..recipients.len() {
+            let r = recipients.get(i).unwrap();
+            if r.bps == 0 {
+                panic_with_error!(&env, EscrowErrorExt::InvalidPayoutDistribution);
+            }
+            for j in (i + 1)..recipients.len() {
+                if r.recipient == recipients.get(j).unwrap().recipient {
+                    panic_with_error!(&env, EscrowErrorExt::InvalidPayoutDistribution);
+                }
+            }
+            total_bps = total_bps
+                .checked_add(r.bps)
+                .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
+        }
+
+        let fee_bps = Self::get_tournament_fee_bps(env.clone());
+        let combined = total_bps
+            .checked_add(fee_bps)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
+        if combined != 10_000 {
+            panic_with_error!(&env, EscrowErrorExt::InvalidPayoutDistribution);
+        }
+
+        // Payout must be backed by escrowed funds so unrelated balances are untouched.
+        if Self::get_locked(&env, &token) < total_pool {
+            panic_with_error!(&env, EscrowError::InsufficientFunds);
+        }
+
+        let (fee, _) = mul_div_bps(&env, total_pool, fee_bps);
+        let mut amounts: Vec<i128> = Vec::new(&env);
+        let mut distributed: i128 = 0;
+        for r in recipients.iter() {
+            let (share, _) = mul_div_bps(&env, total_pool, r.bps);
+            distributed = distributed
+                .checked_add(share)
+                .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
+            amounts.push_back(share);
+        }
+
+        // Rounding remainder goes to 1st place so the pool is conserved exactly.
+        let remainder = total_pool
+            .checked_sub(distributed)
+            .and_then(|v| v.checked_sub(fee))
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
+        if remainder < 0 {
+            panic_with_error!(&env, EscrowError::InvariantViolated);
+        }
+        let first = amounts
+            .get(0)
+            .unwrap()
+            .checked_add(remainder)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
+        amounts.set(0, first);
+
+        env.storage().persistent().set(&done_key, &true);
+        Self::bump_entry_ttl(&env, &done_key);
+
+        for i in 0..recipients.len() {
+            let amount = amounts.get(i).unwrap();
+            if amount > 0 {
+                Self::transfer_from_contract(
+                    &env,
+                    &token,
+                    &recipients.get(i).unwrap().recipient,
+                    amount,
+                );
+            }
+        }
+        if fee > 0 {
+            let fee_recipient =
+                Self::get_treasury_vault(env.clone()).unwrap_or_else(|| coordinator.clone());
+            Self::route_protocol_fee(&env, &token, fee, &fee_recipient);
+        }
+
+        Self::sub_locked(&env, &token, total_pool);
+        Self::assert_balance_invariant(&env, &token);
+
+        env.events().publish(
+            (
+                Symbol::new(&env, "v1"),
+                symbol_short!("tpo_done"),
+                tournament_id,
+            ),
+            (token, total_pool, fee),
         );
     }
 
@@ -6348,8 +7425,7 @@ impl ChessterEscrow {
             && tournament.players.len() < tournament.min_players;
 
         if !quorum_failed {
-            let coordinator = Self::get_coordinator(env.clone());
-            coordinator.require_auth();
+            Self::require_coordinator(&env);
         }
 
         tournament.status = TournamentStatus::Cancelled;
@@ -6357,12 +7433,14 @@ impl ChessterEscrow {
         Self::bump_entry_ttl(&env, &tournament_id);
 
         env.events().publish(
-            (
-                Symbol::new(&env, "v1"),
-                symbol_short!("tourn_can"),
+            (symbol_short!("tourn"), symbol_short!("cancel")),
+            TournamentCancelledEvent {
                 tournament_id,
-            ),
-            tournament.players.len(),
+                token: tournament.token,
+                participant_count: tournament.players.len(),
+                total_pool: tournament.total_pool,
+                cancelled_at: env.ledger().timestamp(),
+            },
         );
     }
 
@@ -6419,13 +7497,14 @@ impl ChessterEscrow {
         Self::assert_balance_invariant(&env, &tournament.token);
 
         env.events().publish(
-            (
-                Symbol::new(&env, "v1"),
-                symbol_short!("tourn_ref"),
+            (symbol_short!("tourn"), symbol_short!("refund")),
+            TournamentRefundClaimedEvent {
                 tournament_id,
                 player,
-            ),
-            tournament.buy_in_amount,
+                token: tournament.token,
+                amount: tournament.buy_in_amount,
+                claimed_at: env.ledger().timestamp(),
+            },
         );
     }
 
@@ -6448,8 +7527,7 @@ impl ChessterEscrow {
         player: Address,
         reason_code: u32,
     ) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let mut tournament: TournamentPrizePool = env
             .storage()
@@ -6478,8 +7556,7 @@ impl ChessterEscrow {
     /// * `tournament_id` - Unique tournament identifier.
     /// * `stage` - Checkpoint stage or round index.
     pub fn record_stage_checkpoint(env: Env, tournament_id: String, stage: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let mut tournament: TournamentPrizePool = env
             .storage()
@@ -6487,12 +7564,22 @@ impl ChessterEscrow {
             .get(&tournament_id)
             .unwrap_or_else(|| panic_with_error!(&env, EscrowError::InvalidTournament));
 
+        if tournament.status != TournamentStatus::Active || stage <= tournament.stage {
+            panic_with_error!(&env, EscrowError::InvalidTournament);
+        }
+
         tournament.stage = stage;
         env.storage().persistent().set(&tournament_id, &tournament);
         Self::bump_entry_ttl(&env, &tournament_id);
 
-        env.events()
-            .publish((symbol_short!("tourn_stg"), tournament_id), stage);
+        env.events().publish(
+            (symbol_short!("tourn_stg"), tournament_id.clone()),
+            StageCheckpointEvent {
+                tournament_id,
+                stage,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
     }
 
     /// Retrieves tournament details.
@@ -6511,6 +7598,120 @@ impl ChessterEscrow {
             .unwrap_or_else(|| panic_with_error!(&env, EscrowError::InvalidTournament));
         Self::bump_entry_ttl(&env, &tournament_id);
         tournament
+    }
+
+    /// Returns a paginated slice of participant addresses for a tournament (Issue #819).
+    pub fn get_tournament_participants(
+        env: Env,
+        tournament_id: String,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<Address>, EscrowError> {
+        let tournament: TournamentPrizePool = env
+            .storage()
+            .persistent()
+            .get(&tournament_id)
+            .ok_or(EscrowError::InvalidTournament)?;
+        Self::bump_entry_ttl(&env, &tournament_id);
+
+        let total = tournament.players.len();
+        if offset >= total || limit == 0 {
+            return Ok(Vec::new(&env));
+        }
+        let clamped = limit.min(MAX_PAGE_SIZE);
+        let end = offset.saturating_add(clamped).min(total);
+        let mut page = Vec::new(&env);
+        for i in offset..end {
+            if let Some(addr) = tournament.players.get(i) {
+                page.push_back(addr);
+            }
+        }
+        Ok(page)
+    }
+
+    /// Registers an immutable referrer address for a player (Issue #822).
+    pub fn register_referrer(env: Env, player: Address, referrer: Address) {
+        player.require_auth();
+        if player == referrer {
+            panic_with_error!(&env, EscrowErrorExt::SelfReferralNotAllowed);
+        }
+        let key = DataKey::PlayerReferrer(player);
+        if env.storage().persistent().has(&key) {
+            panic_with_error!(&env, EscrowErrorExt::ReferrerAlreadyRegistered);
+        }
+        env.storage().persistent().set(&key, &referrer);
+        Self::bump_entry_ttl(&env, &key);
+    }
+
+    /// Returns the registered referrer for a player, if any (Issue #822).
+    pub fn get_referrer(env: Env, player: Address) -> Option<Address> {
+        let key = DataKey::PlayerReferrer(player);
+        let res = env.storage().persistent().get(&key);
+        if res.is_some() {
+            Self::bump_entry_ttl(&env, &key);
+        }
+        res
+    }
+
+    /// Configures the global referrer share of protocol fees in basis points (Issue #822).
+    pub fn set_referral_share_bps(env: Env, admin: Address, share_bps: u32) {
+        let coordinator = Self::get_coordinator(env.clone());
+        if admin != coordinator {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+        admin.require_auth();
+        if share_bps > MAX_REFERRAL_SHARE_BPS {
+            panic_with_error!(&env, EscrowErrorExt::ReferralShareTooHigh);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::ReferralShareBps, &share_bps);
+        Self::bump_instance_ttl(&env);
+    }
+
+    /// Returns the configured referrer share in basis points (Issue #822).
+    pub fn get_referral_share_bps(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::ReferralShareBps)
+            .unwrap_or(0)
+    }
+
+    /// Returns the claimable referral fee balance for a referrer and token (Issue #822).
+    pub fn get_referral_balance(env: Env, referrer: Address, token: Address) -> i128 {
+        let key = DataKey::ReferralBalance(referrer, token);
+        env.storage().persistent().get(&key).unwrap_or(0)
+    }
+
+    /// Withdraws all accrued referral fees for a referrer in the given token (Issue #822).
+    pub fn claim_referral_fees(env: Env, referrer: Address, token: Address) -> i128 {
+        let _guard = ReentrancyGuard::new(&env);
+        referrer.require_auth();
+
+        let bal_key = DataKey::ReferralBalance(referrer.clone(), token.clone());
+        let amount: i128 = env.storage().persistent().get(&bal_key).unwrap_or(0);
+        if amount <= 0 {
+            panic_with_error!(&env, EscrowErrorExt::NoReferralFeesToClaim);
+        }
+
+        // Effects before interactions
+        env.storage().persistent().set(&bal_key, &0i128);
+        Self::bump_entry_ttl(&env, &bal_key);
+        Self::sub_locked(&env, &token, amount);
+
+        Self::transfer_from_contract(&env, &token, &referrer, amount);
+
+        Self::assert_balance_invariant(&env, &token);
+
+        env.events().publish(
+            (symbol_short!("referral"), symbol_short!("claimed")),
+            ReferralFeeClaimedEvent {
+                referrer,
+                token,
+                amount,
+            },
+        );
+        amount
     }
 
     /// Updates the Elo rating for a player.
@@ -6571,8 +7772,7 @@ impl ChessterEscrow {
     /// Commits an official Elo rating record for a player to on-chain storage.
     /// Requires authorization from the contract coordinator.
     pub fn commit_player_rating(env: Env, player: Address, rating: u32, games: u32) {
-        let coordinator = Self::get_coordinator(env.clone());
-        coordinator.require_auth();
+        Self::require_coordinator(&env);
 
         let record = PlayerRatingRecord {
             rating,
@@ -6627,8 +7827,828 @@ impl ChessterEscrow {
         }
         record
     }
+
+    /// Returns a paginated slice of match IDs (nonces) for a player (Issue #736).
+    ///
+    /// Returns an empty vector if the player has no recorded matches or if `offset`
+    /// is greater than or equal to the total number of matches. Page size is clamped
+    /// to `MAX_PAGE_SIZE` (50).
+    pub fn get_player_matches(env: Env, player: Address, offset: u32, limit: u32) -> Vec<u64> {
+        let key = DataKey::PlayerMatches(player);
+        let all_matches: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let total = all_matches.len();
+        if offset >= total {
+            return Vec::new(&env);
+        }
+        let page_limit = limit.min(MAX_PAGE_SIZE);
+        let end = offset.saturating_add(page_limit).min(total);
+        let mut page = Vec::new(&env);
+        for i in offset..end {
+            page.push_back(all_matches.get(i).unwrap());
+        }
+        page
+    }
+
+    /// Recovers accidentally transferred (non-wager) tokens from the escrow contract
+    /// without ever dipping into locked player wager balances (Issue #738).
+    pub fn recover_stranded_tokens(
+        env: Env,
+        admin: Address,
+        token: Address,
+        recipient: Address,
+        amount: i128,
+    ) {
+        let _guard = ReentrancyGuard::new(&env);
+        Self::require_admin(&env, &admin);
+
+        let client = token::Client::new(&env, &token);
+        let current_balance = client.balance(&env.current_contract_address());
+        let locked_balance = Self::get_locked(&env, &token);
+        let accrued_fees: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AccruedProtocolFees(token.clone()))
+            .unwrap_or(0);
+        let reserved = locked_balance
+            .checked_add(accrued_fees)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
+        let available_surplus = current_balance
+            .checked_sub(reserved)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
+
+        if amount <= 0 || amount > available_surplus {
+            panic_with_error!(&env, EscrowErrorExt::InsufficientRecoverableBalance);
+        }
+
+        Self::transfer_from_contract(&env, &token, &recipient, amount);
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("recovered")),
+            (token, recipient, amount),
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-Asset Treasury Fee Accounting & Batch Sweep (Issue #827)
+    // -----------------------------------------------------------------------
+
+    fn route_protocol_fee(env: &Env, token: &Address, fee: i128, default_recipient: &Address) {
+        if fee <= 0 {
+            return;
+        }
+        if env.storage().instance().has(&DataKey::TreasuryCollector) {
+            let key = DataKey::AccruedProtocolFees(token.clone());
+            let prev: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+            env.storage()
+                .persistent()
+                .set(&key, &checked_add(env, prev, fee));
+            Self::bump_entry_ttl(env, &key);
+        } else {
+            Self::transfer_from_contract(env, token, default_recipient, fee);
+        }
+    }
+
+    /// Configures the authorized treasury collector for multi-asset fee sweeps (Issue #827).
+    pub fn set_treasury_collector(env: Env, admin: Address, collector: Address) {
+        Self::require_admin(&env, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::TreasuryCollector, &collector);
+        Self::bump_instance_ttl(&env);
+    }
+
+    /// Returns the accrued protocol fee balance for a given token (Issue #827).
+    pub fn get_accrued_protocol_fees(env: Env, token: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AccruedProtocolFees(token))
+            .unwrap_or(0)
+    }
+
+    /// Atomically sweeps accrued protocol fees across up to `MAX_SWEEP_TOKENS` assets (Issue #827).
+    pub fn sweep_protocol_fees(
+        env: Env,
+        caller: Address,
+        tokens: Vec<Address>,
+        recipient: Address,
+    ) -> i128 {
+        let _guard = ReentrancyGuard::new(&env);
+        caller.require_auth();
+
+        let coord = Self::get_coordinator(env.clone());
+        let collector: Option<Address> = env.storage().instance().get(&DataKey::TreasuryCollector);
+        if caller != coord && collector != Some(caller.clone()) {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+        if tokens.len() > MAX_SWEEP_TOKENS {
+            panic_with_error!(&env, EscrowError::InvalidBatchSize);
+        }
+
+        let mut total_swept: i128 = 0;
+        for token in tokens.iter() {
+            let key = DataKey::AccruedProtocolFees(token.clone());
+            let accrued: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+            if accrued <= 0 {
+                continue;
+            }
+            let mut amount = accrued;
+            if let Some(remaining) = Self::remaining_treasury_epoch_allowance(&env, &token) {
+                if remaining <= 0 {
+                    continue;
+                }
+                if amount > remaining {
+                    amount = remaining;
+                }
+            }
+            let epoch_usage = Self::next_treasury_epoch_usage(&env, &token, amount);
+            if amount >= accrued {
+                env.storage().persistent().remove(&key);
+            } else {
+                env.storage()
+                    .persistent()
+                    .set(&key, &checked_sub(&env, accrued, amount));
+                Self::bump_entry_ttl(&env, &key);
+            }
+            if let Some(usage) = epoch_usage {
+                Self::record_treasury_epoch_usage(&env, &token, &usage);
+            }
+            Self::transfer_from_contract(&env, &token, &recipient, amount);
+            Self::assert_balance_invariant(&env, &token);
+            env.events().publish(
+                (symbol_short!("treasury"), symbol_short!("swept")),
+                (caller.clone(), recipient.clone(), token, amount),
+            );
+            total_swept = checked_add(&env, total_swept, amount);
+        }
+        total_swept
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-Signature Treasury Withdrawals & Epoch Limits (Issue #880)
+    // -----------------------------------------------------------------------
+
+    fn current_treasury_epoch(env: &Env, epoch_duration_seconds: u64) -> u64 {
+        env.ledger().timestamp() / epoch_duration_seconds
+    }
+
+    fn available_treasury_balance(env: &Env, token: &Address) -> i128 {
+        let balance = token::Client::new(env, token).balance(&env.current_contract_address());
+        let locked = Self::get_locked(env, token);
+        if balance < locked {
+            panic_with_error!(env, EscrowError::InvariantViolated);
+        }
+        balance - locked
+    }
+
+    fn remaining_treasury_epoch_allowance(env: &Env, token: &Address) -> Option<i128> {
+        let limit: TreasuryEpochLimit = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TreasuryEpochLimit(token.clone()))?;
+        let epoch = Self::current_treasury_epoch(env, limit.epoch_duration_seconds);
+        let usage: TreasuryEpochUsage = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TreasuryEpochUsage(token.clone()))
+            .unwrap_or(TreasuryEpochUsage {
+                epoch,
+                amount_withdrawn: 0,
+            });
+        let used = if usage.epoch == epoch {
+            usage.amount_withdrawn
+        } else {
+            0
+        };
+        Some(limit.max_amount.saturating_sub(used))
+    }
+
+    fn next_treasury_epoch_usage(
+        env: &Env,
+        token: &Address,
+        amount: i128,
+    ) -> Option<TreasuryEpochUsage> {
+        let limit: TreasuryEpochLimit = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TreasuryEpochLimit(token.clone()))?;
+        let epoch = Self::current_treasury_epoch(env, limit.epoch_duration_seconds);
+        let mut usage: TreasuryEpochUsage = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TreasuryEpochUsage(token.clone()))
+            .unwrap_or(TreasuryEpochUsage {
+                epoch,
+                amount_withdrawn: 0,
+            });
+        if usage.epoch != epoch {
+            usage.epoch = epoch;
+            usage.amount_withdrawn = 0;
+        }
+        let next = checked_add(env, usage.amount_withdrawn, amount);
+        if next > limit.max_amount {
+            panic_with_error!(env, EscrowErrorExt::TreasuryEpochLimitExceeded);
+        }
+        usage.amount_withdrawn = next;
+        Some(usage)
+    }
+
+    fn record_treasury_epoch_usage(env: &Env, token: &Address, usage: &TreasuryEpochUsage) {
+        let key = DataKey::TreasuryEpochUsage(token.clone());
+        env.storage().persistent().set(&key, usage);
+        Self::bump_entry_ttl(env, &key);
+    }
+
+    fn next_treasury_withdrawal_id(env: &Env) -> u64 {
+        let next = env
+            .storage()
+            .instance()
+            .get::<_, u64>(&DataKey::TreasuryWithdrawalCounter)
+            .unwrap_or(0)
+            .checked_add(1)
+            .unwrap_or_else(|| panic_with_error!(env, EscrowError::InvariantViolated));
+        env.storage()
+            .instance()
+            .set(&DataKey::TreasuryWithdrawalCounter, &next);
+        Self::bump_instance_ttl(env);
+        next
+    }
+
+    /// Returns the number of distinct signer approvals required for treasury withdrawals.
+    pub fn get_treasury_threshold(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::TreasuryWithdrawalThreshold)
+            .unwrap_or(DEFAULT_TREASURY_WITHDRAWAL_THRESHOLD)
+    }
+
+    /// Configures the signer approval threshold for treasury withdrawals (admin only).
+    pub fn set_treasury_threshold(env: Env, admin: Address, threshold: u32) {
+        Self::require_admin(&env, &admin);
+        if threshold == 0 || threshold > Self::get_signers(&env).len() {
+            panic_with_error!(&env, EscrowErrorExt::InvalidTreasuryThreshold);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::TreasuryWithdrawalThreshold, &threshold);
+        Self::bump_instance_ttl(&env);
+    }
+
+    /// Configures a per-token maximum treasury withdrawal amount for each time epoch (admin only).
+    pub fn set_treasury_epoch_limit(
+        env: Env,
+        admin: Address,
+        token: Address,
+        max_amount: i128,
+        epoch_duration_seconds: u64,
+    ) {
+        Self::require_admin(&env, &admin);
+        if max_amount <= 0 || epoch_duration_seconds == 0 {
+            panic_with_error!(&env, EscrowErrorExt::InvalidTreasuryEpochLimit);
+        }
+        let key = DataKey::TreasuryEpochLimit(token);
+        env.storage().persistent().set(
+            &key,
+            &TreasuryEpochLimit {
+                max_amount,
+                epoch_duration_seconds,
+            },
+        );
+        Self::bump_entry_ttl(&env, &key);
+    }
+
+    /// Returns the configured per-token treasury epoch limit, if any.
+    pub fn get_treasury_epoch_limit(env: Env, token: Address) -> Option<TreasuryEpochLimit> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TreasuryEpochLimit(token))
+    }
+
+    /// Returns treasury withdrawal usage for the active epoch of a limited token.
+    pub fn get_treasury_epoch_usage(env: Env, token: Address) -> TreasuryEpochUsage {
+        let limit: TreasuryEpochLimit = match env
+            .storage()
+            .persistent()
+            .get(&DataKey::TreasuryEpochLimit(token.clone()))
+        {
+            Some(limit) => limit,
+            None => {
+                return TreasuryEpochUsage {
+                    epoch: 0,
+                    amount_withdrawn: 0,
+                };
+            }
+        };
+        let epoch = Self::current_treasury_epoch(&env, limit.epoch_duration_seconds);
+        let usage: TreasuryEpochUsage = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TreasuryEpochUsage(token))
+            .unwrap_or(TreasuryEpochUsage {
+                epoch,
+                amount_withdrawn: 0,
+            });
+        if usage.epoch == epoch {
+            usage
+        } else {
+            TreasuryEpochUsage {
+                epoch,
+                amount_withdrawn: 0,
+            }
+        }
+    }
+
+    /// Returns a treasury withdrawal proposal by ID, if it exists (Issue #880).
+    pub fn get_treasury_withdrawal_proposal(
+        env: Env,
+        proposal_id: u64,
+    ) -> Option<TreasuryWithdrawalProposal> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TreasuryWithdrawal(proposal_id))
+    }
+
+    /// Proposes a treasury withdrawal backed by the proposer's admin signer approval (Issue #880).
+    pub fn propose_treasury_withdrawal(
+        env: Env,
+        signer: Address,
+        token: Address,
+        amount: i128,
+        recipient: Address,
+    ) -> u64 {
+        signer.require_auth();
+        if !Self::is_authorized_signer(&env, &signer) {
+            panic_with_error!(&env, EscrowError::UnauthorizedSigner);
+        }
+        let available = Self::available_treasury_balance(&env, &token);
+        if amount <= 0 || amount > available {
+            panic_with_error!(&env, EscrowError::InsufficientFunds);
+        }
+        let _ = Self::next_treasury_epoch_usage(&env, &token, amount);
+
+        let proposal_id = Self::next_treasury_withdrawal_id(&env);
+        let mut approvals = Vec::new(&env);
+        approvals.push_back(signer.clone());
+        let proposal = TreasuryWithdrawalProposal {
+            id: proposal_id,
+            token: token.clone(),
+            amount,
+            recipient: recipient.clone(),
+            approvals,
+            executed: false,
+        };
+        let key = DataKey::TreasuryWithdrawal(proposal_id);
+        env.storage().persistent().set(&key, &proposal);
+        Self::bump_entry_ttl(&env, &key);
+        env.events().publish(
+            (symbol_short!("treasury"), symbol_short!("proposed")),
+            TreasuryWithdrawalProposedEvent {
+                proposal_id,
+                proposer: signer,
+                token,
+                amount,
+                recipient,
+            },
+        );
+        proposal_id
+    }
+
+    /// Records an additional distinct admin signer approval on a treasury proposal (Issue #880).
+    pub fn approve_treasury_withdrawal(env: Env, signer: Address, proposal_id: u64) -> u32 {
+        signer.require_auth();
+        if !Self::is_authorized_signer(&env, &signer) {
+            panic_with_error!(&env, EscrowError::UnauthorizedSigner);
+        }
+        let key = DataKey::TreasuryWithdrawal(proposal_id);
+        let mut proposal: TreasuryWithdrawalProposal =
+            env.storage().persistent().get(&key).unwrap_or_else(|| {
+                panic_with_error!(&env, EscrowErrorExt::TreasuryProposalNotFound)
+            });
+        if proposal.executed {
+            panic_with_error!(&env, EscrowErrorExt::TreasuryProposalAlreadyExecuted);
+        }
+        if proposal.approvals.iter().any(|approved| approved == signer) {
+            panic_with_error!(&env, EscrowError::AlreadyApproved);
+        }
+        proposal.approvals.push_back(signer.clone());
+        let approvals = proposal.approvals.len();
+        env.storage().persistent().set(&key, &proposal);
+        Self::bump_entry_ttl(&env, &key);
+        env.events().publish(
+            (symbol_short!("treasury"), symbol_short!("approved")),
+            TreasuryWithdrawalApprovedEvent {
+                proposal_id,
+                signer,
+                approvals,
+            },
+        );
+        approvals
+    }
+
+    /// Executes an approved treasury withdrawal without ever touching escrowed player funds (Issue #880).
+    pub fn execute_treasury_withdrawal(env: Env, proposal_id: u64) {
+        let _guard = ReentrancyGuard::new(&env);
+        let key = DataKey::TreasuryWithdrawal(proposal_id);
+        let mut proposal: TreasuryWithdrawalProposal =
+            env.storage().persistent().get(&key).unwrap_or_else(|| {
+                panic_with_error!(&env, EscrowErrorExt::TreasuryProposalNotFound)
+            });
+        if proposal.executed {
+            panic_with_error!(&env, EscrowErrorExt::TreasuryProposalAlreadyExecuted);
+        }
+        let threshold = Self::get_treasury_threshold(env.clone());
+        if proposal.approvals.len() < threshold {
+            panic_with_error!(&env, EscrowErrorExt::TreasuryThresholdNotMet);
+        }
+        let available = Self::available_treasury_balance(&env, &proposal.token);
+        if proposal.amount <= 0 || proposal.amount > available {
+            panic_with_error!(&env, EscrowError::InsufficientFunds);
+        }
+        let epoch_usage = Self::next_treasury_epoch_usage(&env, &proposal.token, proposal.amount);
+
+        proposal.executed = true;
+        env.storage().persistent().set(&key, &proposal);
+        Self::bump_entry_ttl(&env, &key);
+
+        let accrued_key = DataKey::AccruedProtocolFees(proposal.token.clone());
+        let accrued: i128 = env.storage().persistent().get(&accrued_key).unwrap_or(0);
+        if accrued > 0 {
+            let remaining = if proposal.amount >= accrued {
+                0
+            } else {
+                accrued - proposal.amount
+            };
+            env.storage().persistent().set(&accrued_key, &remaining);
+            Self::bump_entry_ttl(&env, &accrued_key);
+        }
+        if let Some(usage) = epoch_usage {
+            Self::record_treasury_epoch_usage(&env, &proposal.token, &usage);
+        }
+
+        Self::transfer_from_contract(&env, &proposal.token, &proposal.recipient, proposal.amount);
+
+        let balance_after =
+            token::Client::new(&env, &proposal.token).balance(&env.current_contract_address());
+        let locked_after = Self::get_locked(&env, &proposal.token);
+        let accrued_after: i128 = env.storage().persistent().get(&accrued_key).unwrap_or(0);
+        let required = checked_add(&env, locked_after, accrued_after);
+        if balance_after < required {
+            panic_with_error!(&env, EscrowError::InvariantViolated);
+        }
+
+        env.events().publish(
+            (symbol_short!("treasury"), symbol_short!("withdrawn")),
+            TreasuryWithdrawnEvent {
+                proposal_id,
+                token: proposal.token,
+                amount: proposal.amount,
+                recipient: proposal.recipient,
+            },
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Two-Step Admin Ownership Transfer (Issue #823)
+    // -----------------------------------------------------------------------
+
+    /// Proposes transferring admin/coordinator ownership to `new_admin` (Issue #823).
+    pub fn propose_admin_transfer(env: Env, current_admin: Address, new_admin: Address) {
+        Self::require_admin(&env, &current_admin);
+        if new_admin == current_admin {
+            panic_with_error!(&env, EscrowErrorExt::InvalidAddress);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        Self::bump_instance_ttl(&env);
+        env.events().publish(
+            (symbol_short!("admin"), symbol_short!("proposed")),
+            AdminTransferProposedEvent {
+                current_admin,
+                new_admin,
+                proposed_at: env.ledger().timestamp(),
+            },
+        );
+    }
+
+    /// Accepts a pending admin ownership transfer; must be signed by `new_admin` (Issue #823).
+    pub fn accept_admin_transfer(env: Env, new_admin: Address) {
+        new_admin.require_auth();
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::NoPendingAdminTransfer));
+        if pending != new_admin {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+        let previous_admin = Self::get_coordinator(env.clone());
+        env.storage()
+            .instance()
+            .set(&symbol_short!("coord"), &new_admin);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::bump_instance_ttl(&env);
+        env.events().publish(
+            (symbol_short!("admin"), symbol_short!("accepted")),
+            AdminTransferCompletedEvent {
+                previous_admin,
+                new_admin,
+            },
+        );
+    }
+
+    /// Cancels a pending admin ownership transfer prior to acceptance (Issue #823).
+    pub fn cancel_admin_transfer(env: Env, current_admin: Address) {
+        Self::require_admin(&env, &current_admin);
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::NoPendingAdminTransfer));
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::bump_instance_ttl(&env);
+        env.events().publish(
+            (symbol_short!("admin"), symbol_short!("cancel")),
+            AdminTransferCancelledEvent {
+                current_admin,
+                cancelled_admin: pending,
+            },
+        );
+    }
+
+    /// Returns the pending admin address if an ownership transfer is in progress (Issue #823).
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    // -----------------------------------------------------------------------
+    // Side-Bet Stake Ceiling & Pool Cap Enforcement (Issue #824)
+    // -----------------------------------------------------------------------
+
+    /// Configures per-token side-bet stake and match pool limits (Issue #824).
+    pub fn set_side_bet_limits(
+        env: Env,
+        admin: Address,
+        token: Address,
+        min_bet: i128,
+        max_bet_per_bettor: i128,
+        max_pool_total: i128,
+    ) {
+        Self::require_admin(&env, &admin);
+        if min_bet <= 0 || min_bet > max_bet_per_bettor || max_bet_per_bettor > max_pool_total {
+            panic_with_error!(&env, EscrowError::InvalidWagerLimit);
+        }
+        let limits = SideBetLimits {
+            min_bet,
+            max_bet_per_bettor,
+            max_pool_total,
+        };
+        let key = DataKey::SideBetLimits(token.clone());
+        env.storage().persistent().set(&key, &limits);
+        Self::bump_entry_ttl(&env, &key);
+        env.events().publish(
+            (symbol_short!("side_bet"), symbol_short!("limits")),
+            SideBetLimitsUpdatedEvent {
+                token,
+                min_bet,
+                max_bet_per_bettor,
+                max_pool_total,
+            },
+        );
+    }
+
+    /// Retrieves configured side-bet limits for `token`, if any (Issue #824).
+    pub fn get_side_bet_limits(env: Env, token: Address) -> Option<SideBetLimits> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SideBetLimits(token))
+    }
+
+    // -----------------------------------------------------------------------
+    // Allowlisted Token Asset Deprecation Mode (Issue #825)
+    // -----------------------------------------------------------------------
+
+    /// Marks `token` as deprecated, blocking new deposits while permitting settlements (Issue #825).
+    pub fn deprecate_asset(env: Env, admin: Address, token: Address) {
+        Self::require_admin(&env, &admin);
+        let key = DataKey::DeprecatedAsset(token.clone());
+        env.storage().persistent().set(&key, &true);
+        Self::bump_entry_ttl(&env, &key);
+        env.events()
+            .publish((symbol_short!("asset"), symbol_short!("deprec")), token);
+    }
+
+    /// Re-activates a previously deprecated `token` asset (Issue #825).
+    pub fn reactivate_asset(env: Env, admin: Address, token: Address) {
+        Self::require_admin(&env, &admin);
+        let key = DataKey::DeprecatedAsset(token.clone());
+        env.storage().persistent().remove(&key);
+        env.events()
+            .publish((symbol_short!("asset"), symbol_short!("react")), token);
+    }
+
+    /// Returns true if `token` is currently deprecated (Issue #825).
+    pub fn is_asset_deprecated(env: Env, token: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::DeprecatedAsset(token))
+            .unwrap_or(false)
+    }
+
+    // -----------------------------------------------------------------------
+    // On-Chain Rematch Chaining & Escrow Rollover (Issue #826)
+    // -----------------------------------------------------------------------
+
+    /// Proposes a rematch after a settled match, locking the proposer's wager (Issue #826).
+    pub fn propose_rematch(
+        env: Env,
+        player: Address,
+        previous_game_code: String,
+        new_game_code: String,
+        wager_amount: i128,
+    ) {
+        let _guard = ReentrancyGuard::new(&env);
+        player.require_auth();
+
+        Self::require_not_paused(&env);
+
+        let parent = Self::load_match(&env, &previous_game_code);
+        if parent.status != MatchStatus::Resolved {
+            panic_with_error!(&env, EscrowError::MatchNotActive);
+        }
+
+        let opponent = if player == parent.player1 {
+            parent
+                .player2
+                .clone()
+                .unwrap_or_else(|| panic_with_error!(&env, EscrowError::MatchNotActive))
+        } else if Some(player.clone()) == parent.player2 {
+            parent.player1.clone()
+        } else {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        };
+
+        if env.storage().persistent().has(&new_game_code) {
+            panic_with_error!(&env, EscrowError::MatchAlreadyExists);
+        }
+        let proposal_key = DataKey::RematchProposal(new_game_code.clone());
+        if env.storage().persistent().has(&proposal_key) {
+            panic_with_error!(&env, EscrowErrorExt::RematchAlreadyExists);
+        }
+        if Self::is_asset_deprecated(env.clone(), parent.token.clone()) {
+            panic_with_error!(&env, EscrowErrorExt::AssetDeprecated);
+        }
+        Self::validate_wager_amount(&env, &parent.token, wager_amount);
+
+        Self::deposit_wager(&env, &parent.token, &player, wager_amount);
+
+        let proposal = RematchProposal {
+            parent_game_code: previous_game_code,
+            new_game_code: new_game_code.clone(),
+            proposer: player.clone(),
+            opponent,
+            token: parent.token,
+            wager_amount,
+            expires_at: env.ledger().timestamp() + REMATCH_PROPOSAL_TTL_SECS,
+        };
+        env.storage().persistent().set(&proposal_key, &proposal);
+        Self::bump_entry_ttl(&env, &proposal_key);
+        env.events().publish(
+            (symbol_short!("rematch"), symbol_short!("propose")),
+            (new_game_code, player, wager_amount),
+        );
+    }
+
+    /// Accepts a pending rematch proposal, locking the opponent's stake and starting an Active match with swapped colors (Issue #826).
+    pub fn accept_rematch(env: Env, opponent: Address, new_game_code: String) {
+        let _guard = ReentrancyGuard::new(&env);
+        opponent.require_auth();
+
+        Self::require_not_paused(&env);
+
+        let proposal_key = DataKey::RematchProposal(new_game_code.clone());
+        let proposal: RematchProposal = env
+            .storage()
+            .persistent()
+            .get(&proposal_key)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::RematchNotFound));
+
+        if proposal.opponent != opponent {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+        if env.ledger().timestamp() > proposal.expires_at {
+            panic_with_error!(&env, EscrowErrorExt::RematchExpired);
+        }
+        if Self::is_asset_deprecated(env.clone(), proposal.token.clone()) {
+            panic_with_error!(&env, EscrowErrorExt::AssetDeprecated);
+        }
+
+        Self::deposit_wager(&env, &proposal.token, &opponent, proposal.wager_amount);
+
+        let next_nonce = Self::get_match_nonce(env.clone()) + 1;
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "nonce"), &next_nonce);
+
+        let total_staked = checked_add(&env, proposal.wager_amount, proposal.wager_amount);
+        let new_match = Match {
+            wager_amount: proposal.wager_amount,
+            total_staked,
+            player1: opponent.clone(),
+            token: proposal.token.clone(),
+            player2: Some(proposal.proposer.clone()),
+            winner: None,
+            created_at: env.ledger().timestamp(),
+            nonce: next_nonce,
+            max_duration_seconds: MATCH_EXPIRATION_SECS,
+            cancellation_proposed_at: None,
+            flags: 0,
+            status: MatchStatus::Active,
+            cancellation_proposed_by: None,
+            proposed_winner: None,
+            challenge_until_ledger: 0,
+            game_code: new_game_code.clone(),
+        };
+
+        env.storage().persistent().set(&new_game_code, &new_match);
+        Self::bump_entry_ttl(&env, &new_game_code);
+        env.storage().persistent().remove(&proposal_key);
+
+        for addr in [opponent.clone(), proposal.proposer.clone()] {
+            let act_key = (Symbol::new(&env, "act_m"), addr);
+            let mut active: Vec<String> = env
+                .storage()
+                .persistent()
+                .get(&act_key)
+                .unwrap_or_else(|| Vec::new(&env));
+            active.push_back(new_game_code.clone());
+            env.storage().persistent().set(&act_key, &active);
+            Self::bump_entry_ttl(&env, &act_key);
+        }
+
+        env.events().publish(
+            (symbol_short!("rematch"), symbol_short!("accept")),
+            RematchAcceptedEvent {
+                parent_game_code: proposal.parent_game_code,
+                new_game_code,
+                player1: opponent,
+                player2: proposal.proposer,
+                token: proposal.token,
+                wager_amount: proposal.wager_amount,
+            },
+        );
+    }
+
+    /// Cancels a rematch proposal and refunds the proposer's locked stake (Issue #826).
+    /// Callable anytime by the proposer, or by anyone after expiry (even while paused).
+    pub fn cancel_rematch_proposal(env: Env, caller: Address, new_game_code: String) {
+        let _guard = ReentrancyGuard::new(&env);
+        caller.require_auth();
+
+        let proposal_key = DataKey::RematchProposal(new_game_code.clone());
+        let proposal: RematchProposal = env
+            .storage()
+            .persistent()
+            .get(&proposal_key)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::RematchNotFound));
+
+        let expired = env.ledger().timestamp() > proposal.expires_at;
+        if caller != proposal.proposer && !expired {
+            panic_with_error!(&env, EscrowError::Unauthorized);
+        }
+
+        env.storage().persistent().remove(&proposal_key);
+        Self::sub_locked(&env, &proposal.token, proposal.wager_amount);
+        let token_client = token::Client::new(&env, &proposal.token);
+        token_client.transfer(
+            &env.current_contract_address(),
+            &proposal.proposer,
+            &proposal.wager_amount,
+        );
+
+        env.events().publish(
+            (symbol_short!("rematch"), symbol_short!("cancel")),
+            (new_game_code, proposal.proposer, proposal.wager_amount),
+        );
+    }
+
+    /// Retrieves a pending rematch proposal by its `new_game_code` (Issue #826).
+    pub fn get_rematch_proposal(env: Env, new_game_code: String) -> Option<RematchProposal> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::RematchProposal(new_game_code))
+    }
 }
 
 #[cfg(test)]
 mod error_tests;
+#[cfg(test)]
+mod extended_tests;
+#[cfg(test)]
+mod stateful_fuzz_tests;
+#[cfg(test)]
 mod test;
+#[cfg(test)]
+mod tournament_payout_tests;

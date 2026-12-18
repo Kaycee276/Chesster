@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 
 interface KeyBinding {
   id: string;
@@ -32,12 +33,24 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
   const [bindings, setBindings] = useState<KeyBinding[]>(DEFAULT_KEYBINDINGS);
   const [listeningActionId, setListeningActionId] = useState<string | null>(null);
   const [conflictError, setConflictError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(dialogRef, isOpen);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
 
   useEffect(() => {
     const stored = localStorage.getItem('chesster:user_keybindings');
     if (stored) {
       try {
         const parsed = JSON.parse(stored);
+        // eslint-disable-next-line react-hooks/set-state-in-effect
         setBindings(DEFAULT_KEYBINDINGS.map((def) => ({
           ...def,
           key: parsed[def.id] || def.defaultKey,
@@ -102,8 +115,18 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
-      <div className="relative w-full max-w-2xl rounded-lg border border-slate-700 bg-slate-900 p-6 shadow-xl">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50"
+      onClick={onClose}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="keyboard-shortcuts-title"
+        className="relative w-full max-w-2xl rounded-lg border border-slate-700 bg-slate-900 p-6 shadow-xl"
+        onClick={(event) => event.stopPropagation()}
+      >
         <button
           onClick={onClose}
           className="absolute top-4 right-4 text-slate-400 hover:text-slate-200"
@@ -112,7 +135,7 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({
           ✕
         </button>
 
-        <h2 className="mb-6 text-2xl font-bold text-white">
+        <h2 id="keyboard-shortcuts-title" className="mb-6 text-2xl font-bold text-white">
           {t('shortcuts.title', 'Keyboard Shortcuts')}
         </h2>
 

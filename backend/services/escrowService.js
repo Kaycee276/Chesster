@@ -1,4 +1,4 @@
-const { Keypair, rpc, TransactionBuilder, Networks, Contract, xdr, scValToNative, nativeToScVal, BASE_FEE } = require("@stellar/stellar-sdk");
+const { Keypair, rpc, TransactionBuilder, Networks, Contract, Operation, Asset, Memo, xdr, scValToNative, nativeToScVal, BASE_FEE } = require("@stellar/stellar-sdk");
 
 const RPC_URL = process.env.STELLAR_RPC_URL || "https://soroban-testnet.stellar.org";
 const NETWORK_PASSPHRASE = process.env.STELLAR_NETWORK_PASSPHRASE || Networks.TESTNET;
@@ -196,7 +196,7 @@ async function estimateFee(sourceAccount, operation) {
  * @param {string} [opts.label] - used only for logging
  * @returns {Promise<object>} the successful transaction response
  */
-async function submitWithRetry(buildOperation, { label = "coordinator transaction" } = {}) {
+async function submitWithRetry(buildOperation, { label = "coordinator transaction", memo = null } = {}) {
 	if (!coordinatorKeypair) throw new Error("Coordinator secret key not configured");
 
 	let lastErr;
@@ -209,13 +209,12 @@ async function submitWithRetry(buildOperation, { label = "coordinator transactio
 			const operation = buildOperation();
 			const fee = await estimateFee(sourceAccount, operation);
 
-			const tx = new TransactionBuilder(sourceAccount, {
+			const builder = new TransactionBuilder(sourceAccount, {
 				fee,
 				networkPassphrase: NETWORK_PASSPHRASE,
-			})
-				.addOperation(operation)
-				.setTimeout(30)
-				.build();
+			}).addOperation(operation);
+			if (memo) builder.addMemo(memo);
+			const tx = builder.setTimeout(30).build();
 
 			const preparedTx = await server.prepareTransaction(tx);
 			preparedTx.sign(coordinatorKeypair);
@@ -238,7 +237,7 @@ async function submitWithRetry(buildOperation, { label = "coordinator transactio
 				if (attempt > 0) {
 					console.log(`[Escrow] ${label} succeeded on retry attempt ${attempt + 1}`);
 				}
-				return txResponse;
+				return { ...txResponse, hash: txResponse.hash || sendResponse.hash };
 			}
 
 			throw new Error(`Transaction failed: ${JSON.stringify(txResponse)}`);
@@ -322,6 +321,99 @@ async function refundUnresolvedMatch(gameCode) {
 }
 
 /**
+ * Read dispute details for a match from the escrow contract (Issue #885).
+ * Returns null when no dispute exists on-chain (EscrowError::DisputeNotFound / #24).
+ *
+ * @param {string} gameCode - Human-readable game code
+ * @returns {Promise<object|null>} Normalized dispute record or null if not found
+ */
+async function getDispute(gameCode) {
+	if (!contract) throw new Error("Escrow contract not configured");
+	if (!gameCode || typeof gameCode !== "string") {
+		throw new Error("gameCode is required");
+	}
+
+	const tx = new TransactionBuilder(
+		await server.getAccount(ESCROW_ADDRESS).catch(() => new rpc.Account(ESCROW_ADDRESS, "0")),
+		{
+			fee: "10000",
+			networkPassphrase: NETWORK_PASSPHRASE,
+		},
+	)
+		.addOperation(contract.call("get_dispute", gameCodeToScVal(gameCode)))
+		.setTimeout(30)
+		.build();
+
+	const simResponse = await server.simulateTransaction(tx);
+	if (simResponse?.error) {
+		const errMsg = String(simResponse.error);
+		if (
+			/DisputeNotFound/i.test(errMsg) ||
+			/Error\(Contract,\s*#24\)/i.test(errMsg) ||
+			/not found/i.test(errMsg)
+		) {
+			return null;
+		}
+		throw new Error(`Simulation failed: ${errMsg}`);
+	}
+
+	if (!simResponse?.result || simResponse.result.retval === undefined || simResponse.result.retval === null) {
+		return null;
+	}
+
+	const result = scValToNative(simResponse.result.retval);
+	if (!result) {
+		return null;
+	}
+
+	const rawStatus = result.status;
+	const statusNum =
+		typeof rawStatus === "number" || typeof rawStatus === "bigint" ? Number(rawStatus) : null;
+	const statusLabel =
+		statusNum === 0
+			? "locked"
+			: statusNum === 1
+				? "settled"
+				: typeof rawStatus === "string"
+					? rawStatus.toLowerCase()
+					: "unknown";
+
+	return {
+		gameCode: result.game_code ?? gameCode,
+		raisedBy: result.raised_by ?? null,
+		createdAt: result.created_at !== undefined && result.created_at !== null ? Number(result.created_at) : null,
+		releaseAt: result.release_at !== undefined && result.release_at !== null ? Number(result.release_at) : null,
+		status: statusNum !== null ? statusNum : rawStatus,
+		statusLabel,
+	};
+}
+
+/**
+ * Claim a timeout refund for a match via the Soroban `claim_refund` entrypoint (Issue #885).
+ *
+ * @param {string} gameCode      - Human-readable game code
+ * @param {string} callerAddress - Stellar public key of the player claiming the refund
+ * @returns {Promise<object>} Confirmed transaction response including `hash`
+ */
+async function claimRefund(gameCode, callerAddress) {
+	if (!contract) throw new Error("Escrow contract not configured");
+	if (!coordinatorKeypair) throw new Error("Coordinator secret key not configured");
+	if (!gameCode || typeof gameCode !== "string") {
+		throw new Error("gameCode is required");
+	}
+	if (!callerAddress || typeof callerAddress !== "string") {
+		throw new Error("callerAddress is required");
+	}
+
+	const callerScVal = nativeToScVal(callerAddress, { type: "address" });
+
+	return submitWithRetry(
+		() => contract.call("claim_refund", gameCodeToScVal(gameCode), callerScVal),
+		{ label: `claim_refund(${gameCode})` },
+	);
+}
+
+/**
  * Read match details from the contract.
  */
 async function getMatch(gameCode) {
@@ -353,48 +445,6 @@ async function getMatch(gameCode) {
 		createdAt:   Number(result.created_at),
 		status:      Number(result.status),
 		winner:      result.winner,
-	};
-}
-
-/** Dispute status values mirroring the contract's `DisputeStatus` enum. */
-const DISPUTE_STATUS_NAMES = ["Locked", "Settled"];
-
-/**
- * Read the on-chain dispute record for a match (Issue #899).
- *
- * Returns `{ disputed: false }` when no dispute has been raised (the
- * contract panics with DisputeNotFound, surfaced as a failed simulation) so
- * the frontend can poll without treating "no dispute" as an error.
- */
-async function getDispute(gameCode) {
-	if (!contract) throw new Error("Escrow contract not configured");
-
-	const tx = new TransactionBuilder(await server.getAccount(ESCROW_ADDRESS).catch(() => new rpc.Account(ESCROW_ADDRESS, "0")), {
-		fee: "10000",
-		networkPassphrase: NETWORK_PASSPHRASE,
-	})
-		.addOperation(contract.call("get_dispute", gameCodeToScVal(gameCode)))
-		.setTimeout(30)
-		.build();
-
-	const simResponse = await server.simulateTransaction(tx);
-	if (simResponse.error) {
-		// Error(Contract, #24) == EscrowError::DisputeNotFound
-		if (/#24\b|DisputeNotFound/.test(String(simResponse.error))) {
-			return { disputed: false };
-		}
-		throw new Error(`Simulation failed: ${simResponse.error}`);
-	}
-
-	const result = scValToNative(simResponse.result.retval);
-	const statusIndex = Number(result.status);
-	return {
-		disputed: true,
-		gameCode: result.game_code,
-		raisedBy: result.raised_by,
-		createdAt: Number(result.created_at),
-		releaseAt: Number(result.release_at),
-		status: DISPUTE_STATUS_NAMES[statusIndex] ?? String(statusIndex),
 	};
 }
 
@@ -1179,18 +1229,222 @@ async function settleMatchWithIdempotency(matchId, settlementFn, options = {}) {
 	});
 }
 
+// Serializes coordinator classic payments so concurrent refund batches never
+// race on the same Stellar sequence number (sequence-number lock).
+let paymentLock = Promise.resolve();
+
+function withSequenceLock(task) {
+	const run = paymentLock.then(task, task);
+	paymentLock = run.catch(() => undefined);
+	return run;
+}
+
+/**
+ * Refund a tournament buy-in to a single participant with a native payment
+ * from the coordinator account. Calls are serialized behind a sequence lock.
+ *
+ * @param {string} tournamentId
+ * @param {string} destination - participant Stellar address
+ * @param {string|number} amount - XLM amount
+ * @returns {Promise<{hash: string}>}
+ */
+async function refundTournamentBuyIn(tournamentId, destination, amount) {
+	if (!coordinatorKeypair) throw new Error("Coordinator secret key not configured");
+	if (!destination) throw new Error("Refund destination is required");
+	if (!(Number(amount) > 0)) throw new Error("Refund amount must be positive");
+	const memo = Memo.text(`refund:${String(tournamentId).slice(0, 20)}`);
+	return withSequenceLock(async () => {
+		const response = await submitWithRetry(
+			() => Operation.payment({ destination, asset: Asset.native(), amount: String(amount) }),
+			{ label: `tournament_refund(${tournamentId}, ${destination})`, memo },
+		);
+		return { hash: response.hash || response.txHash || response.id };
+	});
+}
+
+/**
+ * Refund a list of participants in concurrent batches. Never throws for an
+ * individual failure; each result carries its own outcome.
+ */
+async function refundTournamentBatch(tournamentId, entries, { batchSize = 5 } = {}) {
+	const results = [];
+	for (let i = 0; i < entries.length; i += batchSize) {
+		const batch = entries.slice(i, i + batchSize);
+		const settled = await Promise.allSettled(
+			batch.map((e) => refundTournamentBuyIn(tournamentId, e.wallet_address, e.amount)),
+		);
+		settled.forEach((r, idx) => {
+			results.push(
+				r.status === "fulfilled"
+					? { wallet_address: batch[idx].wallet_address, ok: true, hash: r.value.hash }
+					: { wallet_address: batch[idx].wallet_address, ok: false, error: r.reason?.message || String(r.reason) },
+			);
+		});
+	}
+	return results;
+}
+
+/**
+ * Enqueue a failed escrow transaction intent for dead-letter retry processing.
+ *
+ * @param {object} item - { matchId, action, winner, attempts, lastError, ... }
+ * @param {object} [customRedis] - Optional injected redis client
+ * @returns {Promise<boolean>} whether enqueueing succeeded
+ */
+async function enqueueEscrowRetry(item, customRedis = null) {
+	try {
+		const { getRedisClient } = require("../config/redis");
+		const redis = customRedis || getRedisClient();
+		if (!redis || typeof redis.rpush !== "function") {
+			console.warn(`[Escrow] Redis unavailable, cannot enqueue retry for match: ${item?.matchId}`);
+			return false;
+		}
+		const payload = JSON.stringify({
+			...item,
+			attempts: item.attempts || 0,
+			enqueuedAt: Date.now(),
+		});
+		await redis.rpush("queue:escrow:retry", payload);
+		console.log(`[Escrow] Successfully enqueued retry for match ${item?.matchId}`);
+		return true;
+	} catch (err) {
+		console.error(`[Escrow] Failed to enqueue retry for match ${item?.matchId}:`, err.message);
+		return false;
+	}
+}
+
+
+// ── Soroban contract event decoding (Issue #889) ────────────────────────────
+//
+// The escrow contract publishes lifecycle events with a few topic layouts:
+//   (v1, escrow, settled, match_id)  data: (winner, payout, fee)
+//   (v1, resolved, game_code)        data: MatchResolvedEvent
+//   (resolved, game_code)            data: MatchResolvedEvent
+//   (v1, timeout, game_code)         data: MatchTimeoutClaimedEvent
+//   (escrow, disputed)               data: (game_code, arbiter)
+//   (tourn, cancel)                  data: TournamentCancelledEvent
+// The decoder normalizes them into one shape the indexer can reconcile.
+
+const ESCROW_EVENT_TYPES = Object.freeze({
+	MATCH_SETTLED: "MatchSettled",
+	MATCH_TIMEOUT_CLAIMED: "MatchTimeoutClaimed",
+	DISPUTE_RAISED: "DisputeRaised",
+	TOURNAMENT_CANCELLED: "TournamentCancelled",
+});
+
+/** Decode a single ScVal (xdr object or base64 string) to a native JS value. */
+function decodeScVal(value) {
+	if (value === null || value === undefined) return null;
+	try {
+		const scVal = typeof value === "string" ? xdr.ScVal.fromXDR(value, "base64") : value;
+		return scValToNative(scVal);
+	} catch (_) {
+		return null;
+	}
+}
+
+function stringifyNative(value) {
+	if (value === null || value === undefined) return null;
+	if (typeof value === "bigint") return value.toString();
+	if (Buffer.isBuffer(value)) return value.toString("utf8");
+	return String(value);
+}
+
+function classifyEscrowTopics(symbols) {
+	const has = (name) => symbols.includes(name);
+	if (has("disputed")) return ESCROW_EVENT_TYPES.DISPUTE_RAISED;
+	if (has("tourn") && has("cancel")) return ESCROW_EVENT_TYPES.TOURNAMENT_CANCELLED;
+	if (has("timeout")) return ESCROW_EVENT_TYPES.MATCH_TIMEOUT_CLAIMED;
+	if (has("settled") || has("resolved")) return ESCROW_EVENT_TYPES.MATCH_SETTLED;
+	return null;
+}
+
+/**
+ * Normalize an RPC `getEvents` contract event into a reconcilable record.
+ * Returns null for events the indexer does not track.
+ *
+ * @param {object} event - Raw event from rpc.Server#getEvents().events
+ * @returns {{ id: string, type: string, matchId: string|null, tournamentId: string|null,
+ *   winner: string|null, ledger: number, txHash: string|null, pagingToken: string|null,
+ *   topics: any[], data: any }|null}
+ */
+function decodeEscrowEvent(event) {
+	if (!event || event.type === "diagnostic") return null;
+	const rawTopics = event.topic || event.topics || [];
+	const topics = rawTopics.map(decodeScVal);
+	const symbols = topics.filter((t) => typeof t === "string");
+	const type = classifyEscrowTopics(symbols);
+	if (!type) return null;
+
+	const data = decodeScVal(event.value);
+	// The identifier is the topic that is not a known event symbol: a string
+	// game code or a numeric match nonce.
+	const knownSymbols = new Set(["v1", "escrow", "settled", "resolved", "timeout", "disputed", "tourn", "cancel"]);
+	const topicId = topics.find(
+		(t) => (typeof t === "string" && !knownSymbols.has(t)) || typeof t === "bigint" || typeof t === "number"
+	);
+
+	let matchId = null;
+	let tournamentId = null;
+	let winner = null;
+
+	if (type === ESCROW_EVENT_TYPES.TOURNAMENT_CANCELLED) {
+		tournamentId = stringifyNative(data && typeof data === "object" ? data.tournament_id : topicId);
+	} else if (type === ESCROW_EVENT_TYPES.DISPUTE_RAISED) {
+		matchId = stringifyNative(Array.isArray(data) ? data[0] : data?.game_code ?? topicId);
+	} else {
+		if (data && typeof data === "object" && !Array.isArray(data)) {
+			matchId = stringifyNative(data.game_code ?? topicId);
+			winner = stringifyNative(data.winner ?? data.claimant ?? null);
+		} else {
+			matchId = stringifyNative(topicId);
+			if (Array.isArray(data)) winner = stringifyNative(data[0]);
+		}
+	}
+
+	return {
+		id: String(event.id || `${event.ledger}-${event.txHash || ""}-${symbols.join(".")}`),
+		type,
+		matchId,
+		tournamentId,
+		winner,
+		ledger: Number(event.ledger) || 0,
+		txHash: event.txHash || null,
+		pagingToken: event.pagingToken || event.id || null,
+		topics,
+		data,
+	};
+}
+
+/** Target Game.escrow_status for each decoded event type. */
+function escrowStatusForEvent(type) {
+	switch (type) {
+		case ESCROW_EVENT_TYPES.MATCH_SETTLED:
+		case ESCROW_EVENT_TYPES.MATCH_TIMEOUT_CLAIMED:
+			return "settled";
+		case ESCROW_EVENT_TYPES.DISPUTE_RAISED:
+			return "disputed";
+		default:
+			return null;
+	}
+}
+
 module.exports = {
 	init,
+	refundTournamentBuyIn,
+	refundTournamentBatch,
 	resolveMatch,
 	resolveWithWinner,
 	resolveAsDraw,
 	completeTournament,
 	forfeitMatch,
 	refundUnresolvedMatch,
-	getMatch,
 	getDispute,
+	claimRefund,
+	getMatch,
 	estimateFee,
 	isRetryableError,
+	enqueueEscrowRetry,
 	DRAW_ADDRESS,
 	getHorizonTransactions,
 	verifyDepositTransaction,
@@ -1213,4 +1467,10 @@ module.exports = {
 	MatchNotActiveError,
 	ON_CHAIN_STATUS,
 	SETTLEMENT_LOCK_TTL_SECONDS,
+	ESCROW_EVENT_TYPES,
+	decodeScVal,
+	decodeEscrowEvent,
+	escrowStatusForEvent,
+	getEscrowContractAddress: () => ESCROW_ADDRESS,
+	getRpcUrl: () => RPC_URL,
 };

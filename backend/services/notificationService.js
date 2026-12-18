@@ -9,6 +9,15 @@ function escapeHtml(value) {
 		.replaceAll("'", "&#039;");
 }
 
+function escapeDiscordMarkdown(value) {
+	return String(value ?? "")
+		.replaceAll("@", "@\u200b")
+		.replace(/([*_~`|\\])/g, "\\$1");
+}
+
+const UPSET_ELO_THRESHOLD = 200;
+const STREAK_MILESTONES = new Set([5, 10, 15, 20, 25]);
+
 class NotificationService {
 	constructor({ http = axios } = {}) {
 		this.http = http;
@@ -51,7 +60,7 @@ class NotificationService {
 	}
 
 	getTournamentUrl(tournamentId) {
-		return `${(process.env.APP_URL || "https://chesster.io").replace(/\/$/, "")}/tournaments/${tournamentId}`;
+		return `${(process.env.APP_URL || "https://chesster.izuaba.xyz").replace(/\/$/, "")}/tournaments/${tournamentId}`;
 	}
 
 	buildReminderEmbed(tournament, reminderMinutes) {
@@ -110,7 +119,7 @@ class NotificationService {
 		const webhookUrl = process.env.COMMUNITY_WEBHOOK_URL;
 		if (!webhookUrl || Number(game.wager_amount) < 100) return { sent: false };
 
-		const appUrl = (process.env.APP_URL || "https://chesster.app").replace(/\/$/, "");
+		const appUrl = (process.env.APP_URL || "https://chesster.izuaba.xyz").replace(/\/$/, "");
 		const spectatorUrl = `${appUrl}/game/${game.game_code}`;
 
 		const embed = {
@@ -122,6 +131,96 @@ class NotificationService {
 				{ name: "Players", value: `${escapeHtml(game.white_player)} vs ${escapeHtml(game.black_player || "Open Lobby")}`, inline: true },
 				{ name: "Wager", value: `${game.wager_amount} XLM`, inline: true },
 				...(game.time_control ? [{ name: "Time Control", value: String(game.time_control), inline: true }] : []),
+			],
+			timestamp: new Date().toISOString(),
+		};
+
+		await this.http
+			.post(webhookUrl, { embeds: [embed] }, {
+				headers: { "Content-Type": "application/json" },
+				timeout: 3000,
+			})
+			.catch(() => {});
+
+		return { sent: true };
+	}
+
+	/**
+	 * Broadcasts a community Discord alert when a lower-rated player defeats an
+	 * opponent rated at least 200 Elo points higher.
+	 *
+	 * @param {object} match
+	 * @returns {Promise<{sent: boolean}>}
+	 */
+	async broadcastUpsetAlert(match = {}) {
+		const webhookUrl = process.env.COMMUNITY_WEBHOOK_URL;
+		const winnerRating = Number(match.winnerRating);
+		const loserRating = Number(match.loserRating);
+		if (!webhookUrl || !Number.isFinite(winnerRating) || !Number.isFinite(loserRating)) {
+			return { sent: false };
+		}
+		const ratingDiff = loserRating - winnerRating;
+		if (ratingDiff < UPSET_ELO_THRESHOLD) {
+			return { sent: false };
+		}
+
+		const appUrl = (process.env.APP_URL || "https://chesster.izuaba.xyz").replace(/\/$/, "");
+		const spectatorUrl = match.gameCode ? `${appUrl}/game/${match.gameCode}` : appUrl;
+		const winnerName = escapeDiscordMarkdown(match.winner);
+		const loserName = escapeDiscordMarkdown(match.loser);
+
+		const embed = {
+			title: "🔥 Giant-Killer Upset!",
+			description: `**${winnerName}** (${winnerRating}) defeated **${loserName}** (${loserRating}) — a **+${ratingDiff} Elo** upset!`,
+			url: spectatorUrl,
+			color: 0xf97316,
+			fields: [
+				{ name: "Winner", value: `${winnerName} (${winnerRating})`, inline: true },
+				{ name: "Opponent", value: `${loserName} (${loserRating})`, inline: true },
+				{ name: "Elo Difference", value: `+${ratingDiff}`, inline: true },
+				...(match.wagerAmount ? [{ name: "Wager", value: `${match.wagerAmount} XLM`, inline: true }] : []),
+			],
+			timestamp: new Date().toISOString(),
+		};
+
+		await this.http
+			.post(webhookUrl, { embeds: [embed] }, {
+				headers: { "Content-Type": "application/json" },
+				timeout: 3000,
+			})
+			.catch(() => {});
+
+		return { sent: true };
+	}
+
+	/**
+	 * Broadcasts a community Discord alert when a player hits a win-streak milestone
+	 * (5, 10, 15, 20, or 25 consecutive wins).
+	 *
+	 * @param {object} player
+	 * @returns {Promise<{sent: boolean}>}
+	 */
+	async broadcastStreakMilestone(player = {}) {
+		const webhookUrl = process.env.COMMUNITY_WEBHOOK_URL;
+		const streak = Number(player.streak);
+		if (!webhookUrl || !STREAK_MILESTONES.has(streak)) {
+			return { sent: false };
+		}
+
+		const appUrl = (process.env.APP_URL || "https://chesster.izuaba.xyz").replace(/\/$/, "");
+		const profileUrl = player.walletAddress ? `${appUrl}/profile/${player.walletAddress}` : appUrl;
+		const displayName = escapeDiscordMarkdown(player.username || player.walletAddress || "Player");
+		const category = escapeDiscordMarkdown(player.category || "rated");
+
+		const embed = {
+			title: `🏆 ${streak}-Win Streak Milestone!`,
+			description: `**${displayName}** is on fire with **${streak} consecutive wins** in ${category}!`,
+			url: profileUrl,
+			color: 0x8b5cf6,
+			fields: [
+				{ name: "Player", value: displayName, inline: true },
+				{ name: "Streak", value: String(streak), inline: true },
+				{ name: "Category", value: category, inline: true },
 			],
 			timestamp: new Date().toISOString(),
 		};
@@ -154,3 +253,4 @@ class NotificationService {
 module.exports = new NotificationService();
 module.exports.NotificationService = NotificationService;
 module.exports.escapeHtml = escapeHtml;
+module.exports.escapeDiscordMarkdown = escapeDiscordMarkdown;

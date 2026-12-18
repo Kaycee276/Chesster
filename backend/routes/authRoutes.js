@@ -13,6 +13,8 @@ router.get("/auth/nonce", authChallengeRateLimiter, authController.generateNonce
 router.post("/auth/verify", authController.verify);
 router.post("/auth/challenge", authChallengeRateLimiter, authController.createChallenge);
 router.post("/auth/login", authController.login);
+router.post("/auth/refresh", authController.refreshToken);
+router.post("/auth/logout-all", requireAuth, authController.logoutAll);
 router.get("/auth/profile", requireAuth, authController.getProfile);
 router.put("/auth/profile", requireAuth, authController.updateProfile);
 router.post("/users/delete-account", requireAuth, authController.deleteAccount);

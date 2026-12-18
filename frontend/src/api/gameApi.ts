@@ -108,7 +108,18 @@ export const api = {
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ playerColor, playerAddress }),
 		});
-		return res.json();
+		const data = await res.json().catch(() => ({ success: false, error: "Failed to join game" }));
+		return { ...data, httpStatus: res.status };
+	},
+
+	cancelGame: async (gameCode: string, playerAddress: string) => {
+		const res = await csrfFetch(`${API_URL}/games/${encodeURIComponent(gameCode)}/cancel`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ playerAddress }),
+		});
+		const data = await res.json().catch(() => ({ success: false, error: "Failed to cancel challenge" }));
+		return { ...data, httpStatus: res.status };
 	},
 
 	getGame: async (gameCode: string) => {

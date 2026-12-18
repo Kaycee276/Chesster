@@ -1,4 +1,12 @@
 {
+	"redirects": [
+		{
+			"source": "/:path*",
+			"has": [{ "type": "host", "value": "chesster-lovat.vercel.app" }],
+			"destination": "https://chesster.izuaba.xyz/:path*",
+			"statusCode": 308
+		}
+	],
 	"rewrites": [
 		{
 			"source": "/(.*)",

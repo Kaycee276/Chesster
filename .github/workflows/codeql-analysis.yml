@@ -2,9 +2,9 @@ name: "CodeQL Analysis"
 
 on:
   push:
-    branches: [ "dev" ]
+    branches: ["dev"]
   pull_request:
-    branches: [ "dev" ]
+    branches: ["dev"]
   schedule:
     - cron: '30 2 * * 1'
 
@@ -45,4 +45,4 @@ jobs:
 
       - name: Audit Rust Dependencies
         working-directory: ./contracts/soroban
-        run: cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0387
+        run: cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620

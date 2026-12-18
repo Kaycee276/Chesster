@@ -1,8 +1,36 @@
+const { z } = require("zod");
 const botService = require("../services/botService");
+const { parseBotFen } = require("../services/botInput");
 const gameModel = require("../models/gameModel");
 
-// Worker-pool failures are capacity problems, not bad input (Issue #241).
-const BOT_ERROR_STATUS = { BOT_TIMEOUT: 504, BOT_QUEUE_FULL: 503, BOT_POOL_CLOSED: 503 };
+// Worker-pool failures are capacity problems, not bad input (Issue #241, #888).
+const BOT_ERROR_STATUS = {
+	BOT_TIMEOUT: 504,
+	BOT_QUEUE_FULL: 503,
+	BOT_POOL_CLOSED: 503,
+	ENGINE_UNAVAILABLE: 503,
+	BOT_INVALID_INPUT: 400,
+};
+
+const analyzePositionSchema = z.object({
+	fen: z
+		.string({ required_error: "fen is required" })
+		.trim()
+		.min(1, "fen is required")
+		.max(200, "fen is too long"),
+	depth: z
+		.number({ invalid_type_error: "depth must be an integer between 1 and 18" })
+		.int("depth must be an integer between 1 and 18")
+		.min(1, "depth must be between 1 and 18")
+		.max(18, "depth must be between 1 and 18")
+		.default(12),
+	multiPv: z
+		.number({ invalid_type_error: "multiPv must be an integer between 1 and 5" })
+		.int("multiPv must be an integer between 1 and 5")
+		.min(1, "multiPv must be between 1 and 5")
+		.max(5, "multiPv must be between 1 and 5")
+		.default(3),
+});
 
 function statusForError(error, fallbackStatus) {
 	return BOT_ERROR_STATUS[error && error.code] || fallbackStatus;
@@ -19,22 +47,28 @@ const INVALID_LEVEL = "level must be an integer from 1 to 8";
 class BotController {
 	/**
 	 * POST /api/bot/move
-	 * Stateless mode: body = { board, turn, lastMove?, level? (1-8), difficulty?, moveCount? }
+	 * Stateless mode: body = { board, turn, lastMove?, level? (1-8), difficulty?, moveCount?, depth?, timeLimitMs? }
+	 * Alternatively supply { fen, level?, difficulty?, depth?, timeLimitMs? }.
 	 * Returns the engine's chosen move without touching the database — lets
 	 * a single-player client keep the board on its own side if it wants to.
 	 */
 	async getMove(req, res) {
 		try {
-			const { board, turn, lastMove, moveCount } = req.body;
-			if (!board || !turn) {
+			const body = req.body || {};
+			const { board, turn, lastMove, moveCount, fen, depth, timeLimitMs } = body;
+			if (fen === undefined && (!board || !turn)) {
 				return res.status(400).json({ success: false, error: "board and turn are required" });
 			}
-			const difficulty = difficultyFrom(req.body);
+			const difficulty = difficultyFrom(body);
 			if (difficulty === null) {
 				return res.status(400).json({ success: false, error: INVALID_LEVEL });
 			}
 
-			const move = await botService.getBestMove(board, turn, lastMove || null, difficulty, moveCount || 0);
+			const args = [board, turn, lastMove === undefined ? null : lastMove, difficulty, moveCount === undefined ? 0 : moveCount];
+			const searchOptions = { depth, timeLimitMs };
+			const move = fen === undefined
+				? await botService.getBestMove(...(depth === undefined && timeLimitMs === undefined ? args : [...args, searchOptions]))
+				: await botService.getBestMoveFromFen(fen, difficulty, searchOptions);
 			if (!move) {
 				return res.status(200).json({ success: true, data: null, message: "No legal moves (checkmate/stalemate)" });
 			}
@@ -86,6 +120,32 @@ class BotController {
 			res.json({ success: true, data: updatedGame, move });
 		} catch (error) {
 			res.status(statusForError(error, 400)).json({ success: false, error: error.message });
+		}
+	}
+
+	/**
+	 * POST /api/bot/analyze-position
+	 * Run bounded UCI MultiPV analysis for a FEN position (Issue #888).
+	 * Body: { fen, depth = 12 (1..18), multiPv = 3 (1..5) }
+	 */
+	async analyzePosition(req, res) {
+		try {
+			const parsed = analyzePositionSchema.safeParse(req.body || {});
+			if (!parsed.success) {
+				return res.status(400).json({
+					success: false,
+					error: parsed.error.issues[0]?.message || "Invalid analyze-position payload",
+					details: parsed.error.issues,
+				});
+			}
+
+			const { fen, depth, multiPv } = parsed.data;
+			const position = parseBotFen(fen);
+			const analysis = await botService.analyzePosition(position.fen, { depth, multiPv });
+
+			return res.json({ success: true, data: analysis });
+		} catch (error) {
+			return res.status(statusForError(error, 500)).json({ success: false, error: error.message });
 		}
 	}
 }

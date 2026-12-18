@@ -3,6 +3,10 @@
 This guide runs Chesster against Stellar Testnet with a local backend and the
 Freighter browser wallet.
 
+If Testnet Friendbot limits or RPC downtime are blocking you, use the
+[Localnet and Freighter testing guide](./LOCALNET_TESTING_GUIDE.md) to run a
+fully local Stellar Quickstart network instead.
+
 ## 1. Install the tools
 
 Install Rust and the Stellar CLI, then verify them:

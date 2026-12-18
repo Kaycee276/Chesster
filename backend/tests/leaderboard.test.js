@@ -313,3 +313,122 @@ describe("LeaderboardService caching and invalidation logic", () => {
 		expect(rapidResult.some((p) => p.address === "P_BULLET")).toBe(false);
 	});
 });
+
+describe("GET /api/leaderboard search, sortBy, order, and minGames (Issue #830)", () => {
+	let mockRedis;
+
+	beforeEach(() => {
+		mockRedis = createMockRedis();
+		getRedisClient.mockReturnValue(mockRedis);
+
+		const games = [
+			// P_HIGH_EARNER: 6 games (4 wins, 2 losses), wager 100 each -> 400 earnings, winRate 0.6667
+			...Array.from({ length: 4 }, () => ({
+				player_white_address: "GALPHA_EARNER",
+				player_black_address: "GBETA_ONE_GAME",
+				winner: "white",
+				wager_amount: 100,
+			})),
+			...Array.from({ length: 2 }, () => ({
+				player_white_address: "GALPHA_EARNER",
+				player_black_address: "GGAMMA_GRINDER",
+				winner: "black",
+				wager_amount: 10,
+			})),
+			// GGAMMA_GRINDER: 5 more games (total 7 games: 6 wins, 1 loss) -> winRate ~0.8571
+			...Array.from({ length: 4 }, () => ({
+				player_white_address: "GGAMMA_GRINDER",
+				player_black_address: "GDELTA_LOW",
+				winner: "white",
+				wager_amount: 5,
+			})),
+			{
+				player_white_address: "GGAMMA_GRINDER",
+				player_black_address: "GDELTA_LOW",
+				winner: "black",
+				wager_amount: 5,
+			},
+			// GONE_HIT_WONDER: 1 win, 0 losses -> 100% winRate, should be filtered out by default minGames=5 on winRate
+			{
+				player_white_address: "GONE_HIT_WONDER",
+				player_black_address: "GDELTA_LOW",
+				winner: "white",
+				wager_amount: 1,
+			},
+		];
+
+		jest.spyOn(leaderboardService, "getFinishedGames").mockResolvedValue(games);
+		jest.spyOn(leaderboardService, "getPlayerProfiles").mockResolvedValue(
+			new Map([
+				["GALPHA_EARNER", { username: "AlphaWhale", elo: 1400 }],
+				["GGAMMA_GRINDER", { username: "GrinderPro", elo: 1500 }],
+				["GONE_HIT_WONDER", { username: "LuckyOne", elo: 1250 }],
+				["GBETA_ONE_GAME", { username: "BetaPlayer", elo: 1100 }],
+				["GDELTA_LOW", { username: "DeltaBot", elo: 1050 }],
+			]),
+		);
+		jest.spyOn(leaderboardService, "syncPlayerStats").mockResolvedValue(undefined);
+	});
+
+	afterEach(() => {
+		jest.restoreAllMocks();
+	});
+
+	it("rejects unknown sortBy and SQL-injection payloads with HTTP 400 without touching DB", async () => {
+		const payloads = ["unknownCol", "elo; DROP TABLE players;--", "1=1"];
+		for (const badSort of payloads) {
+			const res = await request(buildApp()).get(`/api/leaderboard?sortBy=${encodeURIComponent(badSort)}`);
+			expect(res.status).toBe(400);
+			expect(res.body.success).toBe(false);
+		}
+		expect(leaderboardService.getFinishedGames).not.toHaveBeenCalled();
+
+		const badOrder = await request(buildApp()).get("/api/leaderboard?order=sideways");
+		expect(badOrder.status).toBe(400);
+		expect(leaderboardService.getFinishedGames).not.toHaveBeenCalled();
+	});
+
+	it("sorts by earnings, wins, gamesPlayed, elo, and winRate with minGames filtering", async () => {
+		const earningsRes = await request(buildApp()).get("/api/leaderboard?sortBy=earnings&order=desc");
+		expect(earningsRes.status).toBe(200);
+		expect(earningsRes.body.data[0].address).toBe("GALPHA_EARNER");
+		expect(earningsRes.body.data[0].totalEarnings).toBe(400);
+
+		const winsRes = await request(buildApp()).get("/api/leaderboard?sortBy=wins&order=desc");
+		expect(winsRes.status).toBe(200);
+		expect(winsRes.body.data[0].address).toBe("GGAMMA_GRINDER");
+
+		const gamesRes = await request(buildApp()).get("/api/leaderboard?sortBy=gamesPlayed&order=asc");
+		expect(gamesRes.status).toBe(200);
+		expect(gamesRes.body.data[0].gamesPlayed).toBe(1);
+
+		// winRate defaults minGames=5, excluding GONE_HIT_WONDER (1 game, 100% winRate)
+		const winRateRes = await request(buildApp()).get("/api/leaderboard?sortBy=winRate&order=desc");
+		expect(winRateRes.status).toBe(200);
+		expect(winRateRes.body.data.some((p) => p.address === "GONE_HIT_WONDER")).toBe(false);
+		expect(winRateRes.body.data[0].address).toBe("GGAMMA_GRINDER");
+
+		// Custom minGames=1 includes GONE_HIT_WONDER at top
+		const customMinRes = await request(buildApp()).get("/api/leaderboard?sortBy=winRate&minGames=1");
+		expect(customMinRes.status).toBe(200);
+		expect(customMinRes.body.data[0].address).toBe("GONE_HIT_WONDER");
+	});
+
+	it("filters by case-insensitive username substring or wallet_address prefix and bypasses cache", async () => {
+		const byName = await request(buildApp()).get("/api/leaderboard?search=whale");
+		expect(byName.status).toBe(200);
+		expect(byName.headers["x-cache"]).toBe("MISS");
+		expect(byName.body.data).toHaveLength(1);
+		expect(byName.body.data[0].username).toBe("AlphaWhale");
+
+		const byPrefix = await request(buildApp()).get("/api/leaderboard?search=ggamma");
+		expect(byPrefix.status).toBe(200);
+		expect(byPrefix.body.data).toHaveLength(1);
+		expect(byPrefix.body.data[0].address).toBe("GGAMMA_GRINDER");
+
+		// SQLi string in search is treated as literal substring, never errors
+		const sqli = await request(buildApp()).get("/api/leaderboard?search=' OR 1=1;--");
+		expect(sqli.status).toBe(200);
+		expect(sqli.body.data).toEqual([]);
+	});
+});

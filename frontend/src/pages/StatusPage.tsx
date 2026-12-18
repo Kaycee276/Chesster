@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Copy,
   Database,
+  Download,
   ExternalLink,
   Globe,
   Radio,
@@ -19,6 +20,35 @@ import {
 } from "lucide-react";
 import { API_URL, BACKEND_URL } from "../api/gameApi";
 import { getSocket } from "../api/socket";
+import { LatencySparkline } from "../components/LatencySparkline";
+
+const LATENCY_HISTORY_KEY = "chesster_status_latency_history";
+const MAX_LATENCY_SAMPLES = 20;
+
+function loadLatencyHistory(): Record<string, number[]> {
+  try {
+    const raw = sessionStorage.getItem(LATENCY_HISTORY_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const clean: Record<string, number[]> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (Array.isArray(v)) {
+        clean[k] = v.filter((n): n is number => typeof n === "number" && Number.isFinite(n)).slice(-MAX_LATENCY_SAMPLES);
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function saveLatencyHistory(history: Record<string, number[]>): void {
+  try {
+    sessionStorage.setItem(LATENCY_HISTORY_KEY, JSON.stringify(history));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export type StatusLevel = "operational" | "degraded" | "down" | "checking";
 
@@ -130,6 +160,9 @@ export default function StatusPage() {
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [copied, setCopied] = useState<boolean>(false);
+  const [latencyHistory, setLatencyHistory] = useState<Record<string, number[]>>(() =>
+    loadLatencyHistory()
+  );
 
   // Socket connection monitoring
   useEffect(() => {
@@ -203,6 +236,17 @@ export default function StatusPage() {
 
     const results = await Promise.all(SERVICES_CATALOG.map((item) => probeService(item)));
     setServices(results);
+    setLatencyHistory((prev) => {
+      const next: Record<string, number[]> = { ...prev };
+      for (const item of results) {
+        if (typeof item.latencyMs === "number" && Number.isFinite(item.latencyMs)) {
+          const existing = next[item.id] ?? [];
+          next[item.id] = [...existing, item.latencyMs].slice(-MAX_LATENCY_SAMPLES);
+        }
+      }
+      saveLatencyHistory(next);
+      return next;
+    });
     setLastUpdated(new Date());
     setIsRefreshing(false);
   }, [probeService]);
@@ -239,7 +283,7 @@ export default function StatusPage() {
 
   const copySummary = () => {
     const summary = {
-      frontend: "https://chesster-lovat.vercel.app",
+      frontend: "https://chesster.izuaba.xyz",
       backend: BACKEND_URL,
       checkedAt: new Date().toISOString(),
       status: globalStatus,
@@ -256,6 +300,47 @@ export default function StatusPage() {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     });
+  };
+
+  const downloadDiagnostics = () => {
+    const generatedAt = new Date().toISOString();
+    const payload = {
+      generatedAt,
+      frontend: "https://chesster.izuaba.xyz",
+      backend: BACKEND_URL,
+      globalStatus,
+      socketConnected: socketOnline,
+      userAgent: typeof navigator !== "undefined" ? navigator.userAgent : undefined,
+      telemetry: telemetry
+        ? {
+            status: telemetry.status,
+            uptime: telemetry.uptime,
+            environment: telemetry.environment,
+            services: telemetry.services,
+          }
+        : null,
+      services: services.map((s) => ({
+        id: s.id,
+        title: s.title,
+        endpoint: s.endpoint,
+        status: s.status,
+        httpStatus: s.httpStatus,
+        latencyMs: s.latencyMs,
+        latencyHistoryMs: latencyHistory[s.id] ?? [],
+      })),
+    };
+
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `chesster-status-diagnostics-${generatedAt.replace(/[:.]/g, "-")}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -287,6 +372,14 @@ export default function StatusPage() {
             >
               {copied ? <Check size={14} className="text-emerald-400" /> : <Copy size={14} />}
               <span>{copied ? "Copied" : "Copy Status"}</span>
+            </button>
+
+            <button
+              onClick={downloadDiagnostics}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-(--border) bg-(--bg-secondary) hover:bg-(--bg-tertiary) text-(--text-secondary) hover:text-(--text) transition-colors"
+            >
+              <Download size={14} />
+              <span>Download Diagnostics</span>
             </button>
 
             <button
@@ -500,6 +593,10 @@ export default function StatusPage() {
                   </div>
 
                   <div className="flex items-center justify-between sm:justify-end gap-3 pl-8 sm:pl-0 shrink-0">
+                    <LatencySparkline
+                      samples={latencyHistory[item.id] ?? []}
+                      label={`${item.title} latency trend`}
+                    />
                     {item.latencyMs !== undefined && (
                       <span className="text-xs font-mono text-(--text-tertiary) flex items-center gap-1">
                         <Zap
@@ -548,12 +645,12 @@ export default function StatusPage() {
           </div>
           <div className="flex items-center gap-4">
             <a
-              href="https://chesster-lovat.vercel.app"
+              href="https://chesster.izuaba.xyz"
               target="_blank"
               rel="noopener noreferrer"
               className="hover:text-(--text) transition-colors"
             >
-              Live App (Vercel)
+              Live App
             </a>
             <span>•</span>
             <a

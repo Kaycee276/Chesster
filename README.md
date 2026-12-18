@@ -13,7 +13,7 @@ A fully decentralized, two-player chess game built on the Stellar network using 
 
 ## 🏗 Architecture
 
-For component responsibilities, trust boundaries, and match/escrow sequence diagrams, see the [architecture guide](docs/ARCHITECTURE.md). For contract storage layout, the full error code catalog, token decimal handling, and local Soroban sandbox setup, see the [Soroban integration guide](docs/SOROBAN_INTEGRATION.md).
+For component responsibilities, trust boundaries, and match/escrow sequence diagrams, see the [architecture guide](docs/ARCHITECTURE.md). For contract storage layout, the full error code catalog, token decimal handling, and local Soroban sandbox setup, see the [Soroban integration guide](docs/SOROBAN_INTEGRATION.md). For the escrow contract's roles, security invariants, threat analysis, and emergency procedures, see the [security model](docs/SECURITY_MODEL.md). For chess variant rules, draw conditions, tournament tiebreaks, and fair play telemetry transparency, see the [game rules and fair play guide](docs/GAME_RULES_AND_FAIR_PLAY.md).
 
 ```text
 Chesster/
