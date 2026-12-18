@@ -328,6 +328,102 @@ export async function depositXLM(fnName: "create_match" | "join_match", gameCode
     }
 }
 
+/**
+ * Builds, wallet-signs and submits a single escrow contract call, then waits
+ * for confirmation. Errors are mapped to a toast and re-thrown so callers can
+ * reset UI state (same contract as `depositXLM`).
+ */
+async function submitEscrowCall(fnName: string, args: ReturnType<typeof nativeToScVal>[], publicKey: string) {
+    assertValidPublicKey(publicKey);
+
+    const escrowAddress = getEscrowAddress();
+    if (!escrowAddress) throw new Error("Escrow contract address not configured");
+
+    try {
+        const account = await server.getAccount(publicKey);
+        const contract = new Contract(escrowAddress);
+
+        const tx = new TransactionBuilder(account, {
+            fee: "10000",
+            networkPassphrase: NETWORK_PASSPHRASE,
+        })
+            .addOperation(contract.call(fnName, ...args))
+            .setTimeout(30)
+            .build();
+
+        const preparedTx = await server.prepareTransaction(tx);
+        const xdr = await signTransactionWithWalletKit(preparedTx.toXDR(), publicKey, NETWORK_PASSPHRASE);
+
+        const sendResponse = await server.sendTransaction(
+            TransactionBuilder.fromXDR(xdr, NETWORK_PASSPHRASE) as unknown as Transaction
+        );
+
+        if (sendResponse.status !== "PENDING") {
+            throw new Error(`Transaction failed: ${JSON.stringify(sendResponse)}`);
+        }
+        let txResponse = await server.getTransaction(sendResponse.hash);
+        while (txResponse.status === "NOT_FOUND") {
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            txResponse = await server.getTransaction(sendResponse.hash);
+        }
+        if (txResponse.status !== "SUCCESS") {
+            throw new Error(`Transaction failed: ${JSON.stringify(txResponse)}`);
+        }
+        return sendResponse.hash;
+    } catch (error: unknown) {
+        const mappedError = mapWalletError(error);
+        const toastType = mappedError.category === "user_rejection" ? "info" : "error";
+        useToastStore.getState().addToast(mappedError.message, toastType);
+        throw error;
+    }
+}
+
+/**
+ * Raises an on-chain dispute on an Active match, locking funds behind the
+ * contract's 48-hour timelock (`raise_dispute(game_code, player)`).
+ *
+ * @returns The confirmed transaction hash.
+ */
+export async function raiseDispute(gameCode: string, publicKey: string): Promise<string> {
+    assertValidPublicKey(publicKey);
+    return submitEscrowCall(
+        "raise_dispute",
+        [nativeToScVal(gameCode, { type: "string" }), nativeToScVal(publicKey, { type: "address" })],
+        publicKey
+    );
+}
+
+/**
+ * Claims the self-custodial refund on an Active match once 72 hours have
+ * passed without coordinator settlement (`emergency_refund(caller, game_code)`).
+ *
+ * @returns The confirmed transaction hash.
+ */
+export async function claimEmergencyRefund(gameCode: string, publicKey: string): Promise<string> {
+    assertValidPublicKey(publicKey);
+    return submitEscrowCall(
+        "emergency_refund",
+        [nativeToScVal(publicKey, { type: "address" }), nativeToScVal(gameCode, { type: "string" })],
+        publicKey
+    );
+}
+
+/**
+ * Lets the match creator reclaim their deposit from a match nobody joined.
+ * The deployed contract exposes this as `cancel_pending_match(game_code,
+ * player1)`; there is no separate `creator_cancel_expired_match` entrypoint.
+ *
+ * @returns The confirmed transaction hash.
+ */
+export async function cancelExpiredMatch(gameCode: string, publicKey: string): Promise<string> {
+    assertValidPublicKey(publicKey);
+    return submitEscrowCall(
+        "cancel_pending_match",
+        [nativeToScVal(gameCode, { type: "string" }), nativeToScVal(publicKey, { type: "address" })],
+        publicKey
+    );
+}
+
 // ── Spectator side betting (Issue #896) ─────────────────────────────────────
 
 /** 1 XLM / SAC unit = 10,000,000 stroops. */

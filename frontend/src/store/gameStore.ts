@@ -9,6 +9,7 @@ import { useToastStore } from "./toastStore";
 import { soundService } from "../services/soundService";
 import type { GameState, MoveRecord } from "../types/game";
 import type { PieceSetKey } from "./themeStore";
+import { MAX_PREMOVES, type QueuedPremove } from "../utils/premoveQueue";
 
 // ── Module-level local countdown timer ────────────────────────────────────────
 let _timerInterval: ReturnType<typeof setInterval> | null = null;
@@ -79,11 +80,16 @@ interface GameStore {
     piece: string;
   } | null;
   selectedSquare: [number, number] | null;
-  // Premove queue (#473): speculative move entered during opponent's turn.
-  // Squares use board indices to match ChessBoard; promotion is "q"|"r"|"b"|"n".
-  queuedPremove: { from: [number, number]; to: [number, number]; promotion?: string } | null;
-  setQueuedPremove: (premove: { from: [number, number]; to: [number, number]; promotion?: string } | null) => void;
-  clearPremove: () => void;
+  // Premove queue (#473, #898): FIFO of up to MAX_PREMOVES speculative moves
+  // entered during the opponent's turn. Squares use board indices to match
+  // ChessBoard; the head fires first when the turn arrives.
+  premoveQueue: QueuedPremove[];
+  /** Appends a premove; returns false (queue unchanged) when it is full. */
+  enqueuePremove: (premove: QueuedPremove) => boolean;
+  /** Removes and returns the head premove. */
+  shiftPremove: () => QueuedPremove | undefined;
+  /** Cancels every queued premove. */
+  clearPremoves: () => void;
   // Move history + board playback rewind
   moveHistory: MoveRecord[];
   viewingIndex: number | null;
@@ -192,9 +198,18 @@ export const useGameStore = create<GameStore>()(
       capturedBlack: [],
       lastMove: null,
       selectedSquare: null,
-      queuedPremove: null,
-      setQueuedPremove: (premove) => set({ queuedPremove: premove }),
-      clearPremove: () => set({ queuedPremove: null, selectedSquare: null }),
+      premoveQueue: [],
+      enqueuePremove: (premove) => {
+        if (get().premoveQueue.length >= MAX_PREMOVES) return false;
+        set({ premoveQueue: [...get().premoveQueue, premove] });
+        return true;
+      },
+      shiftPremove: () => {
+        const [head, ...rest] = get().premoveQueue;
+        if (head) set({ premoveQueue: rest });
+        return head;
+      },
+      clearPremoves: () => set({ premoveQueue: [], selectedSquare: null }),
       moveHistory: [],
       viewingIndex: null,
       wagerAmount: null,
@@ -521,38 +536,42 @@ export const useGameStore = create<GameStore>()(
         if (data.status !== "active") {
           stopLocalTimer();
           // A finished game invalidates any queued premove.
-          if (get().queuedPremove) set({ queuedPremove: null });
+          if (get().premoveQueue.length) set({ premoveQueue: [] });
           return;
         }
         // Opponent move arrived: auto-execute a legal queued premove (#473).
-        const { queuedPremove, playerColor, currentTurn, status } = get();
-        if (queuedPremove && playerColor && currentTurn === playerColor && status === "active") {
+        const { premoveQueue, playerColor, currentTurn, status } = get();
+        if (premoveQueue.length && playerColor && currentTurn === playerColor && status === "active") {
           void get().tryExecutePremove();
         }
       },
 
       tryExecutePremove: async () => {
-        const { queuedPremove, board, playerColor, status } = get();
-        if (!queuedPremove || !playerColor || status !== "active") return false;
+        const { premoveQueue, board, playerColor, status } = get();
+        if (!premoveQueue.length || !playerColor || status !== "active") return false;
         if (get().currentTurn !== playerColor) return false;
-        // Validate against the fresh position; cancel cleanly if illegal.
+        // Validate the head against the fresh position. An illegal head
+        // invalidates every later premove (they were planned on top of it),
+        // so the whole queue is purged.
         const { getPossibleMoves } = await import("../utils/chessUtils");
-        const legal = getPossibleMoves(board, queuedPremove.from, playerColor).some(
-          ([r, c]) => r === queuedPremove.to[0] && c === queuedPremove.to[1]
+        const head = premoveQueue[0];
+        const legal = getPossibleMoves(board, head.from, playerColor).some(
+          ([r, c]) => r === head.to[0] && c === head.to[1]
         );
         if (!legal) {
-          set({ queuedPremove: null, selectedSquare: null });
+          set({ premoveQueue: [], selectedSquare: null });
           try {
             soundService.lowTime();
           } catch { /* ignore audio failures */ }
           return false;
         }
-        const premove = queuedPremove;
-        set({ queuedPremove: null });
+        const premove = get().shiftPremove() ?? head;
         try {
           await get().makeMove(premove.from, premove.to, premove.promotion);
           return true;
         } catch {
+          // A rejected move leaves the rest of the plan stale.
+          set({ premoveQueue: [] });
           try {
             soundService.lowTime();
           } catch { /* ignore */ }
@@ -642,7 +661,7 @@ export const useGameStore = create<GameStore>()(
           secondsLeft: 600,
           timeControlSeconds: 600,
           selectedSquare: null,
-          queuedPremove: null,
+          premoveQueue: [],
           moveHistory: [],
           viewingIndex: null,
           wagerAmount: null,

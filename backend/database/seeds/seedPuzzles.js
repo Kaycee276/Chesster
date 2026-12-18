@@ -115,14 +115,54 @@ const puzzlesData = [
 	{ fen: "r2q1rk1/1b2bppp/ppn1p3/2ppP3/3P4/2PB1NN1/PP3PPP/R1BQ1RK1 w - - 0 13", solution_moves: "d4c5", rating: 1910, rating_deviation: 50, theme_tags: ["advanced-clash", "center-break"] }
 ];
 
+/**
+ * Deterministic, engine-verified puzzle fixtures (Issue #902).
+ *
+ * Every entry is a forced mate: `solution_moves` is the principal line in UCI
+ * (player move, best defence, player move, ...) starting from `fen` with the
+ * solver to move, and `mateInN` in `theme_tags` states the depth. The unique
+ * first move and the final checkmate are asserted with chess.js in
+ * tests/puzzlesMigrationAndSeed.test.js, so a bad fixture fails CI instead of
+ * reaching players. Ratings span 800-2200.
+ */
+const PUZZLE_FIXTURES = [
+	{ fen: "8/8/8/4Q3/p7/2K5/8/k7 w - - 0 1", solution_moves: "c3c2 a1a2 e5b2", rating: 800, rating_deviation: 40, theme_tags: ["endgame","mateIn2"] },
+	{ fen: "6Q1/1P6/8/8/1k6/3K4/8/8 w - - 0 1", solution_moves: "b7b8q b4a5 g8a2", rating: 880, rating_deviation: 42, theme_tags: ["endgame","mateIn2"] },
+	{ fen: "7K/4P3/k7/8/8/8/1R6/8 w - - 0 1", solution_moves: "e7e8q a6a7 e8a4", rating: 960, rating_deviation: 44, theme_tags: ["endgame","mateIn2"] },
+	{ fen: "6k1/8/8/1K6/8/4B3/8/1Qb5 w - - 0 1", solution_moves: "b1g6 g8h8 e3d4", rating: 1030, rating_deviation: 46, theme_tags: ["endgame","mateIn2"] },
+	{ fen: "6R1/8/8/1K6/8/1k6/6R1/4r3 w - - 0 1", solution_moves: "g8g3 e1e3 g3e3", rating: 1110, rating_deviation: 48, theme_tags: ["endgame","mateIn2"] },
+	{ fen: "5K2/pB6/8/8/1Q6/8/8/k7 w - - 0 1", solution_moves: "b4a3 a1b1 b7e4", rating: 1190, rating_deviation: 50, theme_tags: ["endgame","mateIn2"] },
+	{ fen: "5R2/1K6/1p6/4p1k1/8/8/8/3R4 w - - 0 1", solution_moves: "d1g1 g5h6 f8h8", rating: 1270, rating_deviation: 52, theme_tags: ["endgame","mateIn2"] },
+	{ fen: "8/6kp/R1R5/8/7K/8/6b1/8 w - - 0 1", solution_moves: "a6a7 g7f8 c6c8", rating: 1340, rating_deviation: 54, theme_tags: ["endgame","mateIn2"] },
+	{ fen: "7b/8/8/8/2p5/5R2/7k/2R2K2 w - - 0 1", solution_moves: "c1c2 h2h1 f3h3", rating: 1420, rating_deviation: 56, theme_tags: ["endgame","mateIn2"] },
+	{ fen: "8/2p5/4r3/2N5/8/2K2R2/8/2k5 w - - 0 1", solution_moves: "f3f1 e6e1 f1e1", rating: 1500, rating_deviation: 58, theme_tags: ["endgame","mateIn2"] },
+	{ fen: "8/8/2K1RR2/8/3k4/8/8/8 w - - 0 1", solution_moves: "f6f3 d4c4 e6e4", rating: 1580, rating_deviation: 60, theme_tags: ["endgame","mateIn2","zugzwang"] },
+	{ fen: "8/5Q2/8/p7/3b4/8/K7/5Bk1 w - - 0 1", solution_moves: "f7f3 a5a4 f3g2", rating: 1660, rating_deviation: 62, theme_tags: ["endgame","mateIn2","zugzwang"] },
+	{ fen: "4K2k/1p6/8/8/5p2/2R5/5R2/8 w - - 0 1", solution_moves: "e8f7 h8h7 c3h3", rating: 1730, rating_deviation: 63, theme_tags: ["endgame","mateIn2","zugzwang"] },
+	{ fen: "1k6/4K3/4Q3/8/8/7p/1p6/4B3 w - - 0 1", solution_moves: "e6a6 b8c7 e1g3", rating: 1810, rating_deviation: 65, theme_tags: ["endgame","mateIn2","zugzwang"] },
+	{ fen: "8/8/3K4/k7/8/1R6/8/2n4R w - - 0 1", solution_moves: "h1c1 a5a4 b3b7 a4a5 c1a1", rating: 1890, rating_deviation: 67, theme_tags: ["endgame","mateIn3"] },
+	{ fen: "6R1/8/6r1/4K3/8/7R/8/k7 w - - 0 1", solution_moves: "g8g6 a1a2 g6g2 a2b1 h3h1", rating: 1970, rating_deviation: 69, theme_tags: ["endgame","mateIn3"] },
+	{ fen: "R7/8/8/8/8/8/2K1k3/3N4 w - - 0 1", solution_moves: "a8f8 e2e1 c2d3 e1d1 f8f1", rating: 2040, rating_deviation: 71, theme_tags: ["endgame","mateIn3","zugzwang"] },
+	{ fen: "6R1/7P/8/8/8/7b/8/k5K1 w - - 0 1", solution_moves: "g8b8 h3g4 h7h8q a1a2 h8b2", rating: 2120, rating_deviation: 73, theme_tags: ["endgame","mateIn3","zugzwang"] },
+	{ fen: "8/8/NR3K2/4p2k/8/8/8/8 w - - 0 1", solution_moves: "b6b4 e5e4 b4e4 h5h6 e4h4", rating: 2200, rating_deviation: 75, theme_tags: ["endgame","mateIn3","zugzwang"] },
+	{ fen: "R1b3k1/4rppp/8/8/8/8/5PPP/6K1 w - - 0 1", solution_moves: "a8c8 e7e8 c8e8", rating: 840, rating_deviation: 44, theme_tags: ["mateIn2","pin","back-rank"] },
+	{ fen: "6k1/5ppp/8/4r1Q1/N7/8/5PPP/6K1 w - - 0 1", solution_moves: "g5d8 e5e8 d8e8", rating: 990, rating_deviation: 47, theme_tags: ["mateIn2","pin","back-rank"] },
+	{ fen: "6k1/5ppp/2n5/8/6Q1/8/5PPP/6K1 w - - 0 1", solution_moves: "g4c8 c6d8 c8d8", rating: 1130, rating_deviation: 50, theme_tags: ["mateIn2","pin","back-rank"] },
+	{ fen: "6k1/5ppp/1b6/8/8/6Q1/5PPP/6K1 w - - 0 1", solution_moves: "g3b8 b6d8 b8d8", rating: 1260, rating_deviation: 53, theme_tags: ["mateIn2","pin","back-rank"] },
+	{ fen: "6k1/5ppp/8/8/2Q4q/8/5PPP/6K1 w - - 0 1", solution_moves: "c4c8 h4d8 c8d8", rating: 1410, rating_deviation: 56, theme_tags: ["mateIn2","pin","back-rank"] },
+];
+
+/** Every puzzle written by `seed()`. */
+const allPuzzles = [...puzzlesData, ...PUZZLE_FIXTURES];
+
 async function seed() {
-	console.log(`[Seed] Starting chess puzzles seeding (${puzzlesData.length} puzzles)...`);
+	console.log(`[Seed] Starting chess puzzles seeding (${allPuzzles.length} puzzles)...`);
 	try {
 		const { data, error } = await supabase
 			.from("chess_puzzles")
-			.upsert(puzzlesData, { onConflict: "fen", ignoreDuplicates: true });
+			.upsert(allPuzzles, { onConflict: "fen", ignoreDuplicates: true });
 		if (error) throw error;
-		console.log(`[Seed] Successfully seeded ${puzzlesData.length} tactical puzzles.`);
+		console.log(`[Seed] Successfully seeded ${allPuzzles.length} tactical puzzles.`);
 	} catch (err) {
 		console.error("[Seed] Seeding failed:", err.message);
 	}
@@ -132,4 +172,4 @@ if (require.main === module) {
 	seed();
 }
 
-module.exports = { seed, puzzlesData };
+module.exports = { seed, puzzlesData, PUZZLE_FIXTURES, allPuzzles };
