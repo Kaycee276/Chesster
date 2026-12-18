@@ -293,6 +293,97 @@
 * **platform:** implement openapi specs, release automation, disconnect grace tests, and e2e lobby flow ([#455](https://github.com/Kaycee276/Chesster/issues/455)) ([5c5d40e](https://github.com/Kaycee276/Chesster/commit/5c5d40e486d65dfa29cd80f33c9da495378e2503)), closes [#450](https://github.com/Kaycee276/Chesster/issues/450) [#449](https://github.com/Kaycee276/Chesster/issues/449) [#448](https://github.com/Kaycee276/Chesster/issues/448) [#446](https://github.com/Kaycee276/Chesster/issues/446)
 * **security,db:** resolve issues [#442](https://github.com/Kaycee276/Chesster/issues/442), [#443](https://github.com/Kaycee276/Chesster/issues/443), [#444](https://github.com/Kaycee276/Chesster/issues/444), [#445](https://github.com/Kaycee276/Chesster/issues/445) (closes [#442](https://github.com/Kaycee276/Chesster/issues/442), closes [#443](https://github.com/Kaycee276/Chesster/issues/443), closes [#444](https://github.com/Kaycee276/Chesster/issues/444), closes [#445](https://github.com/Kaycee276/Chesster/issues/445)) ([#454](https://github.com/Kaycee276/Chesster/issues/454)) ([167f37f](https://github.com/Kaycee276/Chesster/commit/167f37fd344cab9fbfd94a947ee1a7e8e458e16c))
 
+## [1.40.0](https://github.com/Kaycee276/Chesster/compare/v1.39.1...v1.40.0) (2026-12-18)
+
+
+### Features
+
+* 24h volume analytics, tournament payout escrow, monotonic timer test, FEN validation ([#735](https://github.com/Kaycee276/Chesster/issues/735)) ([965cd6a](https://github.com/Kaycee276/Chesster/commit/965cd6a3026668a195632dea72b6645d46539c75)), closes [#639](https://github.com/Kaycee276/Chesster/issues/639)
+* add custom piece sound packs in ThemeSelector and GameSettings, and configure non-blocking docker scan ([#621](https://github.com/Kaycee276/Chesster/issues/621)) ([687ea0e](https://github.com/Kaycee276/Chesster/commit/687ea0ea841232453adeadc59af02bf09a406980))
+* add offline play, accessible board and safe move archival ([#775](https://github.com/Kaycee276/Chesster/issues/775)) ([6ef605e](https://github.com/Kaycee276/Chesster/commit/6ef605e4ccb579c2ad4b1c92c96552edd6e8dfb3)), closes [#761](https://github.com/Kaycee276/Chesster/issues/761) [#760](https://github.com/Kaycee276/Chesster/issues/760) [#759](https://github.com/Kaycee276/Chesster/issues/759) [#758](https://github.com/Kaycee276/Chesster/issues/758)
+* add puzzle ETag caching, websocket stress test, wallet session recovery, and tournament refund pipeline ([#769](https://github.com/Kaycee276/Chesster/issues/769)) ([c7422be](https://github.com/Kaycee276/Chesster/commit/c7422be5c72209092a4461e19d954c0b43f6d8b8)), closes [#740](https://github.com/Kaycee276/Chesster/issues/740) [#716](https://github.com/Kaycee276/Chesster/issues/716) [#714](https://github.com/Kaycee276/Chesster/issues/714) [#712](https://github.com/Kaycee276/Chesster/issues/712)
+* add replay backups and adaptive puzzle training ([#717](https://github.com/Kaycee276/Chesster/issues/717)) ([ef6b26d](https://github.com/Kaycee276/Chesster/commit/ef6b26dad0de3d36a1adf444546b8e09cfd60830))
+* add spectator delay and chess personalization ([#774](https://github.com/Kaycee276/Chesster/issues/774)) ([6716fca](https://github.com/Kaycee276/Chesster/commit/6716fca1b63100a492b5dbcf6ead36aa1e608b79)), closes [#756](https://github.com/Kaycee276/Chesster/issues/756) [#754](https://github.com/Kaycee276/Chesster/issues/754) [#752](https://github.com/Kaycee276/Chesster/issues/752) [#751](https://github.com/Kaycee276/Chesster/issues/751)
+* **analysis:** add board editor for custom positions ([#757](https://github.com/Kaycee276/Chesster/issues/757)) ([#779](https://github.com/Kaycee276/Chesster/issues/779)) ([2176f64](https://github.com/Kaycee276/Chesster/commit/2176f644367c395558e13c3bb3a5829d49df3bf3))
+* antiCheat tactical flags, matchmaking streams, escrow idempotency, clock a11y ([#724](https://github.com/Kaycee276/Chesster/issues/724)) ([497c628](https://github.com/Kaycee276/Chesster/commit/497c6282e52c72a2aa0b76b499d5f9e3903bc9cf)), closes [#645](https://github.com/Kaycee276/Chesster/issues/645)
+* **chat:** implement profanity filter, char truncation, and duplicate spam limiter ([#801](https://github.com/Kaycee276/Chesster/issues/801)) ([ad39c9c](https://github.com/Kaycee276/Chesster/commit/ad39c9c5a3ab7c02fe8219c6550762e99ff30d66))
+* disconnect grace scheduler, webhook HMAC verification, escrow cancel events and wager limit tests ([#686](https://github.com/Kaycee276/Chesster/issues/686)) ([16beb87](https://github.com/Kaycee276/Chesster/commit/16beb87511a8ce44e37504d1ad2cea8c0697678c))
+* escrow controls ([#550](https://github.com/Kaycee276/Chesster/issues/550), [#551](https://github.com/Kaycee276/Chesster/issues/551)), SBMM expansion ([#552](https://github.com/Kaycee276/Chesster/issues/552)), anticheat timing ([#553](https://github.com/Kaycee276/Chesster/issues/553)) ([#617](https://github.com/Kaycee276/Chesster/issues/617)) ([5daf140](https://github.com/Kaycee276/Chesster/commit/5daf140cf28011cac035ab79be9374a08b1ce53a))
+* **escrow,ci:** add token recovery, fee event, match pagination, and Lighthouse audit ([#768](https://github.com/Kaycee276/Chesster/issues/768)) ([41ec5a9](https://github.com/Kaycee276/Chesster/commit/41ec5a9e315f9413d3f7b23843abfcbe73ffe91b))
+* **escrow,security:** automated dlq retry worker and signed audit trail export ([#748](https://github.com/Kaycee276/Chesster/issues/748), [#749](https://github.com/Kaycee276/Chesster/issues/749)) ([#776](https://github.com/Kaycee276/Chesster/issues/776)) ([c9b0c08](https://github.com/Kaycee276/Chesster/commit/c9b0c085a25afd8db64e64a7673121246f33e3db))
+* **escrow:** add Organizer Tier Registry with tiered protocol fee discounts ([#619](https://github.com/Kaycee276/Chesster/issues/619)) ([6b9791b](https://github.com/Kaycee276/Chesster/commit/6b9791b4a8bd7470f509f2c7876aabbd983e5ac3))
+* **frontend:** add keyboard shortcuts helper to live games ([#750](https://github.com/Kaycee276/Chesster/issues/750)) ([#780](https://github.com/Kaycee276/Chesster/issues/780)) ([4bfca02](https://github.com/Kaycee276/Chesster/commit/4bfca02669379853dd563d9a6125373f4da3ab5c))
+* **frontend:** CAPS accuracy score, mobile drawer layout, and eval bar orientation flip (closes [#683](https://github.com/Kaycee276/Chesster/issues/683), [#684](https://github.com/Kaycee276/Chesster/issues/684), [#695](https://github.com/Kaycee276/Chesster/issues/695)) ([#766](https://github.com/Kaycee276/Chesster/issues/766)) ([29e7b16](https://github.com/Kaycee276/Chesster/commit/29e7b161ae2210294383534956b7c4be42fbc919))
+* historical match seed generator and interactive engine analysis controls (closes [#795](https://github.com/Kaycee276/Chesster/issues/795), closes [#796](https://github.com/Kaycee276/Chesster/issues/796)) ([#803](https://github.com/Kaycee276/Chesster/issues/803)) ([e81efbe](https://github.com/Kaycee276/Chesster/commit/e81efbe1f22cfab757f1ea53a72254b100b0d46f))
+* implement ACPL profiling, Redis metrics, correlation ID middleware, and escrow tiered fee discounts ([#767](https://github.com/Kaycee276/Chesster/issues/767)) ([71546da](https://github.com/Kaycee276/Chesster/commit/71546dae20166de44f805027f51dcf6bc20b178e))
+* implement backend and contracts enhancements for chess platform ([#730](https://github.com/Kaycee276/Chesster/issues/730)) ([c70d8ab](https://github.com/Kaycee276/Chesster/commit/c70d8ab02f3f75a818522fd17430bfd68823116c))
+* implement backend enhancements for bot, escrow, webhook, and socket services ([#720](https://github.com/Kaycee276/Chesster/issues/720)) ([add3f1a](https://github.com/Kaycee276/Chesster/commit/add3f1a57403746e88586fb7b4e6cefd94ff532d))
+* implement stellar wave enhancements for all 4 assigned issues ([#726](https://github.com/Kaycee276/Chesster/issues/726)) ([9bc0bd1](https://github.com/Kaycee276/Chesster/commit/9bc0bd134f2806b4898376f2cfb023c25f1c2cd2))
+* implement stellar wave enhancements for all 4 assigned issues ([#727](https://github.com/Kaycee276/Chesster/issues/727)) ([52eb84e](https://github.com/Kaycee276/Chesster/commit/52eb84e2d93efbbfbd35260b5825683d8f26efc4))
+* implement stellar wave enhancements for all 4 assigned issues ([#729](https://github.com/Kaycee276/Chesster/issues/729)) ([27d9b12](https://github.com/Kaycee276/Chesster/commit/27d9b12c65dc72660565d2c37328fa5276e86d6d))
+* implement stellar wave enhancements for all 4 assigned issues ([#731](https://github.com/Kaycee276/Chesster/issues/731)) ([972f560](https://github.com/Kaycee276/Chesster/commit/972f560c5b38c61833422e221c07ea15ab944573))
+* implement stellar wave enhancements for all 4 assigned issues ([#732](https://github.com/Kaycee276/Chesster/issues/732)) ([edee5de](https://github.com/Kaycee276/Chesster/commit/edee5dea6f36fbc1422db920f6d5236c65e43524))
+* improve quick chat analysis move retention and PGN validation ([#718](https://github.com/Kaycee276/Chesster/issues/718)) ([e7d62e9](https://github.com/Kaycee276/Chesster/commit/e7d62e98fa7615add9dfed5704ce74ef6b44c147))
+* matchmaking stress tests, escrow security model, audit gate, wasm size report ([#734](https://github.com/Kaycee276/Chesster/issues/734)) ([e3301c2](https://github.com/Kaycee276/Chesster/commit/e3301c297f27527b6d023f282b19446b60840483))
+* **metrics,ci:** export matchmaking metrics and enforce bundle size budgets (closes [#544](https://github.com/Kaycee276/Chesster/issues/544), [#659](https://github.com/Kaycee276/Chesster/issues/659)) ([#733](https://github.com/Kaycee276/Chesster/issues/733)) ([0087ee5](https://github.com/Kaycee276/Chesster/commit/0087ee5f74639d2ef65ccd9b91bd88dabfcef65a))
+* move burst anti-cheat, drag snap preview, toast countdown, ELO percentile ([#723](https://github.com/Kaycee276/Chesster/issues/723)) ([645e468](https://github.com/Kaycee276/Chesster/commit/645e468b83d67cc3ccbb4ceea7ae889dde2d46e2))
+* resolve Chesster issues 506 through 509 ([#595](https://github.com/Kaycee276/Chesster/issues/595)) ([a158616](https://github.com/Kaycee276/Chesster/commit/a158616b9b2630059cff3f38f59b6e1ca602627a))
+* stellar wave enhancements for four assigned issues ([#770](https://github.com/Kaycee276/Chesster/issues/770)) ([a5e8884](https://github.com/Kaycee276/Chesster/commit/a5e888431ec54daf549512760958329d60311724)), closes [#697](https://github.com/Kaycee276/Chesster/issues/697) [#699](https://github.com/Kaycee276/Chesster/issues/699) [#705](https://github.com/Kaycee276/Chesster/issues/705) [#706](https://github.com/Kaycee276/Chesster/issues/706)
+* **stellar-wave:** round-robin scheduler, figurine notation, creator expiry cancel, stockfish endurance tests ([#771](https://github.com/Kaycee276/Chesster/issues/771)) ([05de2f9](https://github.com/Kaycee276/Chesster/commit/05de2f963e488ecae3e986a55a1999155568dcb9)), closes [#660](https://github.com/Kaycee276/Chesster/issues/660) [#661](https://github.com/Kaycee276/Chesster/issues/661) [#664](https://github.com/Kaycee276/Chesster/issues/664) [#666](https://github.com/Kaycee276/Chesster/issues/666)
+* **tournament:** implement FIDE Swiss tiebreak scoring with Buchholz Cut 1 and Sonneborn-Berger ([#789](https://github.com/Kaycee276/Chesster/issues/789)) ([37d729f](https://github.com/Kaycee276/Chesster/commit/37d729f1cbcdcf46b98da568f3ce2e77ec43f585))
+* **ui:** add copy PGN and FEN buttons with toast feedback in MoveNavigator ([#772](https://github.com/Kaycee276/Chesster/issues/772)) ([a5c7b32](https://github.com/Kaycee276/Chesster/commit/a5c7b3220cb5aa81c4ff83e8260afeadaaf62822))
+
+
+### Bug Fixes
+
+* **backend:** add configurable timerService heartbeat intervals and fix socket test presence emission ([6e6e588](https://github.com/Kaycee276/Chesster/commit/6e6e58827575a200f30f7055dd5a81fe48a7278f))
+* **backend:** correct distributed lock concurrency mock and stellar signature buffer conversions ([83026fe](https://github.com/Kaycee276/Chesster/commit/83026fe527a032362b859e9e57dcdc83916ad63c))
+* **backend:** fix rate limiter subnet module resolution, counting semantics and ipUtils test fixtures ([c984d13](https://github.com/Kaycee276/Chesster/commit/c984d1343e6aac302ebb5bfd3fdb50d7372ea042))
+* **backend:** implement matchmaking stress test interface and replace vitest import with jest globals ([af1ef66](https://github.com/Kaycee276/Chesster/commit/af1ef660067eadf5a0085af05260021b7fddd147))
+* **backend:** remove deprecated stellar-sdk and migrate signatureAuth to @stellar/stellar-sdk ([a8a9b1e](https://github.com/Kaycee276/Chesster/commit/a8a9b1e18b865906d9369ac2c4a769db1b07981c))
+* **backend:** resolve audit verification compatibility and audit export headers ([96b8fbe](https://github.com/Kaycee276/Chesster/commit/96b8fbe1f0fef3eaa45cbeb156aa105ca2dfdb23))
+* **ci:** rustfmt, patch new advisories, serve Lighthouse via vite preview ([1f92100](https://github.com/Kaycee276/Chesster/commit/1f92100e8c6925d1fd5799f1c3a0b967baf8b370))
+* **contracts:** align error code enum assertions and remove invalid token whitelist check in create_match ([e55fac4](https://github.com/Kaycee276/Chesster/commit/e55fac4636c36c5efbd3ee5cf7384c45db160d77))
+* **contracts:** clear clippy -D warnings in escrow ([6c8cfb0](https://github.com/Kaycee276/Chesster/commit/6c8cfb08b4c3296c5a1c3dbb412e1231957a8353))
+* escrow self-match validation ([#620](https://github.com/Kaycee276/Chesster/issues/620)) ([da6e721](https://github.com/Kaycee276/Chesster/commit/da6e7217dd6f757d6479c083ac2d169f7d486400))
+* **frontend:** ignore stats.html from service worker precaching and increase maximumFileSizeToCacheInBytes ([5f3a1b3](https://github.com/Kaycee276/Chesster/commit/5f3a1b33e7d4253219f4d87fa4be155995ff38ec))
+* **frontend:** pause toast countdown on keyboard focus ([#777](https://github.com/Kaycee276/Chesster/issues/777)) ([8c46e5e](https://github.com/Kaycee276/Chesster/commit/8c46e5ec877dc5dafb0cfb6b6a19ea630c98cbd3))
+* **frontend:** provide fallback escrow contract address in test setup and dynamic lookup in stellarService ([e3b6a76](https://github.com/Kaycee276/Chesster/commit/e3b6a7612b7b93066b0e8e2e48ca1a084fb7e86f))
+* **frontend:** resolve eslint issues, move badge accessibility, and mate evaluation formatting ([cdc2025](https://github.com/Kaycee276/Chesster/commit/cdc2025a63dd42c693a62c2588f7a71b04f7483a))
+* **frontend:** resolve test regressions, piece set typing, bundle size budget, and pnpm build config ([a6967e2](https://github.com/Kaycee276/Chesster/commit/a6967e2455f9367b926b47a8f24027da470b1921))
+* harden bot inputs and tournament coverage with CI gates ([#773](https://github.com/Kaycee276/Chesster/issues/773)) ([94f2462](https://github.com/Kaycee276/Chesster/commit/94f24627de9b61d6273e37d00aff8aacd6fba98e)), closes [#765](https://github.com/Kaycee276/Chesster/issues/765) [#764](https://github.com/Kaycee276/Chesster/issues/764) [#763](https://github.com/Kaycee276/Chesster/issues/763) [#762](https://github.com/Kaycee276/Chesster/issues/762)
+* protect wallet login and match connections and delay fee updates ([#719](https://github.com/Kaycee276/Chesster/issues/719)) ([a05fbc6](https://github.com/Kaycee276/Chesster/commit/a05fbc66172549c4775b536d07ee7b5733b6dfc3))
+* restore builds and test suites on dev ([a7824fe](https://github.com/Kaycee276/Chesster/commit/a7824fe3d89026ffe186d400894136f1aca0c4ad))
+* restore dev builds/tests, secure set_arbiters, merge master ([017a376](https://github.com/Kaycee276/Chesster/commit/017a3760a379be946f005b85e7a9047db8c3f45e))
+* **tournament:** clamp bracket zoom and follow the pointer ([#755](https://github.com/Kaycee276/Chesster/issues/755)) ([#778](https://github.com/Kaycee276/Chesster/issues/778)) ([10ead5c](https://github.com/Kaycee276/Chesster/commit/10ead5c730df6a85f7fd221d9aa9d3c8e0cbf68f))
+
+
+### Documentation
+
+* **architecture:** author system architecture overview and escrow sequence diagrams ([#545](https://github.com/Kaycee276/Chesster/issues/545)) ([#618](https://github.com/Kaycee276/Chesster/issues/618)) ([09a5617](https://github.com/Kaycee276/Chesster/commit/09a5617f49db467ce16623f861920d46d931f630))
+* **contributing:** enforce maintainer-created and maintainer-assigned issue policy ([a3a1436](https://github.com/Kaycee276/Chesster/commit/a3a1436ab3dcb56d38f1ac61eb5610de4236c598))
+
+
+### Tests
+
+* **contracts:** fuzz cancellation stake conservation ([#722](https://github.com/Kaycee276/Chesster/issues/722)) ([684749c](https://github.com/Kaycee276/Chesster/commit/684749cb1cb7e29a43f382e99d90015e934954a6))
+* **frontend:** add BroadcastScoreboard component coverage ([#721](https://github.com/Kaycee276/Chesster/issues/721)) ([be97e48](https://github.com/Kaycee276/Chesster/commit/be97e4826a7ee93180eec39bcf3681fc513c4f35))
+
+
+### Continuous Integration
+
+* allow pnpm builds in frontend and align backend audit failure gate ([272328b](https://github.com/Kaycee276/Chesster/commit/272328bcd230e640562e85c018888e27e7efb51c))
+* **audit:** ignore transitive soroban crypto-bigint advisory across workflows and cargo config ([7d14622](https://github.com/Kaycee276/Chesster/commit/7d1462262b59fad0bbae95d06ac2b0f5265beca7))
+* configure lighthouserc preview command and ignore transitive soroban crypto-bigint advisory ([1d1b1a9](https://github.com/Kaycee276/Chesster/commit/1d1b1a9d54597e05651f1c245dc76ae3f39c617f))
+* **github:** add assignment guard workflow to prevent unauthorized self-assignments ([ff113cb](https://github.com/Kaycee276/Chesster/commit/ff113cb88f45a58aadc50555f1ae36cfbc065790))
+* raise wasm budget, ignore dalek advisory, align Node security gate ([ef4e3f9](https://github.com/Kaycee276/Chesster/commit/ef4e3f91827becbd24f4ed66da55857a37ffdae3))
+* **release:** push release commit and tag with a deploy key ([e8434cf](https://github.com/Kaycee276/Chesster/commit/e8434cf8a71261451e7561f69244d14098d3ae29))
+* **release:** push release commit and tag with a deploy key ([f67f46e](https://github.com/Kaycee276/Chesster/commit/f67f46e8932424ee113324e93f3aac10282ef2f9))
+* **security-audit:** run on every push and PR ([3ccd504](https://github.com/Kaycee276/Chesster/commit/3ccd504b2e369f927f080caae1faaff7ae28a9e8))
+* **security-audit:** run on every push and PR ([3f0691e](https://github.com/Kaycee276/Chesster/commit/3f0691edc72de16eb4000603e557992d325da1eb))
+* **security:** align container vulnerability gate with continue-on-error and updated trivyignores ([26c1dc8](https://github.com/Kaycee276/Chesster/commit/26c1dc881b7b504392c01c44647e60caf2587e27))
+* **security:** configure trivyignore and strip global npm from runner image ([941440e](https://github.com/Kaycee276/Chesster/commit/941440e208d5d0dc39aacbad32294e101c7b45a7))
+
 ## [1.39.1](https://github.com/Kaycee276/Chesster/compare/v1.39.0...v1.39.1) (2026-10-18)
 
 
