@@ -1,19 +1,26 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, cleanup } from "@testing-library/react";
+import { render, screen, cleanup, fireEvent, act } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
 const restore = vi.fn();
+const connectKit = vi.fn();
+const walletNetworkMock = vi.fn();
+const fetchBalances = vi.fn();
 vi.mock("../services/walletKit", () => ({
-	connectWithWalletKit: vi.fn(),
+	NETWORK_PASSPHRASE: "Test SDF Network ; September 2015",
+	getWalletNetwork: () => walletNetworkMock(),
+	connectWithWalletKit: () => connectKit(),
 	disconnectWalletKit: vi.fn().mockResolvedValue(undefined),
 	restoreWalletKitConnection: (...args: unknown[]) => restore(...args),
 }));
-vi.mock("../services/stellarService", () => ({
-	fetchAccountBalances: vi.fn().mockResolvedValue([{ assetCode: "XLM", balance: "12.5" }]),
+vi.mock("../services/stellarService", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../services/stellarService")>()),
+	fetchAccountBalances: (address: string) => fetchBalances(address),
 }));
 
 import WalletDropdown from "./WalletDropdown";
-import { useWalletStore } from "../store/walletStore";
+import { BALANCE_TTL_MS, useWalletStore } from "../store/walletStore";
+import { USDC_ISSUER } from "../services/stellarService";
 import {
 	LAST_WALLET_KEY,
 	REFRESH_LEAD_MS,
@@ -28,6 +35,14 @@ import {
 
 const wallet = { address: "GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUVW", networkPassphrase: "net", walletType: "freighter" };
 
+const TESTNET = "Test SDF Network ; September 2015";
+const PUBLIC = "Public Global Stellar Network ; September 2015";
+
+function resetStore() {
+	clearSession();
+	useWalletStore.getState().disconnect();
+}
+
 function renderDropdown() {
 	return render(
 		<MemoryRouter>
@@ -40,8 +55,9 @@ describe("wallet silent session recovery", () => {
 	beforeEach(() => {
 		localStorage.clear();
 		restore.mockReset();
-		clearSession();
-		useWalletStore.setState({ address: null, isConnected: false, walletType: null, networkPassphrase: null });
+		fetchBalances.mockReset().mockResolvedValue([{ assetCode: "XLM", balance: "12.5" }]);
+		walletNetworkMock.mockReset().mockResolvedValue(TESTNET);
+		resetStore();
 		delete (window as unknown as { freighterApi?: unknown }).freighterApi;
 	});
 	afterEach(() => {
@@ -204,5 +220,133 @@ describe("token refresh", () => {
 		const response = await authFetch("/api/games");
 		expect(response.status).toBe(500);
 		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("balances and network status", () => {
+	const funded = [
+		{ assetCode: "XLM", balance: "12.5" },
+		{ assetCode: "USDC", balance: "3", assetIssuer: USDC_ISSUER },
+	];
+
+	beforeEach(() => {
+		localStorage.clear();
+		resetStore();
+		fetchBalances.mockReset().mockResolvedValue(funded);
+		walletNetworkMock.mockReset().mockResolvedValue(TESTNET);
+		connectKit.mockReset();
+		useWalletStore.setState({ address: wallet.address, isConnected: true, walletType: "freighter", sessionStatus: "connected" });
+	});
+	afterEach(() => {
+		cleanup();
+		vi.useRealTimers();
+	});
+
+	async function openDropdown() {
+		renderDropdown();
+		await act(async () => {});
+		fireEvent.click(screen.getByTestId("session-status"));
+	}
+
+	it("shows XLM and USDC balances for a funded account", async () => {
+		await openDropdown();
+
+		expect(screen.getAllByText("12.50 XLM").length).toBeGreaterThan(0);
+		expect(screen.getByText("3.00 USDC")).toBeInTheDocument();
+		expect(screen.queryByRole("alert")).toBeNull();
+		expect(screen.queryByRole("link", { name: /friendbot/i })).toBeNull();
+	});
+
+	it("ignores a USDC asset from another issuer", async () => {
+		fetchBalances.mockResolvedValue([funded[0], { assetCode: "USDC", balance: "999", assetIssuer: "GFAKE" }]);
+		await openDropdown();
+
+		expect(screen.getByText("No USDC trustline")).toBeInTheDocument();
+		expect(screen.queryByText("999.00 USDC")).toBeNull();
+	});
+
+	it("shows 0 XLM and a Friendbot link for an unfunded account", async () => {
+		fetchBalances.mockResolvedValue([{ assetCode: "XLM", balance: "0", unfunded: true }]);
+		await openDropdown();
+
+		expect(screen.getAllByText("0 XLM").length).toBeGreaterThan(0);
+		expect(screen.getByRole("link", { name: /friendbot/i })).toHaveAttribute(
+			"href",
+			`https://friendbot.stellar.org/?addr=${wallet.address}`,
+		);
+	});
+
+	it("warns when the wallet is on a different network", async () => {
+		walletNetworkMock.mockResolvedValue(PUBLIC);
+		await openDropdown();
+
+		expect(screen.getByRole("alert")).toHaveTextContent("Your wallet is on Mainnet. Switch it to Testnet");
+		expect(screen.getByLabelText("Wrong wallet network")).toBeInTheDocument();
+		expect(useWalletStore.getState().networkMismatch).toBe(true);
+	});
+
+	it("reports a failed load without claiming a zero balance", async () => {
+		fetchBalances.mockRejectedValue(new Error("offline"));
+		await openDropdown();
+
+		expect(screen.getByText("Could not load balances.")).toBeInTheDocument();
+		expect(screen.queryByText("0 XLM")).toBeNull();
+	});
+
+	it("caches balances for the TTL and refetches on manual refresh", async () => {
+		vi.useFakeTimers();
+		await openDropdown();
+		expect(fetchBalances).toHaveBeenCalledTimes(1);
+
+		await act(() => vi.advanceTimersByTimeAsync(BALANCE_TTL_MS - 5000));
+		expect(fetchBalances).toHaveBeenCalledTimes(1);
+
+		await act(() => vi.advanceTimersByTimeAsync(5000));
+		expect(fetchBalances).toHaveBeenCalledTimes(2);
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Refresh balances" }));
+		});
+		expect(fetchBalances).toHaveBeenCalledTimes(3);
+	});
+
+	it("drops the old session and balances when the account changes", async () => {
+		const next = { ...wallet, address: "GNEXT", networkPassphrase: TESTNET };
+		connectKit.mockResolvedValue(next);
+		setAccessToken("old-account-token", 3600_000);
+		await openDropdown();
+		fetchBalances.mockResolvedValue([{ assetCode: "XLM", balance: "7" }]);
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Change Account" }));
+		});
+
+		expect(useWalletStore.getState().address).toBe("GNEXT");
+		expect(getAccessToken()).toBeNull();
+		expect(getSessionStatus()).toBe("connected");
+		expect(fetchBalances).toHaveBeenLastCalledWith("GNEXT");
+		expect(screen.getByText("7.00 XLM")).toBeInTheDocument();
+	});
+
+	it("keeps the current account when the wallet picker is cancelled", async () => {
+		connectKit.mockRejectedValue(new Error("cancelled"));
+		setAccessToken("tok", 3600_000);
+
+		await expect(useWalletStore.getState().switchAccount()).rejects.toThrow("cancelled");
+
+		expect(useWalletStore.getState().address).toBe(wallet.address);
+		expect(getAccessToken()).toBe("tok");
+		clearSession();
+	});
+
+	it("discards a response that arrives after the account changed", async () => {
+		let resolve: (value: unknown) => void = () => {};
+		fetchBalances.mockReturnValueOnce(new Promise((r) => (resolve = r)));
+		const request = useWalletStore.getState().refreshBalances();
+		useWalletStore.getState().disconnect();
+		resolve(funded);
+		await request;
+
+		expect(useWalletStore.getState().balances).toBeNull();
 	});
 });

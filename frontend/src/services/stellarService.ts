@@ -7,7 +7,16 @@ const NETWORK_PASSPHRASE = import.meta.env.VITE_STELLAR_NETWORK_PASSPHRASE || Ne
 function getEscrowAddress(): string {
   return import.meta.env.VITE_ESCROW_CONTRACT_ADDRESS || import.meta.env.VITE_CONTRACT_ID || "";
 }
-const HORIZON_URL = import.meta.env.VITE_STELLAR_HORIZON_URL || "https://horizon-testnet.stellar.org";
+const IS_MAINNET = NETWORK_PASSPHRASE === Networks.PUBLIC;
+const HORIZON_URL =
+  import.meta.env.VITE_STELLAR_HORIZON_URL ||
+  (IS_MAINNET ? "https://horizon.stellar.org" : "https://horizon-testnet.stellar.org");
+// Anyone can issue an asset called "USDC", so balances are matched on Circle's issuer.
+export const USDC_ISSUER =
+  import.meta.env.VITE_STELLAR_USDC_ISSUER ||
+  (IS_MAINNET
+    ? "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"
+    : "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5");
 
 const server = new rpc.Server(RPC_URL);
 
@@ -223,6 +232,26 @@ export interface WalletBalance {
     balance: string;
     /** Issuer account of the asset, absent for the native XLM balance. */
     assetIssuer?: string;
+    /** Set on the zero XLM entry of an account that does not exist on-chain yet. */
+    unfunded?: boolean;
+}
+
+export interface AccountBalances {
+    xlm: string;
+    /** Null when the account has no USDC trustline. */
+    usdc: string | null;
+    unfunded: boolean;
+}
+
+/** Picks the XLM and USDC balances out of a full balance list. */
+export function summarizeBalances(balances: WalletBalance[]): AccountBalances {
+    const native = balances.find((b) => b.assetCode === "XLM" && !b.assetIssuer);
+    const usdc = balances.find((b) => b.assetCode === "USDC" && b.assetIssuer === USDC_ISSUER);
+    return {
+        xlm: native?.balance ?? "0",
+        usdc: usdc?.balance ?? null,
+        unfunded: Boolean(native?.unfunded),
+    };
 }
 
 /**
@@ -241,7 +270,7 @@ export async function fetchAccountBalances(publicKey: string): Promise<WalletBal
     }
 
     if (response.status === 404) {
-        return [{ assetCode: "XLM", balance: "0" }];
+        return [{ assetCode: "XLM", balance: "0", unfunded: true }];
     }
 
     if (!response.ok) {
