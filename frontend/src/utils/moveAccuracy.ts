@@ -158,3 +158,28 @@ export const MOVE_QUALITY_META: Record<
 export function formatAccuracy(accuracy: number): string {
 	return accuracy.toFixed(1);
 }
+
+/** Move qualities treated as critical errors by the "next blunder" jump. */
+export const CRITICAL_QUALITIES: ReadonlySet<MoveQuality> = new Set(["mistake", "blunder"]);
+
+/**
+ * Finds the next critical ply (mistake or blunder) after `currentIndex`,
+ * wrapping around to the start of the game. `currentIndex` is -1 for the
+ * starting position. Pass `side` to restrict the search to one colour and
+ * `qualities` to override which classifications count as critical. Returns
+ * null when no matching ply exists.
+ */
+export function findNextCriticalPly(
+  moves: ReadonlyArray<{ quality: MoveQuality }>,
+  currentIndex: number,
+  options: { side?: "white" | "black"; qualities?: ReadonlySet<MoveQuality> } = {}
+): number | null {
+  const { side, qualities = CRITICAL_QUALITIES } = options;
+  const total = moves.length;
+  for (let step = 1; step <= total; step++) {
+    const index = (((currentIndex + step) % total) + total) % total;
+    if (side && (index % 2 === 0 ? "white" : "black") !== side) continue;
+    if (qualities.has(moves[index].quality)) return index;
+  }
+  return null;
+}

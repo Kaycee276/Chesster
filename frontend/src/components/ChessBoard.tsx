@@ -156,6 +156,12 @@ const WHITE_PIECE_STYLE: React.CSSProperties = {
 };
 
 import { triggerHaptic } from "../utils/haptics";
+import {
+  buildPremove,
+  canEnqueuePremove,
+  premoveOrder,
+  projectPremoveBoard,
+} from "../utils/premoveQueue";
 
 const BLACK_PIECE_STYLE: React.CSSProperties = {
   color: "#111111",
@@ -424,9 +430,15 @@ function ChessBoardInner() {
   const [mobileTab, setMobileTab] = useState<"moves" | "chat" | "settings" | null>(null);
 
   const unreadCount = useGameStore((s) => s.unreadCount);
-  const queuedPremove = useGameStore((s) => s.queuedPremove);
-  const setQueuedPremove = useGameStore((s) => s.setQueuedPremove);
-  const clearPremove = useGameStore((s) => s.clearPremove);
+  const premoveQueue = useGameStore((s) => s.premoveQueue);
+  const enqueuePremove = useGameStore((s) => s.enqueuePremove);
+  const clearPremoves = useGameStore((s) => s.clearPremoves);
+  // Board after every queued premove has been played (opponent pieces unchanged);
+  // used to validate and select chained premoves (#898).
+  const premoveBoard = useMemo(
+    () => (playerColor ? projectPremoveBoard(board, premoveQueue, playerColor) : board),
+    [board, premoveQueue, playerColor]
+  );
   const toggleBlindfoldMode = useGameStore((s) => s.toggleBlindfoldMode);
   const toggleStreamerMode = useGameStore((s) => s.toggleStreamerMode);
   const isHapticsEnabled = useGameStore((s) => s.isHapticsEnabled);
@@ -913,14 +925,15 @@ function ChessBoardInner() {
   };
 
   const queuePremove = (from: [number, number], to: [number, number]) => {
-    // Speculative premove (#473): only the player's own piece may be queued.
-    const piece = board[from[0]][from[1]];
-    if (piece === "." || !isPlayerPiece(piece)) {
+    // Speculative premove (#473, #898): validated against the board projected
+    // through every earlier queued premove; only the player's own piece may
+    // be queued and at most MAX_PREMOVES entries are kept.
+    if (!playerColor || !canEnqueuePremove(board, premoveQueue, from, to, playerColor)) {
       safeHaptic("error");
+      selectSquare(null);
       return;
     }
-    const isPromotion = piece.toLowerCase() === "p" && (to[0] === 0 || to[0] === 7);
-    setQueuedPremove({ from, to, promotion: isPromotion ? "q" : undefined });
+    enqueuePremove(buildPremove(premoveBoard, from, to));
     selectSquare(null);
     safeHaptic("drop");
   };
@@ -964,17 +977,17 @@ function ChessBoardInner() {
     if (currentTurn !== playerColor) {
       if (!playerColor) return;
       if (!selectedSquare) {
-        const piece = board[row][col];
+        const piece = premoveBoard[row][col];
         if (piece === "." || !isPlayerPiece(piece)) return;
         selectSquare([row, col]);
         safeHaptic("pickup");
       } else {
         if (selectedSquare[0] === row && selectedSquare[1] === col) {
           selectSquare(null);
-          clearPremove();
+          clearPremoves();
           return;
         }
-        const clickedPiece = board[row][col];
+        const clickedPiece = premoveBoard[row][col];
         if (clickedPiece !== "." && isPlayerPiece(clickedPiece)) {
           selectSquare([row, col]);
           safeHaptic("pickup");
@@ -1319,8 +1332,8 @@ function ChessBoardInner() {
   const handleSquareMouseDown = (e: React.MouseEvent, row: number, col: number) => {
     if (e.button !== 2) return; // only the right mouse button draws annotations
     e.preventDefault();
-    // Right-click cancels a queued premove (#473) in addition to annotations.
-    if (queuedPremove) clearPremove();
+    // Right-click cancels the whole premove queue (#473, #898) in addition to annotations.
+    if (premoveQueue.length) clearPremoves();
     rightDragRef.current = { row, col, color: colorFromModifiers(e) };
   };
 
@@ -1946,15 +1959,19 @@ function ChessBoardInner() {
           </div>
 
           {/* ── Premove banner (#473) ── */}
-          {queuedPremove && status === "active" && currentTurn !== playerColor && (
+          {premoveQueue.length > 0 && status === "active" && currentTurn !== playerColor && (
             <div
               data-testid="premove-banner"
               className="shrink-0 flex items-center gap-2 px-3 h-8 rounded-xl bg-orange-500/10 border border-orange-400/30 text-orange-300 text-xs font-semibold"
               style={{ width: boardPx > 0 ? `${boardPx}px` : "100%", maxWidth: "100%" }}
             >
-              <span className="truncate">Premove queued — fires on your turn</span>
+              <span className="truncate">
+                {premoveQueue.length === 1
+                  ? "Premove queued — fires on your turn"
+                  : `${premoveQueue.length} premoves queued — fire in order`}
+              </span>
               <button
-                onClick={clearPremove}
+                onClick={clearPremoves}
                 className="ml-auto px-2 py-0.5 rounded-lg bg-orange-500/20 hover:bg-orange-500/40 text-orange-200 text-[11px] font-bold transition-colors shrink-0"
               >
                 Cancel
@@ -2001,8 +2018,8 @@ function ChessBoardInner() {
                 }
                 onContextMenu={(e) => {
                   e.preventDefault();
-                  if (queuedPremove) {
-                    clearPremove();
+                  if (premoveQueue.length) {
+                    clearPremoves();
                   }
                 }}
                 onMouseUp={handleBoardMouseUp}
@@ -2064,21 +2081,18 @@ function ChessBoardInner() {
                         possibleMoves
                       );
 
-                    // Premove highlight (#473): distinct orange/cyan markers.
-                    const isPremoveSource =
-                      queuedPremove !== null &&
-                      queuedPremove.from[0] === actualRow &&
-                      queuedPremove.from[1] === actualCol;
-                    const isPremoveDest =
-                      queuedPremove !== null &&
-                      queuedPremove.to[0] === actualRow &&
-                      queuedPremove.to[1] === actualCol;
+                    // Premove highlight (#473, #898): numbered orange/cyan markers.
+                    const premoveFromOrder = premoveOrder(premoveQueue, [actualRow, actualCol], "from");
+                    const premoveToOrder = premoveOrder(premoveQueue, [actualRow, actualCol], "to");
+                    const isPremoveSource = premoveFromOrder !== null;
+                    const isPremoveDest = premoveToOrder !== null;
 
                     return (
                       <div
                         key={`${rowIndex}-${colIndex}`}
                         data-testid={`square-${actualRow}-${actualCol}`}
                         data-premove={isPremoveSource ? "source" : isPremoveDest ? "dest" : undefined}
+                        data-premove-order={premoveFromOrder ?? premoveToOrder ?? undefined}
                         data-drag-hover={isSnapTarget ? "legal" : undefined}
                         role="gridcell"
                         tabIndex={0}
@@ -2142,6 +2156,20 @@ function ChessBoardInner() {
                         onMouseDown={(e) => handleSquareMouseDown(e, actualRow, actualCol)}
                         onPointerDown={(e) => handlePiecePointerDown(e, actualRow, actualCol)}
                       >
+                        {/* Numbered premove overlay (#898): 1 = fires first */}
+                        {(premoveFromOrder !== null || premoveToOrder !== null) && (
+                          <span
+                            data-testid={`premove-badge-${actualRow}-${actualCol}`}
+                            aria-label={`Premove ${premoveFromOrder ?? premoveToOrder}`}
+                            className={`absolute inset-0 flex items-center justify-center pointer-events-none select-none z-10 text-sm font-extrabold ${
+                              premoveFromOrder !== null
+                                ? "bg-orange-400/35 text-orange-100"
+                                : "bg-cyan-300/35 text-cyan-50"
+                            }`}
+                          >
+                            {premoveFromOrder ?? premoveToOrder}
+                          </span>
+                        )}
                         {/* Rank number on leftmost squares */}
                         {actualCol === 0 && (
                           <span
@@ -2227,7 +2255,7 @@ function ChessBoardInner() {
                   playerColor={playerColor}
                   highlights={highlights}
                   arrows={arrows}
-                  premove={queuedPremove}
+                  premoves={premoveQueue}
                 />
               </div>
             )}

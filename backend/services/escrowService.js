@@ -356,6 +356,48 @@ async function getMatch(gameCode) {
 	};
 }
 
+/** Dispute status values mirroring the contract's `DisputeStatus` enum. */
+const DISPUTE_STATUS_NAMES = ["Locked", "Settled"];
+
+/**
+ * Read the on-chain dispute record for a match (Issue #899).
+ *
+ * Returns `{ disputed: false }` when no dispute has been raised (the
+ * contract panics with DisputeNotFound, surfaced as a failed simulation) so
+ * the frontend can poll without treating "no dispute" as an error.
+ */
+async function getDispute(gameCode) {
+	if (!contract) throw new Error("Escrow contract not configured");
+
+	const tx = new TransactionBuilder(await server.getAccount(ESCROW_ADDRESS).catch(() => new rpc.Account(ESCROW_ADDRESS, "0")), {
+		fee: "10000",
+		networkPassphrase: NETWORK_PASSPHRASE,
+	})
+		.addOperation(contract.call("get_dispute", gameCodeToScVal(gameCode)))
+		.setTimeout(30)
+		.build();
+
+	const simResponse = await server.simulateTransaction(tx);
+	if (simResponse.error) {
+		// Error(Contract, #24) == EscrowError::DisputeNotFound
+		if (/#24\b|DisputeNotFound/.test(String(simResponse.error))) {
+			return { disputed: false };
+		}
+		throw new Error(`Simulation failed: ${simResponse.error}`);
+	}
+
+	const result = scValToNative(simResponse.result.retval);
+	const statusIndex = Number(result.status);
+	return {
+		disputed: true,
+		gameCode: result.game_code,
+		raisedBy: result.raised_by,
+		createdAt: Number(result.created_at),
+		releaseAt: Number(result.release_at),
+		status: DISPUTE_STATUS_NAMES[statusIndex] ?? String(statusIndex),
+	};
+}
+
 /** Convenience: resolve with an explicit winner address. */
 async function resolveWithWinner(gameCode, winnerAddress) {
 	return resolveMatch(gameCode, winnerAddress);
@@ -1146,6 +1188,7 @@ module.exports = {
 	forfeitMatch,
 	refundUnresolvedMatch,
 	getMatch,
+	getDispute,
 	estimateFee,
 	isRetryableError,
 	DRAW_ADDRESS,

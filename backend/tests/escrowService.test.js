@@ -104,6 +104,39 @@ describe("Escrow Service", () => {
     });
   });
 
+  describe("getDispute (Issue #899)", () => {
+    it("returns a parsed dispute record", async () => {
+      scValToNative.mockReturnValueOnce({
+        game_code: "GAME123",
+        raised_by: "PLAYER1",
+        created_at: 5000n,
+        release_at: 177800n,
+        status: 0,
+      });
+      const dispute = await escrowService.getDispute("GAME123");
+      expect(dispute).toEqual({
+        disputed: true,
+        gameCode: "GAME123",
+        raisedBy: "PLAYER1",
+        createdAt: 5000,
+        releaseAt: 177800,
+        status: "Locked",
+      });
+    });
+
+    it("reports no dispute when the contract returns DisputeNotFound", async () => {
+      serverInstance.simulateTransaction.mockResolvedValueOnce({
+        error: "HostError: Error(Contract, #24)",
+      });
+      await expect(escrowService.getDispute("GAME123")).resolves.toEqual({ disputed: false });
+    });
+
+    it("propagates unrelated simulation failures", async () => {
+      serverInstance.simulateTransaction.mockResolvedValueOnce({ error: "rpc exploded" });
+      await expect(escrowService.getDispute("GAME123")).rejects.toThrow(/Simulation failed/);
+    });
+  });
+
   describe("resolveWithWinner", () => {
     it("should resolve a match with a winner", async () => {
       const result = await escrowService.resolveWithWinner("GAME123", "PLAYER1");

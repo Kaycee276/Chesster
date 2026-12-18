@@ -16,6 +16,22 @@ router.get("/info", (req, res) => {
 });
 
 /**
+ * GET /api/escrow/:gameCode/dispute
+ * Fetch the on-chain dispute status for a match (Issue #899).
+ * Responds `{ success, data: { disputed: false } }` when none was raised.
+ */
+router.get("/:gameCode/dispute", async (req, res) => {
+  try {
+    const { gameCode } = req.params;
+    const dispute = await escrowService.getDispute(gameCode);
+    res.json({ success: true, data: dispute });
+  } catch (err) {
+    console.error("escrow/dispute", err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/**
  * GET /api/escrow/:gameCode
  * Fetch match details from contract
  */

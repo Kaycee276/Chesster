@@ -14,7 +14,8 @@ export interface BoardAnnotationsProps {
   playerColor?: "white" | "black" | null;
   highlights: SquareHighlight[];
   arrows: AnnotationArrow[];
-  premove?: { from: [number, number]; to: [number, number] } | null;
+  /** Queued premoves in firing order (#898). */
+  premoves?: ReadonlyArray<{ from: [number, number]; to: [number, number] }>;
 }
 
 // eslint-disable-next-line react-refresh/only-export-components
@@ -38,9 +39,9 @@ export function BoardAnnotations({
   playerColor = "white",
   highlights,
   arrows,
-  premove,
+  premoves = [],
 }: BoardAnnotationsProps) {
-  if (highlights.length === 0 && arrows.length === 0 && !premove) return null;
+  if (highlights.length === 0 && arrows.length === 0 && premoves.length === 0) return null;
 
   const squareSize = boardPx / 8;
 
@@ -135,8 +136,8 @@ export function BoardAnnotations({
         );
       })}
 
-      {premove && (
-        <g data-testid="premove-arrow">
+      {premoves.map((premove, index) => (
+        <g key={`${index}-${premove.from.join("")}-${premove.to.join("")}`} data-testid={index === 0 ? "premove-arrow" : `premove-arrow-${index + 1}`}>
           {(() => {
             const from = squareCenterPx(premove.from[0], premove.from[1], boardPx, playerColor);
             const to = squareCenterPx(premove.to[0], premove.to[1], boardPx, playerColor);
@@ -176,7 +177,7 @@ export function BoardAnnotations({
             );
           })()}
         </g>
-      )}
+      ))}
     </svg>
   );
 }
