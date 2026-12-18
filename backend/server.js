@@ -562,9 +562,25 @@ io.on("connection", (socket) => {
       }
 
       const moverColor = game.current_turn;
+      const pendingDrawOffer = game.draw_offer || null;
       // A manual move supersedes any premove this player still had queued.
       await cancelPremove(premoveDeps, gameCode, moverColor);
       const updated = await gameModel.makeMove(gameCode, from, to, promotion);
+      if (pendingDrawOffer && pendingDrawOffer !== moverColor) {
+        gameController.clearDrawOfferTimer?.(gameCode);
+        await gameModel.clearActiveDrawOffer?.(gameCode);
+        io.to(gameCode).emit("game:draw_declined", {
+          gameCode,
+          offeredBy: pendingDrawOffer,
+          declinedBy: moverColor,
+          reason: "implicit_move",
+          ply: Number(updated?.move_count ?? (Number(game.move_count ?? 0) + 1)),
+        });
+      }
+      if (updated.status !== "active") {
+        gameController.clearDrawOfferTimer?.(gameCode);
+        await gameModel.clearDrawOfferState?.(gameCode);
+      }
       metricsRoutes.observeMoveLatency(moveStartedAt);
       await commitMoveAndRunPremoves(gameCode, moverColor, updated);
     } catch (err) {
