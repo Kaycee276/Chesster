@@ -121,13 +121,13 @@ describe("POST /api/webhooks/ingress (Issue #581)", () => {
     expect(res.status).toBe(401);
   });
 
-  test("rejects a non-JSON content type with 401 even if signed", async () => {
+  test("rejects a non-JSON content type with 415 even if signed", async () => {
     const res = await request(app)
       .post("/api/webhooks/ingress")
       .set("Content-Type", "text/plain")
       .set("x-chesster-signature", sign(payload))
       .send(payload);
-    expect(res.status).toBe(401);
+    expect(res.status).toBe(415);
   });
 
   test("returns identical bodies for every kind of 401", async () => {

@@ -170,6 +170,9 @@ app.use(
   }),
   webhookRoutes
 );
+// Escrow requests must be JSON and at most 64kb (Issue #911). This has to precede
+// the global parser below, which would otherwise apply its own larger limit.
+app.use("/api/escrow", ...escrowRoutes.requestGuards);
 app.use(express.json());
 app.use(fetchMetadataPolicy);
 app.use(csrfProtection);
