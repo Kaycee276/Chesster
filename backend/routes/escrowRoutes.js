@@ -5,6 +5,7 @@ const escrowService = require("../services/escrowService");
 const prisma = require("../config/prisma");
 const { verifyRequestSignature, verifyCoordinatorSignature } = require("../middlewares/signatureAuth");
 const { rateLimit } = require("express-rate-limit");
+const { requireJsonContentType } = require("../middleware/securityHeaders");
 
 escrowService.init();
 
@@ -359,6 +360,11 @@ router.post("/refund", escrowMutationLimiter, verifyRequestSignature(), async (r
 });
 
 router.resolveEscrowSchema = resolveEscrowSchema;
+
+// Content-Type and body size guards (Issue #911). server.js mounts these ahead of
+// its global JSON parser; inside this router they would run after the body had
+// already been read with the larger default limit.
+router.requestGuards = [requireJsonContentType, express.json({ limit: "64kb" })];
 
 module.exports = router;
 

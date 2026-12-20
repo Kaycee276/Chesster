@@ -37,6 +37,22 @@ function createCspMiddleware() {
   });
 }
 
+const BODY_METHODS = new Set(["POST", "PUT", "PATCH"]);
+
+/**
+ * Rejects mutating requests that are not declared as JSON with 415 (Issue #911).
+ * `text/plain` and form-encoded bodies can be sent cross-origin without a CORS
+ * preflight, so refusing them closes that simple-request route. A mutating
+ * request without a body is rejected too.
+ */
+function requireJsonContentType(req, res, next) {
+  if (BODY_METHODS.has(req.method) && !req.is("application/json")) {
+    return res.status(415).json({ success: false, error: "Content-Type must be application/json" });
+  }
+  return next();
+}
+
 module.exports = {
   createCspMiddleware,
+  requireJsonContentType,
 };
