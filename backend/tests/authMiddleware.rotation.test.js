@@ -510,3 +510,32 @@ describe("AuthService - refresh token family rotation", () => {
 		});
 	});
 });
+
+describe("UserSession persistence schema (Issue #903)", () => {
+	const fs = require("node:fs");
+	const path = require("node:path");
+	const read = (file) => fs.readFileSync(path.join(__dirname, "..", file), "utf8").replace(/\r\n/g, "\n");
+	const prismaSchema = read("prisma/schema.prisma");
+	const migration = read("database/migrations/041_create_user_sessions.sql");
+	const model = prismaSchema.match(/model UserSession \{[\s\S]*?\n\}/)[0];
+
+	test("declares the model, its relation and the lookup indexes", () => {
+		for (const column of ["id", "user_id", "family_id", "token_hash", "expires_at", "revoked_at", "revoked_reason", "created_at"]) {
+			expect(model).toMatch(new RegExp(`\\n\\s+${column}\\s`));
+		}
+		expect(model).toMatch(/token_hash\s+String\s+@unique/);
+		expect(model).toMatch(/onDelete: Cascade/);
+		expect(model).toContain("@@index([family_id]");
+		expect(model).toContain("@@index([user_id, revoked_at]");
+		expect(prismaSchema).toMatch(/sessions\s+UserSession\[\]/);
+	});
+
+	test("migration matches the model and keeps the table closed to clients", () => {
+		expect(migration).toMatch(/CREATE TABLE IF NOT EXISTS user_sessions/);
+		expect(migration).toMatch(/REFERENCES users\(id\) ON DELETE CASCADE/);
+		expect(migration).toContain("user_sessions_token_hash_key");
+		expect(migration).toContain("idx_user_sessions_family_id");
+		expect(migration).toContain("idx_user_sessions_user_revoked");
+		expect(migration).toContain("ENABLE ROW LEVEL SECURITY");
+	});
+});

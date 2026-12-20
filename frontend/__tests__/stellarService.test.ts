@@ -131,7 +131,7 @@ describe("fetchAccountBalances", () => {
 
 		const balances = await fetchAccountBalances(ADDRESS);
 
-		expect(balances).toEqual([{ assetCode: "XLM", balance: "0" }]);
+		expect(balances).toEqual([{ assetCode: "XLM", balance: "0", unfunded: true }]);
 	});
 
 	it("throws a descriptive error for other non-OK responses", async () => {

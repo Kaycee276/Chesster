@@ -19,7 +19,8 @@
  * matched, at which point both are acknowledged with a single atomic XACK.
  * Tickets left pending for 60 seconds are claimed (XPENDING / XCLAIM), moved to
  * stream:matchmaking:dead-letter and reported to the client as expired.
- * Double booking is prevented by a per-wallet SET NX claim taken before the XACK.
+ * Double booking is prevented by per-wallet SET NX claims taken in the same Lua
+ * script as the XACK (Issue #904), so no worker crash can separate the two.
  */
 
 const MAX_RATING_GAP = 400; // hard ceiling for any pairing (±400)
@@ -35,6 +36,7 @@ const WALLET_CLAIM_TTL_MS = 10_000;
 const MAX_POOL_TICKETS = 200; // pending tickets considered per worker iteration
 const DEFAULT_READ_COUNT = 10;
 const metricsRoutes = require("../routes/metricsRoutes");
+const { claimMatchPairAtomic } = require("../utils/distributedLock");
 
 // Issue #552: Legacy linear SBMM expansion constants (retained for backwards compatibility)
 const SBMM_BASE_TOLERANCE = 75;
@@ -911,54 +913,32 @@ class MatchmakingService {
   }
 
   /**
-   * Take the per-wallet claims then acknowledge both tickets with one atomic
-   * XACK. Returns true only when this worker now exclusively owns the match.
+   * Claim both wallets and acknowledge both tickets atomically (Issue #904).
+   * Returns true only when this worker now exclusively owns the match. The
+   * wallet claims expire on their own, shielding duplicate tickets.
    */
   async _claimPair(client, a, b, consumerName) {
-    const wallets = [a.userId, b.userId].sort();
-    const held = [];
-    const releaseAll = async () => {
-      for (const key of held) await client.del(key);
-    };
-    for (const wallet of wallets) {
-      const key = WALLET_CLAIM_PREFIX + wallet;
-      const ok = await client.set(key, consumerName, "PX", WALLET_CLAIM_TTL_MS, "NX");
-      if (!ok) {
-        await releaseAll();
-        return false;
+    const lockKeys = [a.userId, b.userId].sort().map((wallet) => WALLET_CLAIM_PREFIX + wallet);
+    const { claimed, acked } = await claimMatchPairAtomic(client, {
+      lockKeys,
+      streamKey: MATCHMAKING_STREAM_KEY,
+      group: MATCHMAKING_CONSUMER_GROUP,
+      ids: [a.streamId, b.streamId],
+      token: consumerName,
+      ttlMs: WALLET_CLAIM_TTL_MS,
+    });
+    if (claimed) return true;
+
+    // Only reachable without EVAL: another actor acknowledged one ticket between
+    // the check and the XACK. Put the pair back rather than lose a waiting player.
+    if (acked > 0) {
+      console.error(`[Matchmaking] Partial acknowledgement (${acked}/2); re-enqueuing tickets`);
+      for (const ticket of [a, b]) {
+        await this.enqueueTicket(
+          { ...ticket.raw, wallet: ticket.userId, rating: ticket.elo, enqueuedAt: ticket.queuedAt },
+          client
+        );
       }
-      held.push(key);
-    }
-
-    // Both tickets must still be waiting (not matched, cancelled or expired meanwhile).
-    for (const ticket of [a, b]) {
-      const still = await client.xpending(
-        MATCHMAKING_STREAM_KEY,
-        MATCHMAKING_CONSUMER_GROUP,
-        ticket.streamId,
-        ticket.streamId,
-        1
-      );
-      if (!still || still.length === 0) {
-        await releaseAll();
-        return false;
-      }
-    }
-
-    const acked = Number(
-      await client.xack(MATCHMAKING_STREAM_KEY, MATCHMAKING_CONSUMER_GROUP, a.streamId, b.streamId)
-    );
-    if (acked === 2) return true; // wallet claims expire on their own, shielding duplicate tickets
-
-    // Another actor acknowledged one of them between the check and the XACK.
-    // Put the pair back rather than lose a waiting player.
-    console.error(`[Matchmaking] Partial acknowledgement (${acked}/2); re-enqueuing tickets`);
-    await releaseAll();
-    for (const ticket of [a, b]) {
-      await this.enqueueTicket(
-        { ...ticket.raw, wallet: ticket.userId, rating: ticket.elo, enqueuedAt: ticket.queuedAt },
-        client
-      );
     }
     return false;
   }

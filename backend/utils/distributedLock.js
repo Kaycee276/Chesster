@@ -25,6 +25,97 @@ else
 end
 `;
 
+// Atomic matchmaking claim (Issue #904).
+// KEYS[1], KEYS[2] = wallet claim keys, KEYS[3] = ticket stream key
+// ARGV[1] = owner token, ARGV[2] = claim TTL (ms), ARGV[3] = consumer group,
+// ARGV[4], ARGV[5] = stream entry ids of the two tickets
+// Returns 1 when both claims were taken and both tickets acknowledged, else 0.
+// The pending check runs before any write, so a ticket that is gone (or a
+// missing group, which raises an error) never leaves a claim behind.
+const claimMatchPairScript = `
+for i = 4, 5 do
+    if #redis.call('XPENDING', KEYS[3], ARGV[3], ARGV[i], ARGV[i], 1) == 0 then
+        return 0
+    end
+end
+if not redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then
+    return 0
+end
+if not redis.call('SET', KEYS[2], ARGV[1], 'NX', 'PX', ARGV[2]) then
+    redis.call('DEL', KEYS[1])
+    return 0
+end
+redis.call('XACK', KEYS[3], ARGV[3], ARGV[4], ARGV[5])
+return 1
+`;
+
+/**
+ * Run the atomic claim script. All three keys must live on the same Redis node
+ * (a Redis Cluster would need a shared hash tag).
+ * @returns {Promise<number>} 1 when claimed, 0 otherwise
+ */
+async function claimMatchPairLua(redis, { lockKeys, streamKey, group, ids, token, ttlMs }) {
+  return Number(
+    await redis.eval(
+      claimMatchPairScript,
+      3,
+      lockKeys[0],
+      lockKeys[1],
+      streamKey,
+      token,
+      ttlMs,
+      group,
+      ids[0],
+      ids[1]
+    )
+  );
+}
+
+/**
+ * Non-atomic equivalent of the script for clients without EVAL (the in-memory
+ * stream fake used by tests). Production clients always take the Lua path.
+ */
+async function claimMatchPairSequential(redis, { lockKeys, streamKey, group, ids, token, ttlMs }) {
+  const held = [];
+  const abort = async (acked = 0) => {
+    for (const key of held) await redis.del(key);
+    return { claimed: false, acked };
+  };
+
+  for (const key of lockKeys) {
+    if (!(await redis.set(key, token, "PX", ttlMs, "NX"))) return abort();
+    held.push(key);
+  }
+  for (const id of ids) {
+    const pending = await redis.xpending(streamKey, group, id, id, 1);
+    if (!pending || pending.length === 0) return abort();
+  }
+
+  const acked = Number(await redis.xack(streamKey, group, ...ids));
+  return acked === ids.length ? { claimed: true, acked } : abort(acked);
+}
+
+/**
+ * Claim two players' wallets and acknowledge their tickets as one operation.
+ * Either both claims are held and both tickets acknowledged, or neither claim
+ * is left behind.
+ * @param {Object} redis - Redis client
+ * @param {Object} params
+ * @param {string[]} params.lockKeys - the two wallet claim keys
+ * @param {string} params.streamKey - ticket stream
+ * @param {string} params.group - consumer group holding the tickets
+ * @param {string[]} params.ids - the two ticket entry ids
+ * @param {string} params.token - claim owner
+ * @param {number} params.ttlMs - claim TTL in milliseconds
+ * @returns {Promise<{claimed: boolean, acked: number}>} `acked` is non-zero with
+ *   `claimed: false` only if the fallback path acknowledged a single ticket
+ */
+async function claimMatchPairAtomic(redis, params) {
+  if (typeof redis.eval !== "function") return claimMatchPairSequential(redis, params);
+  const claimed = (await claimMatchPairLua(redis, params)) === 1;
+  return { claimed, acked: claimed ? params.ids.length : 0 };
+}
+
 /**
  * Start heartbeat renewal for a distributed lock
  * @param {Object} redis - Redis client
@@ -180,6 +271,9 @@ module.exports = {
   startHeartbeat,
   stopHeartbeat,
   getActiveHeartbeatCount,
+  claimMatchPairAtomic,
+  claimMatchPairLua,
+  claimMatchPairScript,
   LOCK_RENEWAL_INTERVAL,
   DEFAULT_LOCK_TTL,
 };
