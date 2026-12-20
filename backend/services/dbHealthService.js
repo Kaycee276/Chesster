@@ -1,5 +1,6 @@
 const supabase = require("../config/supabase");
 const { getPool } = require("../config/db");
+const { upcomingMovePartitionNames } = require("./archivalService");
 
 const DEFAULT_TIMEOUT_MS = 2000;
 const SLOW_QUERY_THRESHOLD_MS = 1000;
@@ -75,6 +76,44 @@ async function checkDbHealth({ client = supabase, timeoutMs = DEFAULT_TIMEOUT_MS
 function clearDbHealthCache() {
   cachedDbHealth = null;
   cacheExpiresAt = 0;
+  cachedPartitionStatus = null;
+  partitionCacheExpiresAt = 0;
+}
+
+let cachedPartitionStatus = null;
+let partitionCacheExpiresAt = 0;
+
+/**
+ * Report whether the current and upcoming monthly `moves` partitions are attached.
+ * Informational: moves_default still accepts writes when a partition is missing.
+ */
+async function checkMovePartitions({ pool, now = new Date(), monthsAhead = 2, timeoutMs = DEFAULT_TIMEOUT_MS, bypassCache = false } = {}) {
+  if (!bypassCache && cachedPartitionStatus && Date.now() < partitionCacheExpiresAt) {
+    return cachedPartitionStatus;
+  }
+
+  let status;
+  try {
+    const expected = upcomingMovePartitionNames(now, monthsAhead);
+    const { rows } = await withTimeout(
+      (pool || getPool()).query(
+        `SELECT c.relname AS name FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+         WHERE i.inhparent = to_regclass('public.moves')`
+      ),
+      timeoutMs
+    );
+    const attached = new Set(rows.map((row) => row.name));
+    const missing = expected.filter((name) => !attached.has(name));
+    status = { status: missing.length ? "missing" : "ok", expected, missing };
+  } catch (error) {
+    // Driver errors can name hosts and roles; keep them out of the response.
+    console.error("[DbHealth] Move partition check failed:", error.message);
+    status = { status: "unknown" };
+  }
+
+  cachedPartitionStatus = status;
+  partitionCacheExpiresAt = Date.now() + DB_HEALTH_CACHE_TTL_MS;
+  return status;
 }
 
 function getPoolMetrics(pool = getPool()) {
@@ -197,6 +236,7 @@ async function checkSorobanRpcLatency(timeoutMs = 2000) {
 
 module.exports = {
   checkDbHealth,
+  checkMovePartitions,
   clearDbHealthCache,
   DEFAULT_TIMEOUT_MS,
   SLOW_QUERY_THRESHOLD_MS,
