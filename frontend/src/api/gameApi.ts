@@ -127,6 +127,18 @@ export const api = {
 		return res.json();
 	},
 
+	/** On-chain escrow match snapshot (#899). */
+	getEscrowMatch: async (gameCode: string) => {
+		const res = await fetch(`${API_URL}/escrow/${encodeURIComponent(gameCode)}`);
+		return res.json();
+	},
+
+	/** On-chain dispute status for a match; `data.disputed` is false when none exists (#899). */
+	getEscrowDispute: async (gameCode: string) => {
+		const res = await fetch(`${API_URL}/escrow/${encodeURIComponent(gameCode)}/dispute`);
+		return res.json();
+	},
+
 	getPendingGames: async () => {
 		const res = await fetch(`${API_URL}/games/pending`);
 		return res.json();
