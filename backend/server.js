@@ -171,6 +171,9 @@ app.use(
   }),
   webhookRoutes
 );
+// Escrow requests must be JSON and at most 64kb (Issue #911). This has to precede
+// the global parser below, which would otherwise apply its own larger limit.
+app.use("/api/escrow", ...escrowRoutes.requestGuards);
 app.use(express.json());
 app.use(fetchMetadataPolicy);
 app.use(csrfProtection);
@@ -564,16 +567,31 @@ io.on("connection", (socket) => {
           return;
         }
 
-        const moverColor = game.current_turn;
-        // A manual move supersedes any premove this player still had queued.
-        await cancelPremove(premoveDeps, gameCode, moverColor);
-        const updated = await gameModel.makeMove(gameCode, from, to, promotion);
-        metricsRoutes.observeMoveLatency(moveStartedAt);
-        await commitMoveAndRunPremoves(gameCode, moverColor, updated);
-      } catch (err) {
-        socket.emit("move-rejected", { gameCode, reason: "invalid-move", message: err.message });
+      const moverColor = game.current_turn;
+      const pendingDrawOffer = game.draw_offer || null;
+      // A manual move supersedes any premove this player still had queued.
+      await cancelPremove(premoveDeps, gameCode, moverColor);
+      const updated = await gameModel.makeMove(gameCode, from, to, promotion);
+      if (pendingDrawOffer && pendingDrawOffer !== moverColor) {
+        gameController.clearDrawOfferTimer?.(gameCode);
+        await gameModel.clearActiveDrawOffer?.(gameCode);
+        io.to(gameCode).emit("game:draw_declined", {
+          gameCode,
+          offeredBy: pendingDrawOffer,
+          declinedBy: moverColor,
+          reason: "implicit_move",
+          ply: Number(updated?.move_count ?? (Number(game.move_count ?? 0) + 1)),
+        });
       }
-    });
+      if (updated.status !== "active") {
+        gameController.clearDrawOfferTimer?.(gameCode);
+        await gameModel.clearDrawOfferState?.(gameCode);
+      }
+      metricsRoutes.observeMoveLatency(moveStartedAt);
+      await commitMoveAndRunPremoves(gameCode, moverColor, updated);
+    } catch (err) {
+      socket.emit("move-rejected", { gameCode, reason: "invalid-move", message: err.message });
+    }
   });
 
   socket.on("leave-game", (gameCode) => {

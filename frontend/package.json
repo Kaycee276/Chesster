@@ -13,6 +13,7 @@
     "build:analyze": "ANALYZE=true vite build",
     "size-check": "node scripts/check-bundle-size.mjs",
     "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
     "lhci": "lhci autorun --config=../.lighthouserc.json",
     "lhci:audit": "lhci autorun --config=./lighthouserc.json",
     "preview": "vite preview",

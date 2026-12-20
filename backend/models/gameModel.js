@@ -1,6 +1,7 @@
 const { restoreArchivedMoves } = require("../services/moveArchive");
 const supabase = require("../config/supabase");
 const { queryWithRetry } = require("../config/db");
+const { getRedisClient } = require("../config/redis");
 const chessEngine = require("../services/chessEngine");
 const escrowService = require("../services/escrowService");
 const referralService = require("../services/referralService");
@@ -32,6 +33,40 @@ const ALLOWED_HISTORY_SORT_COLUMNS = new Set([
 ]);
 const MAX_HISTORY_PAGE = 1000;
 const MAX_HISTORY_PAGE_SIZE = 100;
+
+// Draw-by-agreement offer lifecycle constants (Issue #955).
+const VALID_PLAYER_COLORS = new Set(["white", "black"]);
+const DRAW_OFFER_TTL_MS = 30 * 1000;
+const DRAW_OFFER_COOLDOWN_REDIS_TTL_SECONDS = 24 * 60 * 60;
+const DRAW_OFFER_ACTIVE_REDIS_TTL_SECONDS = 60 * 60;
+const MAX_IN_MEMORY_DRAW_TRACKERS = 10000;
+
+function createHttpError(message, statusCode = 400) {
+	const err = new Error(message);
+	err.statusCode = statusCode;
+	return err;
+}
+
+function normalizePlayerColor(playerColor) {
+	if (typeof playerColor !== "string") return null;
+	const normalized = playerColor.trim().toLowerCase();
+	return VALID_PLAYER_COLORS.has(normalized) ? normalized : null;
+}
+
+function sanitizeDrawStateKeyPart(gameCode) {
+	if (typeof gameCode !== "string") return null;
+	const trimmed = gameCode.trim();
+	if (!trimmed || /[\s\r\n\0]/.test(trimmed)) return null;
+	return trimmed;
+}
+
+function setBoundedMapEntry(map, key, value) {
+	if (!map.has(key) && map.size >= MAX_IN_MEMORY_DRAW_TRACKERS) {
+		const oldestKey = map.keys().next().value;
+		if (oldestKey !== undefined) map.delete(oldestKey);
+	}
+	map.set(key, value);
+}
 
 /**
  * Validates a caller-supplied wallet address against the strict Stellar address
@@ -69,6 +104,226 @@ function applyNotArchived(query) {
 }
 
 class GameModel {
+	constructor() {
+		// In-memory fallbacks used when Redis is unavailable or unconfigured (Issue #955).
+		// Keyed by `${gameCode}:${playerColor}` -> last ply number
+		this._drawOfferCooldowns = new Map();
+		// Keyed by gameCode -> { offeredBy, ply, offeredAt, expiresAt }
+		this._activeDrawOffers = new Map();
+	}
+
+	_getSafeRedisClient() {
+		try {
+			return getRedisClient();
+		} catch {
+			return null;
+		}
+	}
+
+	_drawCooldownRedisKey(gameCode, playerColor) {
+		return `draw_offer:cooldown:${gameCode}:${playerColor}`;
+	}
+
+	_activeDrawOfferRedisKey(gameCode) {
+		return `draw_offer:active:${gameCode}`;
+	}
+
+	/**
+	 * Retrieve the ply (move_count) at which `playerColor` last offered a draw
+	 * in `gameCode`, or null if no prior offer is recorded.
+	 *
+	 * @param {string} gameCode
+	 * @param {"white"|"black"} playerColor
+	 * @returns {Promise<number|null>}
+	 */
+	async getLastDrawOfferPly(gameCode, playerColor) {
+		const safeCode = sanitizeDrawStateKeyPart(gameCode);
+		const safeColor = normalizePlayerColor(playerColor);
+		if (!safeCode || !safeColor) return null;
+
+		const redis = this._getSafeRedisClient();
+		const redisKey = this._drawCooldownRedisKey(safeCode, safeColor);
+		if (redis && typeof redis.get === "function") {
+			try {
+				const raw = await redis.get(redisKey);
+				if (raw === null || raw === undefined) return null;
+				const parsed = Number.parseInt(raw, 10);
+				return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+			} catch {
+				// Fall back to in-memory state if Redis fails.
+			}
+		}
+
+		const fallback = this._drawOfferCooldowns.get(`${safeCode}:${safeColor}`);
+		return typeof fallback === "number" && Number.isFinite(fallback) ? fallback : null;
+	}
+
+	/**
+	 * Persist the ply at which `playerColor` offered a draw in `gameCode`.
+	 *
+	 * @param {string} gameCode
+	 * @param {"white"|"black"} playerColor
+	 * @param {number} ply
+	 */
+	async setLastDrawOfferPly(gameCode, playerColor, ply) {
+		const safeCode = sanitizeDrawStateKeyPart(gameCode);
+		const safeColor = normalizePlayerColor(playerColor);
+		const safePly = Number.isFinite(Number(ply)) ? Math.max(0, Math.floor(Number(ply))) : 0;
+		if (!safeCode || !safeColor) return;
+
+		const redis = this._getSafeRedisClient();
+		if (redis && typeof redis.set === "function") {
+			try {
+				await redis.set(
+					this._drawCooldownRedisKey(safeCode, safeColor),
+					String(safePly),
+					"EX",
+					DRAW_OFFER_COOLDOWN_REDIS_TTL_SECONDS,
+				);
+				return;
+			} catch {
+				// Fall back to in-memory state if Redis fails.
+			}
+		}
+
+		setBoundedMapEntry(this._drawOfferCooldowns, `${safeCode}:${safeColor}`, safePly);
+	}
+
+	/**
+	 * Retrieve metadata for the currently pending draw offer in `gameCode`.
+	 *
+	 * @param {string} gameCode
+	 * @returns {Promise<{offeredBy: string, ply: number, offeredAt: number, expiresAt: number}|null>}
+	 */
+	async getActiveDrawOffer(gameCode) {
+		const safeCode = sanitizeDrawStateKeyPart(gameCode);
+		if (!safeCode) return null;
+
+		const redis = this._getSafeRedisClient();
+		if (redis && typeof redis.get === "function") {
+			try {
+				const raw = await redis.get(this._activeDrawOfferRedisKey(safeCode));
+				if (!raw) return null;
+				const parsed = JSON.parse(raw);
+				return parsed && typeof parsed.expiresAt === "number" ? parsed : null;
+			} catch {
+				// Fall back to in-memory state.
+			}
+		}
+
+		return this._activeDrawOffers.get(safeCode) || null;
+	}
+
+	/**
+	 * Record metadata (including expiration timestamp) for an active draw offer.
+	 *
+	 * @param {string} gameCode
+	 * @param {{offeredBy: "white"|"black", ply: number, offeredAt: number, expiresAt: number}} offerMeta
+	 */
+	async setActiveDrawOffer(gameCode, offerMeta) {
+		const safeCode = sanitizeDrawStateKeyPart(gameCode);
+		if (!safeCode || !offerMeta) return;
+
+		const redis = this._getSafeRedisClient();
+		if (redis && typeof redis.set === "function") {
+			try {
+				await redis.set(
+					this._activeDrawOfferRedisKey(safeCode),
+					JSON.stringify(offerMeta),
+					"EX",
+					DRAW_OFFER_ACTIVE_REDIS_TTL_SECONDS,
+				);
+				return;
+			} catch {
+				// Fall back to in-memory state if Redis fails.
+			}
+		}
+
+		setBoundedMapEntry(this._activeDrawOffers, safeCode, offerMeta);
+	}
+
+	/**
+	 * Check whether the tracked draw offer for `gameCode` has passed its 30s TTL.
+	 * Returns false if no expiration metadata is tracked (e.g. legacy rows).
+	 *
+	 * @param {string} gameCode
+	 * @param {number} [now=Date.now()]
+	 * @returns {Promise<boolean>}
+	 */
+	async isDrawOfferExpired(gameCode, now = Date.now()) {
+		const active = await this.getActiveDrawOffer(gameCode);
+		if (!active || typeof active.expiresAt !== "number") return false;
+		return now >= active.expiresAt;
+	}
+
+	/**
+	 * Clear only the active pending draw-offer metadata (keeping per-color cooldowns intact).
+	 *
+	 * @param {string} gameCode
+	 */
+	async clearActiveDrawOffer(gameCode) {
+		const safeCode = sanitizeDrawStateKeyPart(gameCode);
+		if (!safeCode) return;
+
+		this._activeDrawOffers.delete(safeCode);
+
+		const redis = this._getSafeRedisClient();
+		if (redis && typeof redis.del === "function") {
+			try {
+				await redis.del(this._activeDrawOfferRedisKey(safeCode));
+			} catch {
+				// Ignore non-fatal Redis cleanup error.
+			}
+		}
+	}
+
+	/**
+	 * Clear all draw-offer metadata and cooldown entries for a completed game.
+	 *
+	 * @param {string} gameCode
+	 */
+	async clearDrawOfferState(gameCode) {
+		const safeCode = sanitizeDrawStateKeyPart(gameCode);
+		if (!safeCode) return;
+
+		this._activeDrawOffers.delete(safeCode);
+		this._drawOfferCooldowns.delete(`${safeCode}:white`);
+		this._drawOfferCooldowns.delete(`${safeCode}:black`);
+
+		const redis = this._getSafeRedisClient();
+		if (redis && typeof redis.del === "function") {
+			try {
+				await redis.del(
+					this._activeDrawOfferRedisKey(safeCode),
+					this._drawCooldownRedisKey(safeCode, "white"),
+					this._drawCooldownRedisKey(safeCode, "black"),
+				);
+			} catch {
+				// Ignore non-fatal Redis cleanup error.
+			}
+		}
+	}
+
+	/**
+	 * Persist `draw_offer: null` on the game row and remove active offer metadata
+	 * without resetting player cooldowns (used for implicit decline and expiry).
+	 *
+	 * @param {string} gameCode
+	 * @returns {Promise<object>}
+	 */
+	async clearDrawOffer(gameCode) {
+		const { data, error } = await supabase
+			.from("games")
+			.update({ draw_offer: null })
+			.eq("game_code", gameCode)
+			.select()
+			.single();
+
+		if (error) throw error;
+		await this.clearActiveDrawOffer(gameCode);
+		return data;
+	}
+
 	async _creditReferralRake(dbGame, winner, onChain) {
 		if (!dbGame?.id || winner === "draw") return;
 
@@ -508,6 +763,8 @@ class GameModel {
 
 		if (error) throw error;
 
+		await this.clearDrawOfferState(gameCode);
+
 		this._settleEscrow(gameCode, data, winner).catch((err) => {
 			console.error(`[Escrow] _settleEscrow threw for ${gameCode}:`, err.message);
 		});
@@ -541,6 +798,8 @@ class GameModel {
 
 		if (error) throw error;
 
+		await this.clearDrawOfferState(gameCode);
+
 		this._settleEscrow(gameCode, data, winner).catch((err) => {
 			console.error(`[Escrow] _settleEscrow threw for ${gameCode}:`, err.message);
 		});
@@ -573,6 +832,8 @@ class GameModel {
 			.single();
 
 		if (error) throw error;
+
+		await this.clearDrawOfferState(gameCode);
 
 		this._settleEscrow(gameCode, data, winner, "disconnect").catch((err) => {
 			console.error(`[Escrow] _settleEscrow threw for ${gameCode}:`, err.message);
@@ -835,6 +1096,15 @@ class GameModel {
 		}
 
 		const drawClaimable = newStatus === "active" && drawCheck.canClaimDraw;
+		const activeDrawOfferExpired = game.draw_offer
+			? await this.isDrawOfferExpired(gameCode)
+			: false;
+		const opponentDeclinedDrawOffer =
+			Boolean(game.draw_offer) && game.draw_offer !== game.current_turn;
+		const nextDrawOffer =
+			newStatus !== "active" || opponentDeclinedDrawOffer || activeDrawOfferExpired
+				? null
+				: game.draw_offer || null;
 
 		const { data: updatedGame, error: updateError } = await supabase
 			.from("games")
@@ -849,7 +1119,7 @@ class GameModel {
 				captured_white: newCapturedWhite,
 				captured_black: newCapturedBlack,
 				turn_started_at: new Date().toISOString(),
-				draw_offer: null,
+				draw_offer: nextDrawOffer,
 				halfmove_clock: newHalfmoveClock,
 				position_history: newPositionHistory,
 				draw_claimable: drawClaimable,
@@ -863,6 +1133,12 @@ class GameModel {
 			.single();
 
 		if (updateError) throw updateError;
+
+		if (newStatus !== "active") {
+			await this.clearDrawOfferState(gameCode);
+		} else if (opponentDeclinedDrawOffer || activeDrawOfferExpired) {
+			await this.clearActiveDrawOffer(gameCode);
+		}
 
 		// If game finished, resolve on-chain escrow (non-blocking — don't fail the move)
 		if (newStatus === "finished" && updatedGame.wager_amount) {
@@ -931,6 +1207,8 @@ class GameModel {
 
 		if (error) throw error;
 
+		await this.clearDrawOfferState(gameCode);
+
 		this._settleEscrow(gameCode, data, winner).catch((err) => {
 			console.error(`[Escrow] _settleEscrow threw for ${gameCode}:`, err.message);
 		});
@@ -939,23 +1217,56 @@ class GameModel {
 		return data;
 	}
 
-	async offerDraw(gameCode, playerColor) {
+	async offerDraw(gameCode, playerColor, options = {}) {
+		const safeColor = normalizePlayerColor(playerColor);
+		if (!safeColor) {
+			throw createHttpError("Invalid player color", 400);
+		}
+
 		const { data, error } = await supabase
 			.from("games")
-			.update({ draw_offer: playerColor })
+			.update({ draw_offer: safeColor })
 			.eq("game_code", gameCode)
 			.select()
 			.single();
 
 		if (error) throw error;
+
+		const ply = Number.isFinite(Number(options.currentPly))
+			? Math.max(0, Math.floor(Number(options.currentPly)))
+			: Math.max(0, Math.floor(Number(data?.move_count ?? 0)));
+		const offeredAt = Number.isFinite(Number(options.now)) ? Number(options.now) : Date.now();
+		const expiresAt = offeredAt + DRAW_OFFER_TTL_MS;
+
+		await this.setLastDrawOfferPly(gameCode, safeColor, ply);
+		await this.setActiveDrawOffer(gameCode, {
+			offeredBy: safeColor,
+			ply,
+			offeredAt,
+			expiresAt,
+		});
+
 		return data;
 	}
 
-	async acceptDraw(gameCode) {
+	async acceptDraw(gameCode, playerColor = null) {
 		const existing = await this.getGame(gameCode);
-		if (!existing) throw new Error("Game not found");
-		if (existing.status !== "active") throw new Error("Game is not active");
-		if (!existing.draw_offer) throw new Error("No draw offer pending");
+		if (!existing) throw createHttpError("Game not found", 404);
+		if (existing.status !== "active") throw createHttpError("Game is not active", 400);
+		if (!existing.draw_offer) throw createHttpError("No draw offer pending", 400);
+
+		if (playerColor !== null && playerColor !== undefined) {
+			const safeColor = normalizePlayerColor(playerColor);
+			if (!safeColor) throw createHttpError("Invalid player color", 400);
+			if (existing.draw_offer === safeColor) {
+				throw createHttpError("Cannot accept your own draw offer", 400);
+			}
+		}
+
+		if (await this.isDrawOfferExpired(gameCode)) {
+			await this.clearDrawOffer(gameCode);
+			throw createHttpError("Draw offer has expired", 400);
+		}
 
 		const { data, error } = await supabase
 			.from("games")
@@ -969,6 +1280,8 @@ class GameModel {
 
 		if (error) throw error;
 		if (!data) throw new Error("Game could not be updated — it may have already ended");
+
+		await this.clearDrawOfferState(gameCode);
 
 		this._settleEscrow(gameCode, data, "draw").catch((err) => {
 			console.error(`[Escrow] _settleEscrow threw for ${gameCode}:`, err.message);
@@ -1013,6 +1326,8 @@ class GameModel {
 
 		if (error) throw error;
 		if (!data) throw new Error("Game could not be updated — it may have already ended");
+
+		await this.clearDrawOfferState(gameCode);
 
 		this._settleEscrow(gameCode, data, "draw").catch((err) => {
 			console.error(`[Escrow] _settleEscrow threw for ${gameCode}:`, err.message);
@@ -1561,4 +1876,5 @@ gameModel.assertValidStellarAddress = assertValidStellarAddress;
 gameModel.ALLOWED_HISTORY_SORT_COLUMNS = ALLOWED_HISTORY_SORT_COLUMNS;
 gameModel.MAX_HISTORY_PAGE = MAX_HISTORY_PAGE;
 gameModel.MAX_HISTORY_PAGE_SIZE = MAX_HISTORY_PAGE_SIZE;
+gameModel.DRAW_OFFER_TTL_MS = DRAW_OFFER_TTL_MS;
 module.exports = gameModel;

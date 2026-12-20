@@ -58,3 +58,58 @@ describe("Content Security Policy & Strict Headers (Issue #325 & Issue #444)", (
     expect(csp).not.toContain("https://unpkg.com");
   });
 });
+
+describe("Strict JSON Content-Type and body limits (Issue #911)", () => {
+  const oversized = (kilobytes) => JSON.stringify({ filler: "a".repeat(kilobytes * 1024) });
+
+  test.each([
+    ["/api/escrow/create", "text/plain"],
+    ["/api/escrow/create", "application/x-www-form-urlencoded"],
+    ["/api/escrow/resolve", "text/plain"],
+    ["/api/webhooks/ingress", "text/plain"],
+    ["/api/webhooks/ingress", "application/x-www-form-urlencoded"],
+    ["/api/webhooks/unknown", "text/plain"],
+  ])("returns 415 for POST %s sent as %s", async (path, contentType) => {
+    const res = await request(app).post(path).set("Content-Type", contentType).send("gameCode=ABCD12");
+
+    expect(res.status).toBe(415);
+    expect(res.body).toEqual({ success: false, error: "Content-Type must be application/json" });
+  });
+
+  test.each(["put", "patch"])("returns 415 for a non-JSON %s", async (method) => {
+    const res = await request(app)[method]("/api/escrow/create").set("Content-Type", "text/plain").send("x");
+
+    expect(res.status).toBe(415);
+  });
+
+  test("returns 415 for a POST without a body", async () => {
+    const res = await request(app).post("/api/escrow/join");
+
+    expect(res.status).toBe(415);
+  });
+
+  test.each([
+    ["/api/escrow/create", 65],
+    ["/api/webhooks/ingress", 257],
+  ])("returns 413 for an oversized body on %s", async (path, kilobytes) => {
+    const res = await request(app).post(path).set("Content-Type", "application/json").send(oversized(kilobytes));
+
+    expect(res.status).toBe(413);
+  });
+
+  test("lets a JSON body with a charset through to the CSRF check", async () => {
+    const res = await request(app)
+      .post("/api/escrow/create")
+      .set("Content-Type", "application/json; charset=utf-8")
+      .send(oversized(32));
+
+    expect(res.status).toBe(403);
+    expect(res.body.error).toMatch(/CSRF/);
+  });
+
+  test("does not require a Content-Type on safe methods", async () => {
+    const res = await request(app).get("/api/escrow/info");
+
+    expect(res.status).toBe(200);
+  });
+});
