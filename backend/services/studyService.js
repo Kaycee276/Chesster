@@ -108,6 +108,35 @@ class StudyService {
 		return data || [];
 	}
 
+	async searchPublicStudies({ q = "", tag = null, sort = "relevance", page = 1, limit = 20 } = {}) {
+		const queryText = sanitizeStudyText(q).slice(0, 100);
+		const safePage = Math.max(1, Number.parseInt(page, 10) || 1);
+		const safeLimit = Math.min(50, Math.max(1, Number.parseInt(limit, 10) || 20));
+		let query = this.db.from("chess_studies").select("*", { count: "exact" }).eq("visibility", "public");
+		if (queryText) query = query.textSearch("search_vector", queryText, { type: "websearch" });
+		if (tag) query = query.contains("tags", [sanitizeStudyText(tag)]);
+		query = query.order(sort === "popular" ? "views_count" : "updated_at", { ascending: false })
+			.range((safePage - 1) * safeLimit, safePage * safeLimit - 1);
+		const { data, count, error } = await query;
+		if (error) throw error;
+		return { items: data || [], total: count || 0, page: safePage, limit: safeLimit };
+	}
+
+	async cloneStudy(studyId, requesterWallet) {
+		if (!requesterWallet) throw makeError("Authentication required", 401);
+		const source = await this._getStudyRow(studyId);
+		if (source.visibility === "private" && source.owner_wallet !== requesterWallet) throw makeError("Study not found", 404);
+		const chapters = await this._listChapters(studyId);
+		const clone = await this.createStudy(requesterWallet, {
+			title: `${source.title} (Fork)`, description: source.description || "", visibility: "private", tags: source.tags || [],
+		});
+		await this.db.from("chess_studies").update({ forked_from_id: source.id }).eq("id", clone.id);
+		for (const chapter of chapters) {
+			await this.addChapter(clone.id, requesterWallet, { title: chapter.title, initialFen: chapter.initial_fen, pgn: chapter.pgn, notes: chapter.notes, orientation: chapter.orientation, annotations: chapter.annotations });
+		}
+		return this.getStudyById(clone.id, requesterWallet);
+	}
+
 	async getStudyById(studyId, viewerWallet = null) {
 		const study = await this._getStudyRow(studyId);
 		if (study.visibility === "private" && study.owner_wallet !== viewerWallet) {

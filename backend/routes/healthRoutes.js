@@ -7,7 +7,7 @@ const express = require("express");
 const router = express.Router();
 const supabase = require("../config/supabase");
 const redisConfig = require("../config/redis");
-const { checkDbHealth, getPoolMetrics, checkPostgresLatency, checkRedisLatency, checkSorobanRpcLatency } = require("../services/dbHealthService");
+const { checkDbHealth, checkMovePartitions, getPoolMetrics, checkPostgresLatency, checkRedisLatency, checkSorobanRpcLatency } = require("../services/dbHealthService");
 const logger = require("../utils/logger");
 const { Keypair, rpc, Networks } = require("@stellar/stellar-sdk");
 
@@ -289,11 +289,13 @@ router.get(["/health/detailed", "/detailed"], async (req, res) => {
 
 /**
  * GET /api/health/db
- * Database readiness probe with latency and pool diagnostics.
+ * Database readiness probe with latency, pool diagnostics and the state of
+ * upcoming moves partitions (informational; does not change the status code).
  */
 router.get("/health/db", async (req, res) => {
 	const health = await checkDbHealth();
-	res.status(health.status === "healthy" ? 200 : 503).json(health);
+	if (health.status !== "healthy") return res.status(503).json(health);
+	res.status(200).json({ ...health, partitions: await checkMovePartitions() });
 });
 
 /** GET /api/health/db/pool - in-process PostgreSQL pool counters. */

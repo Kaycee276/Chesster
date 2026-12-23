@@ -71,6 +71,28 @@ function authorizeMove(game, socketColor) {
 	return { ok: true };
 }
 
+/** gameCode -> promise that settles when the latest queued move task is done */
+const moveQueues = new Map();
+
+/**
+ * Run `task` after every earlier move task for the same game has settled, so
+ * the read, authorize and write steps of two moves can never interleave. Tasks
+ * for different games stay concurrent. The queue is per process.
+ *
+ * @template T
+ * @param {string} gameCode
+ * @param {() => Promise<T>} task
+ * @returns {Promise<T>}
+ */
+function runSerializedMove(gameCode, task) {
+	const result = (moveQueues.get(gameCode) || Promise.resolve()).then(task);
+	const tail = result.catch(() => {}).then(() => {
+		if (moveQueues.get(gameCode) === tail) moveQueues.delete(gameCode);
+	});
+	moveQueues.set(gameCode, tail);
+	return result;
+}
+
 /**
  * Pure decision step for a socket disconnect during an active game (Issue #434).
  *
@@ -597,6 +619,7 @@ module.exports = {
 	verifySocketToken,
 	resolvePlayerColor,
 	authorizeMove,
+	runSerializedMove,
 	handleDisconnect,
 	handleReconnect,
 	reconcileGameState,

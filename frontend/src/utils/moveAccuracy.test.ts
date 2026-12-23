@@ -8,6 +8,8 @@ import {
 	meanCpl,
 	MOVE_QUALITY_META,
 	moveAccuracyPercent,
+	findNextCriticalPly,
+	type MoveQuality,
 } from "./moveAccuracy";
 import { MATE_SCORE_CP } from "./engineEvaluation";
 
@@ -156,4 +158,28 @@ describe("display helpers", () => {
 			expect(MOVE_QUALITY_META[quality].className).toMatch(/^acc-/);
 		}
 	});
+});
+
+describe("findNextCriticalPly (#897)", () => {
+  const q = (...qualities: MoveQuality[]) => qualities.map((quality) => ({ quality }));
+  const moves = q("best", "blunder", "good", "good", "mistake", "good");
+
+  it("finds the next mistake or blunder after the current ply", () => {
+    expect(findNextCriticalPly(moves, -1)).toBe(1);
+    expect(findNextCriticalPly(moves, 1)).toBe(4);
+  });
+
+  it("wraps around to the start of the game", () => {
+    expect(findNextCriticalPly(moves, 4)).toBe(1);
+  });
+
+  it("restricts the search to one side and quality", () => {
+    expect(findNextCriticalPly(moves, -1, { side: "white" })).toBe(4);
+    expect(findNextCriticalPly(moves, -1, { side: "black", qualities: new Set(["blunder"]) })).toBe(1);
+  });
+
+  it("returns null when nothing matches", () => {
+    expect(findNextCriticalPly(q("best", "good"), -1)).toBeNull();
+    expect(findNextCriticalPly([], -1)).toBeNull();
+  });
 });

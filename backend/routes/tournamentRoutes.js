@@ -81,5 +81,12 @@ router.delete(
 	tournamentController.withdrawPlayer,
 );
 
+router.post(
+	"/tournaments/:id/check-in",
+	requireAuth,
+	validate(tournamentIdSchema, "params"),
+	tournamentController.checkIn,
+);
+
 module.exports = router;
 module.exports.createTournamentLimiter = createTournamentLimiter;
