@@ -20,6 +20,15 @@ const chapterSchema = z.object({
 });
 
 class StudyController {
+	async searchStudies(req, res) {
+		try { return res.json({ success: true, data: await studyService.searchPublicStudies(req.query) }); }
+		catch (err) { return res.status(err.statusCode || 500).json({ success: false, error: err.message }); }
+	}
+
+	async cloneStudy(req, res) {
+		try { return res.status(201).json({ success: true, data: await studyService.cloneStudy(req.params.id, req.user.address) }); }
+		catch (err) { return res.status(err.statusCode || 500).json({ success: false, error: err.message }); }
+	}
 	async listStudies(req, res) {
 		try {
 			const { limit, offset, tag, owner } = req.query;

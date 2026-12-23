@@ -371,6 +371,8 @@ model Tournament {
   coordinator_address  String?
   payout_tx_hash       String?
   starts_at            DateTime? @db.Timestamptz(6)
+  check_in_deadline_at DateTime? @db.Timestamptz(6)
+  check_ins_finalized_at DateTime? @db.Timestamptz(6)
   reminder_15m_sent_at DateTime? @db.Timestamptz(6)
   reminder_5m_sent_at  DateTime? @db.Timestamptz(6)
   winner_announced_at  DateTime? @db.Timestamptz(6)
@@ -413,6 +415,7 @@ model TournamentParticipant {
   registered_at  DateTime @default(now()) @db.Timestamptz(6)
   joined_at      DateTime @default(now()) @db.Timestamptz(6)
   status         String   @default("active")
+  checked_in_at  DateTime? @db.Timestamptz(6)
 
   tournament Tournament @relation(fields: [tournament_id], references: [id], onDelete: Cascade)
 

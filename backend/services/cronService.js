@@ -4,6 +4,7 @@ const archivalService = require("./archivalService");
 const analyticsService = require("./analyticsService");
 const { refreshTorExitList } = require("../middlewares/proxyDetection");
 const eloService = require("./eloService");
+const { acquireLock } = require("../utils/distributedLock");
 
 class CronService {
 	constructor({ db = supabase, notifications = notificationService, archival = archivalService, escrow = null, game = null, referral = null, webhook = null } = {}) {
@@ -399,7 +400,22 @@ class CronService {
 			this.lastWebhookReplayAt = now.getTime();
 			tasks.push(this.replayWebhookBatch());
 		}
+		tasks.push(this.processTournamentCheckIns(now));
 		return Promise.allSettled(tasks);
+	}
+
+	async processTournamentCheckIns(now = new Date()) {
+		const tournamentModel = require("../models/tournamentModel");
+		const tournamentService = require("./tournamentService");
+		const due = await tournamentModel.listTournamentsDueForCheckIn(now.toISOString());
+		const results = [];
+		for (const tournament of due) {
+			const lock = await acquireLock(`cron:tournament:checkin:${tournament.id}`, 30000);
+			if (!lock) continue;
+			try { results.push(await tournamentService.finalizeTournamentCheckIns(tournament.id)); }
+			finally { await lock.release(); }
+		}
+		return results;
 	}
 
 	async processAutoClaimBatch() {

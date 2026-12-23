@@ -9,6 +9,31 @@ const REFUND_BATCH_SIZE = 5;
 const WITHDRAWAL_CUTOFF_MS = 5 * 60 * 1000;
 
 class TournamentService {
+	async checkInParticipant(tournamentId, walletAddress, now = new Date()) {
+		const tournament = await tournamentModel.getTournamentById(tournamentId);
+		if (!tournament) { const err = new Error("Tournament not found"); err.statusCode = 404; throw err; }
+		const deadline = tournament.check_in_deadline_at ? new Date(tournament.check_in_deadline_at) : new Date(new Date(tournament.starts_at).getTime() - 2 * 60 * 1000);
+		if (now > deadline) { const err = new Error("Tournament check-in has closed"); err.statusCode = 409; throw err; }
+		const participant = await tournamentModel.checkInParticipant(tournamentId, walletAddress, now.toISOString());
+		if (!participant) { const err = new Error("Active tournament registration not found"); err.statusCode = 404; throw err; }
+		return participant;
+	}
+
+	async finalizeTournamentCheckIns(tournamentId, { io = null } = {}) {
+		const tournament = await tournamentModel.getTournamentById(tournamentId);
+		if (!tournament) throw new Error("Tournament not found");
+		const participants = await tournamentModel.getParticipants(tournamentId);
+		const active = participants.filter((p) => p.status === "active");
+		const checkedIn = active.filter((p) => p.checked_in_at);
+		const noShows = active.filter((p) => !p.checked_in_at);
+		for (const player of noShows) await tournamentModel.updateParticipantStatus(tournamentId, player.wallet_address, "no_show");
+		const fee = Number(tournament.entry_fee || 0);
+		if (fee > 0 && noShows.length) await tournamentModel.ensureRefundEntries(noShows.map((p) => ({ tournament_id: tournamentId, wallet_address: p.wallet_address, amount: fee })));
+		if (checkedIn.length < 2) await this.cancelTournament(tournamentId, "Fewer than two players checked in", { io });
+		await tournamentModel.markCheckInsFinalized(tournamentId);
+		broadcastTournamentEvent(io, tournamentId, "tournament:checkin_closed", { checkedIn: checkedIn.length, noShows: noShows.length });
+		return { checkedIn: checkedIn.length, noShows: noShows.length, cancelled: checkedIn.length < 2 };
+	}
 	/**
 	 * Registers a player as active or waitlisted if the tournament is full (Issue #832).
 	 */

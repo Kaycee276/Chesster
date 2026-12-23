@@ -8,6 +8,7 @@ const {
 	formatTerminationTag,
 } = require("./pgnService");
 const { boardToFEN } = require("./botService");
+const { classifyOpening } = require("./openingClassification");
 
 /**
  * Game replay helpers for the SSE stream endpoint (Issue #245).
@@ -90,6 +91,7 @@ function buildReplayFrames(game, moves) {
 	let board = chessEngine.initBoard();
 	let previousAt = toMs(game.game_started_at);
 
+	let previousOpening = null;
 	return ordered.map((move, index) => {
 		const playedAtMs = toMs(move.created_at);
 		const durationMs = playedAtMs !== null && previousAt !== null ? Math.max(0, playedAtMs - previousAt) : 0;
@@ -107,6 +109,9 @@ function buildReplayFrames(game, moves) {
 		const to = squareName(move.to_position);
 		const nextTurn = move.player === "white" ? "black" : "white";
 
+		const opening = index < 20 ? classifyOpening(ordered.slice(0, index + 1)) : { openingName: null, openingEco: null };
+		const openingTransition = opening.openingName && opening.openingName !== previousOpening ? opening : null;
+		if (opening.openingName) previousOpening = opening.openingName;
 		return {
 			index: index + 1,
 			moveNumber: move.move_number,
@@ -122,6 +127,8 @@ function buildReplayFrames(game, moves) {
 			fen: boardToFEN(after, nextTurn, index + 1),
 			clock: clock ? { whiteMs: clock.white, blackMs: clock.black } : null,
 			durationMs,
+			spentMs: durationMs,
+			openingTransition,
 			playedAt: playedAtMs === null ? null : new Date(playedAtMs).toISOString(),
 		};
 	});
