@@ -5,9 +5,28 @@ const leaderboardService = require("../services/leaderboardService");
 const { getIpSubnetFromRequest } = require("../utils/ipUtils");
 const { readCookies } = require("../middleware/csrfMiddleware");
 const jwt = require("jsonwebtoken");
+const { z } = require("zod");
 
 const REFRESH_COOKIE_NAME = "chesster_refresh_token";
 const REFRESH_COOKIE_PATH = "/api/auth";
+const RESERVED_USERNAMES = new Set([
+	"admin", "administrator", "chesster", "moderator", "official", "support", "system",
+]);
+
+function sanitizeBio(value) {
+	return value.replace(/<[^>]*>/g, "").replace(/[\u0000-\u001F\u007F]/g, "").trim();
+}
+
+const updateProfileSchema = z.object({
+	username: z.string().trim().min(3).max(32).regex(/^[a-zA-Z0-9_.-]+$/)
+		.refine((value) => !RESERVED_USERNAMES.has(value.toLowerCase()), "Username is reserved")
+		.optional(),
+	avatar_url: z.string().url().max(2048).optional().nullable(),
+	bio: z.string().trim().max(280).transform(sanitizeBio).optional().nullable(),
+	country: z.string().trim().transform((value) => value.toUpperCase())
+		.refine((value) => /^[A-Z]{2}$/.test(value), "Country must be an ISO 3166-1 alpha-2 code")
+		.optional().nullable(),
+}).strict();
 
 function refreshCookieHeader(value, maxAge) {
 	const isProd = process.env.NODE_ENV === "production";
@@ -229,10 +248,19 @@ class AuthController {
 	 */
 	async updateProfile(req, res) {
 		try {
-			const user = await userModel.updateProfile(req.user.address, req.body || {});
+			const parsed = updateProfileSchema.safeParse(req.body || {});
+			if (!parsed.success) {
+				return res.status(400).json({
+					success: false,
+					error: "Invalid profile fields",
+					fields: parsed.error.flatten().fieldErrors,
+				});
+			}
+			const user = await userModel.updateProfile(req.user.address, parsed.data);
 			res.json({ success: true, data: user });
 		} catch (error) {
-			res.status(error.status || 400).json({ success: false, error: error.message });
+			const duplicate = error.code === "23505" || /duplicate|unique.*username/i.test(error.message);
+			res.status(duplicate ? 409 : (error.status || 400)).json({ success: false, error: error.message });
 		}
 	}
 
@@ -263,3 +291,5 @@ class AuthController {
 
 const authController = new AuthController();
 module.exports = authController;
+module.exports.updateProfileSchema = updateProfileSchema;
+module.exports.sanitizeBio = sanitizeBio;

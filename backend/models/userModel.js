@@ -313,7 +313,7 @@ class UserModel {
 
 		for (const field of ALLOWED_FIELDS) {
 			if (updates[field] !== undefined) {
-				sanitized[field] = String(updates[field]).slice(0, 280);
+				sanitized[field] = updates[field] === null ? null : String(updates[field]);
 			}
 		}
 
