@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -12,6 +15,39 @@ permissions:
   id-token: write
 
 jobs:
+  generate-sbom:
+    name: Generate CycloneDX SBOMs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version-file: '.nvmrc' }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Generate Node SBOMs
+        run: |
+          npx --yes @cyclonedx/cyclonedx-npm@latest --spec-version 1.5 --output-file sbom-backend.cdx.json backend/package.json
+          npx --yes @cyclonedx/cyclonedx-npm@latest --spec-version 1.5 --output-file sbom-frontend.cdx.json frontend/package.json
+      - name: Generate contract SBOM
+        working-directory: contracts/soroban
+        run: |
+          cargo install cargo-cyclonedx --locked
+          cargo cyclonedx --format json --override-filename sbom-contracts.cdx.json
+          mv sbom-contracts.cdx.json ../../sbom-contracts.cdx.json
+      - name: Validate and checksum
+        run: |
+          npx --yes @cyclonedx/cyclonedx-cli validate --input-file sbom-backend.cdx.json
+          npx --yes @cyclonedx/cyclonedx-cli validate --input-file sbom-frontend.cdx.json
+          npx --yes @cyclonedx/cyclonedx-cli validate --input-file sbom-contracts.cdx.json
+          sha256sum sbom-*.cdx.json > sbom-SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-sboms
+          path: sbom-*
+      - name: Attach to tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: gh release upload "${GITHUB_REF_NAME}" sbom-*.cdx.json sbom-SHA256SUMS.txt --clobber
+
   release:
     name: Semantic Release
     runs-on: ubuntu-latest

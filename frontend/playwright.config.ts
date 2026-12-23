@@ -8,7 +8,7 @@ export default defineConfig({
   reporter: [["list"], ["html", { open: "never" }]],
   use: {
 		baseURL: process.env.PLAYWRIGHT_BASE_URL || "http://127.0.0.1:3090",
-    trace: "retain-on-failure",
+    trace: "on-first-retry",
     screenshot: "only-on-failure",
     permissions: ["clipboard-read", "clipboard-write"],
   },
@@ -21,7 +21,7 @@ export default defineConfig({
   webServer: {
 		command: "npm run dev -- --host 127.0.0.1 --port 3090 --strictPort",
 		url: "http://127.0.0.1:3090",
-    reuseExistingServer: !process.env.CI,
+    reuseExistingServer: Boolean(process.env.CI_FULLSTACK) || !process.env.CI,
     timeout: 120_000,
   },
 });
