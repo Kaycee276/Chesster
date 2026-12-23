@@ -1,8 +1,12 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
 	EngineController,
 	configureEngine,
 	applyEngineOptions,
+	resolveHashCapMb,
+	DEFAULT_IDLE_TIMEOUT_MS,
+	DEFAULT_SEARCH_TIMEOUT_MS,
+	type UciEngine,
 	type EngineResponse,
 } from "../src/workers/engineController";
 
@@ -250,5 +254,231 @@ describe("EngineController", () => {
 			"setoption name Threads value 4",
 			"setoption name Hash value 64",
 		]);
+	});
+});
+
+describe("EngineController lifecycle: idle termination, watchdog, Hash cap", () => {
+	interface FakeEngine extends UciEngine {
+		commands: string[];
+		terminated: boolean;
+	}
+
+	let engines: FakeEngine[];
+	let emitted: EngineResponse[];
+	let controller: EngineController;
+	let created: EngineController[];
+
+	function makeEngine(): FakeEngine {
+		const engine: FakeEngine = {
+			commands: [],
+			terminated: false,
+			postMessage(cmd) {
+				engine.commands.push(cmd);
+			},
+			terminate() {
+				engine.terminated = true;
+			},
+		};
+		engines.push(engine);
+		return engine;
+	}
+
+	const current = () => engines[engines.length - 1];
+
+	function handshake() {
+		controller.handleEngineOutput("uciok");
+		controller.handleEngineOutput("readyok");
+	}
+
+	function make(options: Partial<ConstructorParameters<typeof EngineController>[2]> = {}) {
+		controller = new EngineController(makeEngine(), (m) => emitted.push(m), {
+			spawnEngine: makeEngine,
+			...options,
+		});
+		created.push(controller);
+		controller.start();
+		handshake();
+	}
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		engines = [];
+		emitted = [];
+		created = [];
+	});
+
+	afterEach(() => {
+		created.forEach((c) => c.dispose());
+		vi.useRealTimers();
+	});
+
+	it("exposes sensible defaults", () => {
+		expect(DEFAULT_IDLE_TIMEOUT_MS).toBe(120_000);
+		expect(DEFAULT_SEARCH_TIMEOUT_MS).toBeGreaterThan(0);
+	});
+
+	it("terminates the worker after the idle timeout", () => {
+		make();
+		expect(engines).toHaveLength(1);
+
+		vi.advanceTimersByTime(DEFAULT_IDLE_TIMEOUT_MS - 1);
+		expect(engines[0].terminated).toBe(false);
+
+		vi.advanceTimersByTime(1);
+		expect(engines[0].terminated).toBe(true);
+		expect(controller.isSuspended).toBe(true);
+	});
+
+	it("honours a custom idleTimeoutMs", () => {
+		make({ idleTimeoutMs: 5_000 });
+		vi.advanceTimersByTime(5_000);
+		expect(engines[0].terminated).toBe(true);
+	});
+
+	it("does not terminate while a search is running and restarts the idle clock afterwards", () => {
+		make({ idleTimeoutMs: 1_000, searchTimeoutMs: 0 });
+		controller.handleRequest({ type: "evaluate", fen: START });
+
+		vi.advanceTimersByTime(10_000);
+		expect(engines[0].terminated).toBe(false);
+
+		controller.handleEngineOutput("bestmove e2e4");
+		vi.advanceTimersByTime(999);
+		expect(engines[0].terminated).toBe(false);
+		vi.advanceTimersByTime(1);
+		expect(engines[0].terminated).toBe(true);
+	});
+
+	it("resets the idle clock on every request", () => {
+		make({ idleTimeoutMs: 1_000, searchTimeoutMs: 0 });
+		vi.advanceTimersByTime(900);
+		controller.handleRequest({ type: "stop" });
+		vi.advanceTimersByTime(900);
+		expect(engines[0].terminated).toBe(false);
+		vi.advanceTimersByTime(100);
+		expect(engines[0].terminated).toBe(true);
+	});
+
+	it("respawns transparently on the next evaluate and replays stored options", () => {
+		make({ idleTimeoutMs: 1_000 });
+		controller.handleRequest({ type: "setThreads", threads: 2 });
+		controller.handleRequest({ type: "setHash", hashSizeMb: 32 });
+		controller.handleRequest({ type: "setMultiPv", lines: 3 });
+		vi.advanceTimersByTime(1_000);
+		expect(controller.isSuspended).toBe(true);
+
+		controller.handleRequest({ type: "evaluate", fen: AFTER_E4 });
+		expect(engines).toHaveLength(2);
+		expect(controller.isSuspended).toBe(false);
+		expect(current().commands).toEqual(["uci"]);
+
+		handshake();
+		expect(current().commands).toEqual([
+			"uci",
+			"setoption name Threads value 2",
+			"setoption name Hash value 32",
+			"setoption name MultiPV value 3",
+			"isready",
+			`position fen ${AFTER_E4}`,
+			"go depth 12",
+		]);
+		expect(emitted.filter((m) => m.type === "ready")).toHaveLength(2);
+	});
+
+	it("does not respawn for a stop request or when no engine was requested", () => {
+		make({ idleTimeoutMs: 1_000 });
+		vi.advanceTimersByTime(1_000);
+		controller.handleRequest({ type: "stop" });
+		controller.handleRequest({ type: "setThreads", threads: 3 });
+		expect(engines).toHaveLength(1);
+		expect(controller.isSuspended).toBe(true);
+	});
+
+	it("never terminates when no spawnEngine factory is supplied", () => {
+		const engine = makeEngine();
+		controller = new EngineController(engine, (m) => emitted.push(m));
+		controller.start();
+		handshake();
+		vi.advanceTimersByTime(DEFAULT_IDLE_TIMEOUT_MS * 5);
+		expect(engine.terminated).toBe(false);
+	});
+
+	it("restarts the worker and reports an error when a search hangs", () => {
+		make({ searchTimeoutMs: 2_000, idleTimeoutMs: 0 });
+		controller.handleRequest({ type: "evaluate", fen: START });
+		vi.advanceTimersByTime(1_999);
+		expect(engines[0].terminated).toBe(false);
+
+		vi.advanceTimersByTime(1);
+		expect(engines[0].terminated).toBe(true);
+		expect(emitted.some((m) => m.type === "error")).toBe(true);
+		expect(engines).toHaveLength(2);
+		expect(current().commands).toEqual(["uci"]);
+
+		// The replacement engine serves the next request normally.
+		handshake();
+		controller.handleRequest({ type: "evaluate", fen: AFTER_E4 });
+		expect(current().commands.at(-1)).toBe("go depth 12");
+	});
+
+	it("restarts when the engine never acknowledges a stop", () => {
+		make({ searchTimeoutMs: 2_000, idleTimeoutMs: 0 });
+		controller.handleRequest({ type: "evaluate", fen: START });
+		vi.advanceTimersByTime(1_000);
+		controller.handleRequest({ type: "evaluate", fen: AFTER_E4 });
+		expect(engines[0].commands).toContain("stop");
+
+		vi.advanceTimersByTime(1_000);
+		expect(engines[0].terminated).toBe(true);
+		expect(engines).toHaveLength(2);
+	});
+
+	it("cancels the watchdog when the search finishes in time", () => {
+		make({ searchTimeoutMs: 2_000, idleTimeoutMs: 0 });
+		controller.handleRequest({ type: "evaluate", fen: START });
+		controller.handleEngineOutput("bestmove e2e4");
+		vi.advanceTimersByTime(10_000);
+		expect(engines[0].terminated).toBe(false);
+		expect(emitted.some((m) => m.type === "error")).toBe(false);
+	});
+
+	it("caps the Hash option at the configured ceiling", () => {
+		make({ maxHashMb: 16, idleTimeoutMs: 0 });
+		expect(engines[0].commands).toContain("setoption name Hash value 16");
+
+		controller.handleRequest({ type: "setHash", hashSizeMb: 64 });
+		expect(engines[0].commands.at(-1)).toBe("setoption name Hash value 16");
+		expect(controller.getSettings().hashSizeMb).toBe(16);
+	});
+
+	it("allows larger Hash sizes up to the desktop ceiling", () => {
+		make({ maxHashMb: 64, idleTimeoutMs: 0 });
+		controller.handleRequest({ type: "setHash", hashSizeMb: 64 });
+		expect(controller.getSettings().hashSizeMb).toBe(64);
+	});
+
+	describe("resolveHashCapMb", () => {
+		const desktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
+		const nav = (o: Record<string, unknown>) => o as unknown as Navigator;
+
+		it("uses 16 MB on low-memory devices", () => {
+			expect(resolveHashCapMb(nav({ deviceMemory: 4, userAgent: desktopUa }))).toBe(16);
+			expect(resolveHashCapMb(nav({ deviceMemory: 2, userAgent: desktopUa }))).toBe(16);
+		});
+
+		it("treats unknown device memory as 4 GB", () => {
+			expect(resolveHashCapMb(nav({ userAgent: desktopUa }))).toBe(16);
+		});
+
+		it("uses 16 MB on mobile regardless of memory", () => {
+			expect(
+				resolveHashCapMb(nav({ deviceMemory: 8, userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)" })),
+			).toBe(16);
+			expect(resolveHashCapMb(nav({ deviceMemory: 8, userAgent: desktopUa, userAgentData: { mobile: true } }))).toBe(16);
+		});
+
+		it("uses 64 MB on desktop with more than 4 GB", () => {
+			expect(resolveHashCapMb(nav({ deviceMemory: 8, userAgent: desktopUa }))).toBe(64);
+		});
 	});
 });

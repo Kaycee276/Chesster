@@ -4,6 +4,11 @@ const { S3Client, PutObjectCommand } = require("@aws-sdk/client-s3");
 const supabase = require("../config/supabase");
 
 const ARCHIVE_BATCH_SIZE = 5000;
+const DEFAULT_PARTITION_MONTHS_AHEAD = 2;
+const MAX_PARTITION_MONTHS_AHEAD = 24;
+const DEFAULT_PARTITION_RETENTION_MONTHS = 6;
+const MAX_PARTITION_RETENTION_MONTHS = 1200;
+const YEAR_MONTH_PATTERN = /^([1-9]\d{3})_(0[1-9]|1[0-2])$/;
 
 const { prepareMoveArchive, restoreArchivedMoves } = require("./moveArchive");
 
@@ -13,6 +18,57 @@ const MOVE_ARCHIVE_ELIGIBILITY = `g.status IN ('finished', 'completed')
   AND NOT COALESCE(g.cheat_flagged, false)
   AND NOT EXISTS (SELECT 1 FROM public.player_flags f WHERE f.game_id = g.id AND f.status = 'pending')
   AND EXISTS (SELECT 1 FROM public.moves m WHERE m.game_id = g.id)`;
+
+function assertValidDate(date, message) {
+  if (!(date instanceof Date) || Number.isNaN(date.valueOf())) throw new Error(message);
+}
+
+/** First instant of the UTC month `offset` months away from `date`. */
+function utcMonthStart(date, offset = 0) {
+  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + offset, 1));
+}
+
+function movePartitionName(monthStart) {
+  return `moves_${monthStart.getUTCFullYear()}_${String(monthStart.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+/** Partition names expected for the current month and `monthsAhead` months after it. */
+function upcomingMovePartitionNames(referenceDate, monthsAhead = DEFAULT_PARTITION_MONTHS_AHEAD) {
+  assertValidDate(referenceDate, "A valid partition reference date is required");
+  if (!Number.isInteger(monthsAhead) || monthsAhead < 0 || monthsAhead > MAX_PARTITION_MONTHS_AHEAD) {
+    throw new Error(`monthsAhead must be an integer from 0 to ${MAX_PARTITION_MONTHS_AHEAD}`);
+  }
+  return Array.from({ length: monthsAhead + 1 }, (_, offset) =>
+    movePartitionName(utcMonthStart(referenceDate, offset)));
+}
+
+/**
+ * IDs of games whose rows in a partition are not fully preserved. `is_archived`
+ * alone is only a retention mark set while moves are still live, so every row
+ * must also be present in the game's stored move archive.
+ */
+async function findUnarchivedPartitionGames(client, partition) {
+  const { rows: groups } = await client.query(
+    `SELECT game_id, array_agg(id::text) AS move_ids FROM public."${partition}" GROUP BY game_id`,
+  );
+  if (!groups.length) return [];
+  const { rows: games } = await client.query(
+    "SELECT * FROM public.games WHERE id = ANY($1::uuid[])",
+    [groups.map((group) => group.game_id).filter(Boolean)],
+  );
+  const gamesById = new Map(games.map((game) => [game.id, game]));
+
+  return groups.filter(({ game_id: gameId, move_ids: moveIds }) => {
+    const game = gamesById.get(gameId);
+    if (!game || game.is_archived !== true || !game.moves_archived_at) return true;
+    try {
+      const archivedIds = new Set(restoreArchivedMoves(game, []).map((move) => move.id));
+      return !moveIds.every((id) => archivedIds.has(id));
+    } catch (_) {
+      return true; // A corrupt archive is not a verified copy.
+    }
+  }).map((group) => group.game_id);
+}
 
 function gzipJson(value) {
   return new Promise((resolve, reject) => {
@@ -124,11 +180,22 @@ class ArchivalService {
 
   /** Provision current + two upcoming UTC months, including December rollover. */
   async ensureMonthlyPartitionsExist(referenceDate = this.now()) {
-    if (!(referenceDate instanceof Date) || Number.isNaN(referenceDate.valueOf())) {
-      throw new Error("A valid partition reference date is required");
-    }
+    const { success, partitions } = await this.ensureUpcomingMovePartitions(
+      DEFAULT_PARTITION_MONTHS_AHEAD,
+      referenceDate,
+    );
+    return { success, partitions };
+  }
+
+  /**
+   * Provision the current UTC month and `monthsAhead` months after it.
+   * Rows already caught by moves_default are relocated before attaching,
+   * which `CREATE TABLE ... PARTITION OF` alone would reject.
+   */
+  async ensureUpcomingMovePartitions(monthsAhead = DEFAULT_PARTITION_MONTHS_AHEAD, referenceDate = this.now()) {
+    const partitions = upcomingMovePartitionNames(referenceDate, monthsAhead);
+    const created = [];
     const client = await this.db.getPool().connect();
-    const partitions = [];
     try {
       await client.query("BEGIN");
       // Serialize maintenance across backend instances on one transaction lock.
@@ -138,10 +205,9 @@ class ArchivalService {
       );
       if (!rows.length) throw new Error("Apply moves partition migration 031 before provisioning partitions");
 
-      for (let offset = 0; offset <= 2; offset += 1) {
-        const start = new Date(Date.UTC(referenceDate.getUTCFullYear(), referenceDate.getUTCMonth() + offset, 1));
-        const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1));
-        const name = `moves_${start.getUTCFullYear()}_${String(start.getUTCMonth() + 1).padStart(2, "0")}`;
+      for (const [offset, name] of partitions.entries()) {
+        const start = utcMonthStart(referenceDate, offset);
+        const end = utcMonthStart(referenceDate, offset + 1);
         const existing = await client.query(
           "SELECT 1 FROM pg_inherits WHERE inhparent = 'public.moves'::regclass AND inhrelid = to_regclass($1)",
           [`public.${name}`],
@@ -161,11 +227,85 @@ class ArchivalService {
             `ALTER TABLE public.moves ATTACH PARTITION public."${name}"
              FOR VALUES FROM ('${start.toISOString()}') TO ('${end.toISOString()}')`,
           );
+          created.push(name);
         }
-        partitions.push(name);
       }
       await client.query("COMMIT");
-      return { success: true, partitions };
+      return { success: true, partitions, created };
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Attached `moves_YYYY_MM` partitions older than the retention window, as `YYYY_MM`. */
+  async listExpiredMovePartitions({ retentionMonths = DEFAULT_PARTITION_RETENTION_MONTHS, referenceDate = this.now() } = {}) {
+    const cutoff = this.partitionRetentionCutoff(retentionMonths, referenceDate);
+    const { rows } = await this.db.getPool().query(
+      `SELECT c.relname AS name FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+       WHERE i.inhparent = 'public.moves'::regclass ORDER BY c.relname`,
+    );
+    const oldestRetained = movePartitionName(cutoff);
+    return rows
+      .map((row) => row.name)
+      .filter((name) => YEAR_MONTH_PATTERN.test(name.slice("moves_".length)) && name < oldestRetained)
+      .map((name) => name.slice("moves_".length));
+  }
+
+  partitionRetentionCutoff(retentionMonths, referenceDate) {
+    assertValidDate(referenceDate, "A valid partition reference date is required");
+    if (!Number.isInteger(retentionMonths) || retentionMonths < 1 || retentionMonths > MAX_PARTITION_RETENTION_MONTHS) {
+      throw new Error(`retentionMonths must be an integer from 1 to ${MAX_PARTITION_RETENTION_MONTHS}`);
+    }
+    return utcMonthStart(referenceDate, -retentionMonths);
+  }
+
+  /**
+   * Detach an expired `moves_YYYY_MM` partition once all of its rows are
+   * verified as archived. The detached table is kept, never dropped.
+   *
+   * This is a plain DETACH in one transaction: PostgreSQL rejects
+   * DETACH ... CONCURRENTLY while `moves_default` exists. A short lock_timeout
+   * makes it give up, to be retried later, instead of queueing live inserts.
+   */
+  async detachArchivedPartition(yearMonth, { retentionMonths = DEFAULT_PARTITION_RETENTION_MONTHS, referenceDate = this.now() } = {}) {
+    const match = typeof yearMonth === "string" && YEAR_MONTH_PATTERN.exec(yearMonth);
+    if (!match) throw new Error("yearMonth must be a string in YYYY_MM format");
+    const monthStart = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, 1));
+    const partition = movePartitionName(monthStart);
+    if (monthStart >= this.partitionRetentionCutoff(retentionMonths, referenceDate)) {
+      return { detached: false, partition, reason: "within_retention" };
+    }
+
+    const client = await this.db.getPool().connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL lock_timeout = '2s'");
+      await client.query("SET LOCAL statement_timeout = '15s'");
+      await client.query("SELECT pg_advisory_xact_lock(652, 1)");
+
+      let result;
+      const { rows: attached } = await client.query(
+        "SELECT 1 FROM pg_inherits WHERE inhparent = 'public.moves'::regclass AND inhrelid = to_regclass($1)",
+        [`public.${partition}`],
+      );
+      if (!attached.length) {
+        result = { detached: false, partition, reason: "not_attached" };
+      } else {
+        // Block writes to the old month only while its rows are verified.
+        await client.query(`LOCK TABLE public."${partition}" IN SHARE MODE`);
+        const unarchived = await findUnarchivedPartitionGames(client, partition);
+        if (unarchived.length) {
+          result = { detached: false, partition, reason: "unarchived_games", gameIds: unarchived };
+        } else {
+          await client.query(`ALTER TABLE public.moves DETACH PARTITION public."${partition}"`);
+          result = { detached: true, partition };
+        }
+      }
+      await client.query("COMMIT");
+      return result;
     } catch (error) {
       await client.query("ROLLBACK");
       throw error;
@@ -383,4 +523,5 @@ module.exports = new ArchivalService();
 module.exports.ArchivalService = ArchivalService;
 module.exports.SupabaseArchiveRepository = SupabaseArchiveRepository;
 module.exports.ARCHIVE_BATCH_SIZE = ARCHIVE_BATCH_SIZE;
+module.exports.upcomingMovePartitionNames = upcomingMovePartitionNames;
 module.exports.gzipJson = gzipJson;

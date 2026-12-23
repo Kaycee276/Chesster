@@ -36,6 +36,52 @@ export type EngineResponse =
 /** Minimal UCI engine surface: accepts one UCI command per call. */
 export interface UciEngine {
 	postMessage(command: string): void;
+	/** Kills the underlying worker and frees its WASM heap. */
+	terminate?(): void;
+}
+
+/** Terminate the engine after this long without any evaluation request. */
+export const DEFAULT_IDLE_TIMEOUT_MS = 120_000;
+/** Give up on a single search that has produced no `bestmove` after this long. */
+export const DEFAULT_SEARCH_TIMEOUT_MS = 60_000;
+/** Hash ceiling (MB) for low-memory and mobile devices. */
+export const LOW_MEMORY_HASH_MB = 16;
+/** Hash ceiling (MB) for desktop-class devices. */
+export const DESKTOP_HASH_MB = 64;
+
+type NavigatorWithHints = Navigator & {
+	deviceMemory?: number;
+	userAgentData?: { mobile?: boolean };
+};
+
+/**
+ * Picks the largest safe UCI `Hash` size: 16 MB on mobile browsers or devices
+ * reporting 4 GB of RAM or less (an unknown value is treated as 4 GB), and
+ * 64 MB otherwise.
+ */
+export function resolveHashCapMb(nav?: NavigatorWithHints | null): number {
+	const target = nav ?? (typeof navigator !== "undefined" ? (navigator as NavigatorWithHints) : null);
+	if (!target) return LOW_MEMORY_HASH_MB;
+	const deviceMemoryGb = target.deviceMemory ?? 4;
+	const isMobile =
+		target.userAgentData?.mobile ?? /Android|iPhone|iPad|iPod|Mobi/i.test(target.userAgent ?? "");
+	return deviceMemoryGb <= 4 || isMobile ? LOW_MEMORY_HASH_MB : DESKTOP_HASH_MB;
+}
+
+export interface EngineControllerOptions {
+	/**
+	 * Creates a fresh engine. Required for idle termination and watchdog
+	 * restarts, which tear the worker down and respawn it on demand. The
+	 * factory is responsible for routing the new engine's output to
+	 * `handleEngineOutput`.
+	 */
+	spawnEngine?: () => UciEngine;
+	/** Terminate the worker after this many idle ms; `0` disables. */
+	idleTimeoutMs?: number;
+	/** Abort a search that has not finished after this many ms; `0` disables. */
+	searchTimeoutMs?: number;
+	/** Ceiling for the UCI Hash option in MB. When set, the cap is also sent at startup. */
+	maxHashMb?: number;
 }
 
 interface Search {
@@ -66,7 +112,7 @@ export function configureEngine(depth: number, multiPv: number, worker?: UciEngi
  * are converted to White's perspective before being emitted.
  */
 export class EngineController {
-	private readonly engine: UciEngine;
+	private engine: UciEngine;
 	private readonly emit: (message: EngineResponse) => void;
 	private ready = false;
 	private current: Search | null = null;
@@ -78,15 +124,129 @@ export class EngineController {
 	private threads = 1;
 	private hashSizeMb = 16;
 	private maxDepth = 25;
+	private terminated = false;
+	private respawning = false;
+	private idleTimer: ReturnType<typeof setTimeout> | null = null;
+	private searchTimer: ReturnType<typeof setTimeout> | null = null;
+	private readonly spawnEngine?: () => UciEngine;
+	private readonly idleTimeoutMs: number;
+	private readonly searchTimeoutMs: number;
+	private readonly maxHashMb: number;
+	private readonly sendInitialHash: boolean;
 
-	constructor(engine: UciEngine, emit: (message: EngineResponse) => void) {
+	constructor(
+		engine: UciEngine,
+		emit: (message: EngineResponse) => void,
+		options: EngineControllerOptions = {},
+	) {
 		this.engine = engine;
 		this.emit = emit;
+		this.spawnEngine = options.spawnEngine;
+		this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+		this.searchTimeoutMs = options.searchTimeoutMs ?? DEFAULT_SEARCH_TIMEOUT_MS;
+		this.maxHashMb = options.maxHashMb ?? DESKTOP_HASH_MB;
+		this.sendInitialHash = options.maxHashMb !== undefined;
+		this.hashSizeMb = Math.min(this.hashSizeMb, this.maxHashMb);
 		setActiveWorker(engine);
 	}
 
 	start(): void {
-		this.engine.postMessage("uci");
+		this.send("uci");
+	}
+
+	/** Stops timers and terminates the engine; the controller is unusable afterwards. */
+	dispose(): void {
+		this.clearIdleTimer();
+		this.clearSearchTimer();
+		this.current = null;
+		this.pending = null;
+		this.terminateEngine();
+	}
+
+	/** True while the engine has been shut down and will respawn on the next request. */
+	get isSuspended(): boolean {
+		return this.terminated;
+	}
+
+	private send(command: string): void {
+		if (this.terminated) return;
+		this.engine.postMessage(command);
+	}
+
+	private clearIdleTimer(): void {
+		if (this.idleTimer !== null) {
+			clearTimeout(this.idleTimer);
+			this.idleTimer = null;
+		}
+	}
+
+	private clearSearchTimer(): void {
+		if (this.searchTimer !== null) {
+			clearTimeout(this.searchTimer);
+			this.searchTimer = null;
+		}
+	}
+
+	/** (Re)arms the idle timer when nothing is running or queued. */
+	private scheduleIdle(): void {
+		this.clearIdleTimer();
+		if (!this.spawnEngine || this.idleTimeoutMs <= 0 || this.terminated) return;
+		if (!this.ready || this.current || this.pending) return;
+		this.idleTimer = setTimeout(() => {
+			this.idleTimer = null;
+			if (this.current || this.pending) return;
+			this.terminateEngine();
+		}, this.idleTimeoutMs);
+	}
+
+	private armSearchWatchdog(): void {
+		this.clearSearchTimer();
+		if (!this.spawnEngine || this.searchTimeoutMs <= 0) return;
+		this.searchTimer = setTimeout(() => {
+			this.searchTimer = null;
+			this.handleSearchTimeout();
+		}, this.searchTimeoutMs);
+	}
+
+	private handleSearchTimeout(): void {
+		if (!this.current) return;
+		this.emit({ type: "error", message: "Engine search timed out; restarting engine" });
+		// Drop the hung search and anything queued behind it, then bring up a
+		// clean worker so later requests are served normally.
+		this.current = null;
+		this.pending = null;
+		this.latest = null;
+		this.stopping = false;
+		this.terminateEngine();
+		this.respawn();
+	}
+
+	private terminateEngine(): void {
+		this.clearIdleTimer();
+		this.clearSearchTimer();
+		if (this.terminated) return;
+		this.terminated = true;
+		this.ready = false;
+		this.current = null;
+		this.stopping = false;
+		this.latest = null;
+		try {
+			this.engine.terminate?.();
+		} catch {
+			// The worker is being discarded; a failing terminate() is not actionable.
+		}
+		setActiveWorker(null);
+	}
+
+	/** Spawns a fresh engine and replays the UCI handshake and stored options. */
+	private respawn(): void {
+		if (!this.spawnEngine || !this.terminated) return;
+		this.engine = this.spawnEngine();
+		this.terminated = false;
+		this.ready = false;
+		this.respawning = true;
+		setActiveWorker(this.engine);
+		this.send("uci");
 	}
 
 	setDepth(depth: number): void {
@@ -102,13 +262,14 @@ export class EngineController {
 	setThreads(threads: number): void {
 		const clamped = Math.max(1, Math.min(4, threads));
 		this.threads = clamped;
-		this.engine.postMessage(`setoption name Threads value ${clamped}`);
+		this.send(`setoption name Threads value ${clamped}`);
 	}
 
 	setHash(hashSizeMb: number): void {
-		const clamped = [16, 32, 64].includes(hashSizeMb) ? hashSizeMb : 16;
+		const allowed = [16, 32, 64].includes(hashSizeMb) ? hashSizeMb : 16;
+		const clamped = Math.min(allowed, this.maxHashMb);
 		this.hashSizeMb = clamped;
-		this.engine.postMessage(`setoption name Hash value ${clamped}`);
+		this.send(`setoption name Hash value ${clamped}`);
 	}
 
 	getSettings(): EngineSettings {
@@ -133,7 +294,7 @@ export class EngineController {
 
 	setMultiPv(lines: number): void {
 		this.multiPv = lines;
-		this.engine.postMessage(`setoption name MultiPV value ${lines}`);
+		this.send(`setoption name MultiPV value ${lines}`);
 		if (this.current && !this.stopping) {
 			const { fen, depth } = this.current;
 			this.pending = { fen, depth };
@@ -147,6 +308,16 @@ export class EngineController {
 	}
 
 	handleRequest(request: EngineRequest): void {
+		this.clearIdleTimer();
+		// Wake a suspended engine only for requests that need to run a search.
+		if (this.terminated && request.type !== "stop") {
+			if (request.type === "evaluate" || request.type === "configure") this.respawn();
+		}
+		this.dispatchRequest(request);
+		this.scheduleIdle();
+	}
+
+	private dispatchRequest(request: EngineRequest): void {
 		if (request.type === "evaluate") {
 			const requestedDepth = request.depth ?? this.defaultDepth;
 			const depth = Math.max(10, Math.min(this.maxDepth, requestedDepth));
@@ -186,12 +357,21 @@ export class EngineController {
 
 	private handleEngineLine(line: string): void {
 		if (line === "uciok") {
-			this.engine.postMessage("isready");
+			if (this.respawning) {
+				this.respawning = false;
+				this.send(`setoption name Threads value ${this.threads}`);
+				this.send(`setoption name Hash value ${this.hashSizeMb}`);
+				this.send(`setoption name MultiPV value ${this.multiPv}`);
+			} else if (this.sendInitialHash) {
+				this.send(`setoption name Hash value ${this.hashSizeMb}`);
+			}
+			this.send("isready");
 		} else if (line === "readyok") {
 			if (this.ready) return;
 			this.ready = true;
 			this.emit({ type: "ready" });
 			this.startPending();
+			this.scheduleIdle();
 		} else if (line.startsWith("info ")) {
 			this.handleInfo(line);
 		} else if (line.startsWith("bestmove")) {
@@ -254,6 +434,7 @@ export class EngineController {
 		this.current = null;
 		this.stopping = false;
 		this.latest = null;
+		this.clearSearchTimer();
 
 		if (finished && !wasStopped && latest) {
 			const move = line.split(/\s+/)[1];
@@ -268,12 +449,13 @@ export class EngineController {
 		}
 
 		this.startPending();
+		this.scheduleIdle();
 	}
 
 	private stopCurrent(): void {
 		if (this.stopping) return;
 		this.stopping = true;
-		this.engine.postMessage("stop");
+		this.send("stop");
 	}
 
 	private startPending(): void {
@@ -282,7 +464,8 @@ export class EngineController {
 		this.current = this.pending;
 		this.pending = null;
 		this.latest = null;
-		this.engine.postMessage(`position fen ${this.current.fen}`);
-		this.engine.postMessage(`go depth ${this.current.depth}`);
+		this.send(`position fen ${this.current.fen}`);
+		this.send(`go depth ${this.current.depth}`);
+		this.armSearchWatchdog();
 	}
 }

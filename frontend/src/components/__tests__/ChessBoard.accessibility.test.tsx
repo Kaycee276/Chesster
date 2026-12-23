@@ -21,7 +21,7 @@ describe("keyboard and screen reader board play", () => {
     useGameStore.setState({
       ...initialState, gameCode: "A11Y01", board: START_BOARD.map(row => [...row]),
       playerColor: "white", currentTurn: "white", status: "active",
-      selectedSquare: null, queuedPremove: null, viewingIndex: null,
+      selectedSquare: null, premoveQueue: [], viewingIndex: null,
       moveHistory: [], lastMove: null, inCheck: false, winner: null,
       blindfoldMode: "none", isBlindfoldMode: false, isMoveConfirmationEnabled: false,
       fetchGameState: vi.fn().mockResolvedValue(undefined),

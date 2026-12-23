@@ -256,6 +256,14 @@ class TournamentController {
 	}
 
 	/** DELETE /api/tournaments/:id/register */
+	async checkIn(req, res, next) {
+		try {
+			const wallet = req.user?.walletAddress || req.user?.wallet_address || req.user?.address;
+			const participant = await tournamentService.checkInParticipant(req.params.id, wallet);
+			return res.json({ success: true, participant });
+		} catch (error) { if (error.statusCode) return res.status(error.statusCode).json({ success: false, error: error.message }); next(error); }
+	}
+
 	async withdrawPlayer(req, res, next) {
 		try {
 			const { id } = req.validated?.params || req.params;

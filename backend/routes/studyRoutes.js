@@ -11,8 +11,10 @@ const studyWriteLimiter = createRateLimiter({
 });
 
 router.get("/", optionalAuth, studyController.listStudies);
+router.get("/search", optionalAuth, studyController.searchStudies);
 router.post("/", requireAuth, studyWriteLimiter, studyController.createStudy);
 router.get("/:id", optionalAuth, studyController.getStudy);
+router.post("/:id/clone", requireAuth, studyWriteLimiter, studyController.cloneStudy);
 router.patch("/:id", requireAuth, studyWriteLimiter, studyController.updateStudy);
 router.delete("/:id", requireAuth, studyWriteLimiter, studyController.deleteStudy);
 router.post("/:id/chapters", requireAuth, studyWriteLimiter, studyController.addChapter);

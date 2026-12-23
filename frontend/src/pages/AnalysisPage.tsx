@@ -11,12 +11,8 @@ import { useToastStore } from "../store/toastStore";
 import { api } from "../api/gameApi";
 import type { MoveRecord } from "../types/game";
 import { useMoveAccuracyAnalysis } from "../hooks/useMoveAccuracyAnalysis";
-import {
-  formatAccuracy,
-  MOVE_QUALITY_META,
-  type AccuracySummary,
-  type MoveQuality,
-} from "../utils/moveAccuracy";
+import AccuracySummaryCard from "../components/analysis/AccuracySummaryCard";
+import { resolveOpening } from "../utils/openingEco";
 import {
   calculateGameAccuracy,
   estimatePerformanceRating,
@@ -200,6 +196,10 @@ export default function AnalysisPage({ initialFen = null, initialGameCode = null
   // move by centipawn loss. Branch moves are excluded: they are exploratory.
   const accuracy = useMoveAccuracyAnalysis(moves);
   const classifiedMoves = accuracy.result?.moves;
+  const opening = useMemo(
+    () => resolveOpening(headers, moves.map((m) => m.san)),
+    [headers, moves]
+  );
 
   const classificationFor = (moveIndex: number) => classifiedMoves?.[moveIndex];
 
@@ -236,47 +236,6 @@ export default function AnalysisPage({ initialFen = null, initialGameCode = null
         bestLine={bestLine}
         isBest={classification.quality === "best"}
       />
-    );
-  };
-
-  const QUALITY_ORDER: MoveQuality[] = ["brilliant", "best", "good", "inaccuracy", "mistake", "blunder"];
-
-  const accuracyRow = (label: string, summary: AccuracySummary) => {
-    if (summary.total === 0) return null;
-    return (
-      <div className="flex-1 min-w-0 flex flex-col gap-1">
-        <div className="flex items-baseline justify-between gap-2">
-          <span className="text-[10px] font-semibold uppercase tracking-wide text-(--text-tertiary)">
-            {label}
-          </span>
-          <span className="text-base font-bold font-mono">{formatAccuracy(summary.accuracy)}%</span>
-        </div>
-        <div
-          className="h-1.5 rounded-full bg-(--bg) overflow-hidden"
-          role="meter"
-          aria-label={`${label} accuracy`}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={Math.round(summary.accuracy)}
-        >
-          <div
-            className={`h-full rounded-full ${summary.accuracy >= 80 ? "acc-meter-strong" : "acc-meter-weak"}`}
-            style={{ width: `${summary.accuracy}%` }}
-          />
-        </div>
-        <div className="flex flex-wrap gap-x-2 gap-y-0.5">
-          {QUALITY_ORDER.map((q) =>
-            summary.counts[q] > 0 ? (
-              <span key={q} className="text-[10px] text-(--text-tertiary)">
-                <span className={`acc-badge ${MOVE_QUALITY_META[q].className}`}>
-                  {MOVE_QUALITY_META[q].glyph}
-                </span>{" "}
-                {summary.counts[q]}
-              </span>
-            ) : null
-          )}
-        </div>
-      </div>
     );
   };
 
@@ -987,8 +946,18 @@ export default function AnalysisPage({ initialFen = null, initialGameCode = null
             />
           )}
 
-          {/* Accuracy summary (#313) */}
-          {moves.length > 0 && (
+          {/* Accuracy summary (#313, #897) */}
+          {moves.length > 0 && accuracy.result && (
+            <AccuracySummaryCard
+              white={accuracy.result.white}
+              black={accuracy.result.black}
+              moves={accuracy.result.moves}
+              currentIndex={currentIndex}
+              onSeek={goToMove}
+              opening={opening}
+            />
+          )}
+          {moves.length > 0 && (capsAccuracy || !accuracy.result) && (
             <div className="shrink-0 rounded-xl bg-(--bg-secondary) border border-(--border) p-2.5 flex flex-col gap-2">
               <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-(--accent-primary)">
                 <Gauge size={11} /> Accuracy
@@ -1000,13 +969,18 @@ export default function AnalysisPage({ initialFen = null, initialGameCode = null
                     {accuracy.evaluated}/{accuracy.total}
                   </span>
                 )}
+                {!accuracy.result && opening && (
+                  <span
+                    data-testid="opening-badge"
+                    title={opening.name}
+                    className="ml-auto max-w-[70%] truncate rounded-full border border-(--border) bg-(--bg) px-2 py-0.5 normal-case font-medium text-(--text-secondary)"
+                  >
+                    {opening.eco && <span className="font-mono font-bold mr-1">{opening.eco}</span>}
+                    {opening.name}
+                  </span>
+                )}
               </div>
-              {accuracy.result ? (
-                <div className="flex gap-4">
-                  {accuracyRow("White", accuracy.result.white)}
-                  {accuracyRow("Black", accuracy.result.black)}
-                </div>
-              ) : (
+              {!accuracy.result && (
                 <p className="text-[10px] text-(--text-tertiary)">
                   {accuracy.progress === "running"
                     ? "Evaluating positions with Stockfish…"

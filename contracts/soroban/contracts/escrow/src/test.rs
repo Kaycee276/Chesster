@@ -10,6 +10,21 @@ use soroban_sdk::{
 
 use proptest::{prelude::*, test_runner::Config as ProptestConfig};
 
+#[test]
+fn merkle_allowlist_proof_is_sorted_and_domain_separated() {
+    let env = Env::default();
+    let tournament = String::from_str(&env, "vip-2027");
+    let other_tournament = String::from_str(&env, "vip-2028");
+    let player_a = Address::generate(&env);
+    let player_b = Address::generate(&env);
+    let leaf_a = tournament_allowlist_leaf(&env, &tournament, &player_a);
+    let leaf_b = tournament_allowlist_leaf(&env, &tournament, &player_b);
+    let root = hash_sorted_pair(&env, &leaf_a, &leaf_b);
+    assert!(verify_merkle_proof(&env, &root, leaf_a, &vec![&env, leaf_b]));
+    let wrong_leaf = tournament_allowlist_leaf(&env, &other_tournament, &player_a);
+    assert!(!verify_merkle_proof(&env, &root, wrong_leaf, &vec![&env, leaf_b]));
+}
+
 // Keep the property test deterministic and fast in CI while still exercising
 // thousands of fee/wager combinations, including values that truncate to zero.
 proptest! {

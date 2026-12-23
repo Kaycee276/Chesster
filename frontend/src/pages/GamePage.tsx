@@ -11,6 +11,7 @@ import { useGraceCountdown } from "../hooks/useGraceCountdown";
 import { socketService, type OpponentStatusEvent } from "../api/socket";
 import { depositXLM } from "../services/stellarService";
 import WalletDropdown from "../components/WalletDropdown";
+import EscrowRecoveryModal from "../components/EscrowRecoveryModal";
 import MobileDrawer from "../components/MobileDrawer";
 
 interface GameInfo {
@@ -106,6 +107,53 @@ function OpponentDisconnectBanner() {
         onDismiss={handleDismiss}
       />
     </div>
+  );
+}
+
+/**
+ * Floating escrow entry point for wagered games (#899). Shows an "Escrow"
+ * button that opens the recovery modal where players can inspect lock state,
+ * raise a dispute or self-refund once the timeouts expire.
+ */
+function EscrowRecoveryTrigger({ gameCode }: { gameCode: string }) {
+  const { address } = useWalletStore();
+  const [wagered, setWagered] = useState(false);
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getGame(gameCode)
+      .then((json) => {
+        if (!cancelled && json?.success) setWagered(!!json.data?.wager_amount);
+      })
+      .catch(() => {
+        /* no wager info — hide the trigger */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [gameCode]);
+
+  if (!wagered) return null;
+  return (
+    <>
+      <button
+        type="button"
+        data-testid="escrow-recovery-trigger"
+        onClick={() => setOpen(true)}
+        className="fixed bottom-3 left-3 z-30 px-3 py-1.5 rounded-full text-xs font-bold bg-(--bg-secondary) border border-yellow-500/40 text-yellow-300 hover:border-yellow-400 transition-colors"
+      >
+        Escrow
+      </button>
+      {open && (
+        <EscrowRecoveryModal
+          gameCode={gameCode}
+          playerAddress={address}
+          onClose={() => setOpen(false)}
+        />
+      )}
+    </>
   );
 }
 
@@ -221,6 +269,7 @@ export default function GamePage() {
           isOpen={isShortcutsOpen}
           onClose={() => setIsShortcutsOpen(false)}
         />
+        <EscrowRecoveryTrigger gameCode={gameCode!} />
       </div>
     );
   }

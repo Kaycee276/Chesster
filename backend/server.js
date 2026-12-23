@@ -38,6 +38,7 @@ const {
   verifySocketToken,
   resolvePlayerColor,
   authorizeMove,
+  runSerializedMove,
   handleDisconnect,
   handleReconnect,
   reconcileGameState,
@@ -170,6 +171,9 @@ app.use(
   }),
   webhookRoutes
 );
+// Escrow requests must be JSON and at most 64kb (Issue #911). This has to precede
+// the global parser below, which would otherwise apply its own larger limit.
+app.use("/api/escrow", ...escrowRoutes.requestGuards);
 app.use(express.json());
 app.use(fetchMetadataPolicy);
 app.use(csrfProtection);
@@ -534,37 +538,55 @@ io.on("connection", (socket) => {
       return;
     }
 
-    try {
-      const game = await gameModel.getGame(gameCode);
-      const gate = authorizeMove(game, boundColor);
-      if (!gate.ok) {
-        socket.emit("move-rejected", { gameCode, reason: gate.code, message: gate.message });
-        return;
-      }
+    // One move per game at a time, so a duplicate sees the turn already taken.
+    await runSerializedMove(gameCode, async () => {
+      try {
+        const game = await gameModel.getGame(gameCode);
+        const gate = authorizeMove(game, boundColor);
+        if (!gate.ok) {
+          socket.emit("move-rejected", { gameCode, reason: gate.code, message: gate.message });
+          return;
+        }
 
-      // Burst / forged-premove gate (#583), after auth so spectators and
-      // out-of-turn senders never reach (or pollute) the timing telemetry.
-      const timing = checkMoveTiming(gameCode, boundColor, { isPremove: premove === true });
-      if (!timing.ok) {
-        antiCheatService.logMoveBurst({
-          gameCode,
-          walletAddress: socket.data.address,
-          ip: socket.handshake?.address,
-          deltaMs: timing.deltaMs,
-          reason: timing.code,
-        });
-        socket.emit("move-rejected", {
-          gameCode,
-          reason: timing.code,
-          message: "Move submitted too quickly",
-        });
-        return;
-      }
+        // Burst / forged-premove gate (#583), after auth so spectators and
+        // out-of-turn senders never reach (or pollute) the timing telemetry.
+        const timing = checkMoveTiming(gameCode, boundColor, { isPremove: premove === true });
+        if (!timing.ok) {
+          antiCheatService.logMoveBurst({
+            gameCode,
+            walletAddress: socket.data.address,
+            ip: socket.handshake?.address,
+            deltaMs: timing.deltaMs,
+            reason: timing.code,
+          });
+          socket.emit("move-rejected", {
+            gameCode,
+            reason: timing.code,
+            message: "Move submitted too quickly",
+          });
+          return;
+        }
 
       const moverColor = game.current_turn;
+      const pendingDrawOffer = game.draw_offer || null;
       // A manual move supersedes any premove this player still had queued.
       await cancelPremove(premoveDeps, gameCode, moverColor);
       const updated = await gameModel.makeMove(gameCode, from, to, promotion);
+      if (pendingDrawOffer && pendingDrawOffer !== moverColor) {
+        gameController.clearDrawOfferTimer?.(gameCode);
+        await gameModel.clearActiveDrawOffer?.(gameCode);
+        io.to(gameCode).emit("game:draw_declined", {
+          gameCode,
+          offeredBy: pendingDrawOffer,
+          declinedBy: moverColor,
+          reason: "implicit_move",
+          ply: Number(updated?.move_count ?? (Number(game.move_count ?? 0) + 1)),
+        });
+      }
+      if (updated.status !== "active") {
+        gameController.clearDrawOfferTimer?.(gameCode);
+        await gameModel.clearDrawOfferState?.(gameCode);
+      }
       metricsRoutes.observeMoveLatency(moveStartedAt);
       await commitMoveAndRunPremoves(gameCode, moverColor, updated);
     } catch (err) {

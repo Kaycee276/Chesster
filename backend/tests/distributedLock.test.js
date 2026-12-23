@@ -500,3 +500,122 @@ describe("Distributed Lock", () => {
     });
   });
 });
+
+describe("Atomic matchmaking claim (Issue #904)", () => {
+  const {
+    claimMatchPairAtomic,
+    claimMatchPairScript,
+  } = require("../utils/distributedLock");
+  const FakeRedisStreams = require("./fixtures/fakeRedisStreams");
+
+  const STREAM = "stream:test";
+  const GROUP = "group:test";
+  const LOCKS = ["lock:wallet:A", "lock:wallet:B"];
+
+  async function setup() {
+    const redis = new FakeRedisStreams();
+    await redis.xgroup("CREATE", STREAM, GROUP, "0", "MKSTREAM");
+    const ids = [
+      await redis.xadd(STREAM, "*", "wallet", "A"),
+      await redis.xadd(STREAM, "*", "wallet", "B"),
+    ];
+    await redis.xreadgroup("GROUP", GROUP, "w1", "STREAMS", STREAM, ">");
+    const claim = () =>
+      claimMatchPairAtomic(redis, {
+        lockKeys: LOCKS,
+        streamKey: STREAM,
+        group: GROUP,
+        ids,
+        token: "w1",
+        ttlMs: 5000,
+      });
+    return { redis, ids, claim };
+  }
+
+  describe("Lua path", () => {
+    const params = {
+      lockKeys: LOCKS,
+      streamKey: STREAM,
+      group: GROUP,
+      ids: ["1-1", "1-2"],
+      token: "w1",
+      ttlMs: 5000,
+    };
+
+    it("sends one EVAL with three keys and no separate commands", async () => {
+      const redis = { eval: jest.fn().mockResolvedValue(1), set: jest.fn(), xack: jest.fn() };
+
+      await expect(claimMatchPairAtomic(redis, params)).resolves.toEqual({ claimed: true, acked: 2 });
+
+      expect(redis.eval).toHaveBeenCalledTimes(1);
+      expect(redis.eval).toHaveBeenCalledWith(
+        claimMatchPairScript, 3, ...LOCKS, STREAM, "w1", 5000, GROUP, "1-1", "1-2"
+      );
+      expect(redis.set).not.toHaveBeenCalled();
+      expect(redis.xack).not.toHaveBeenCalled();
+    });
+
+    it("reports a rejected claim", async () => {
+      const redis = { eval: jest.fn().mockResolvedValue(0) };
+      await expect(claimMatchPairAtomic(redis, params)).resolves.toEqual({ claimed: false, acked: 0 });
+    });
+
+    it("propagates script errors", async () => {
+      const redis = { eval: jest.fn().mockRejectedValue(new Error("NOGROUP")) };
+      await expect(claimMatchPairAtomic(redis, params)).rejects.toThrow("NOGROUP");
+    });
+
+    it("checks tickets before writing, rolls back the first lock, then acknowledges", () => {
+      const at = (text) => claimMatchPairScript.indexOf(text);
+      expect(at("'XPENDING'")).toBeGreaterThan(-1);
+      expect(at("'XPENDING'")).toBeLessThan(at("'SET', KEYS[1]"));
+      expect(at("'SET', KEYS[1]")).toBeLessThan(at("'SET', KEYS[2]"));
+      expect(at("'SET', KEYS[2]")).toBeLessThan(at("'DEL', KEYS[1]"));
+      expect(at("'DEL', KEYS[1]")).toBeLessThan(at("'XACK'"));
+    });
+  });
+
+  describe("fallback for clients without EVAL", () => {
+    it("claims both wallets and acknowledges both tickets", async () => {
+      const { redis, claim } = await setup();
+
+      await expect(claim()).resolves.toEqual({ claimed: true, acked: 2 });
+
+      expect(await redis.get(LOCKS[0])).toBe("w1");
+      expect(await redis.get(LOCKS[1])).toBe("w1");
+      expect(redis.pendingIds(STREAM, GROUP)).toEqual([]);
+    });
+
+    it("rolls back the first lock when the second wallet is already claimed", async () => {
+      const { redis, ids, claim } = await setup();
+      await redis.set(LOCKS[1], "other", "PX", 5000, "NX");
+
+      await expect(claim()).resolves.toEqual({ claimed: false, acked: 0 });
+
+      expect(await redis.get(LOCKS[0])).toBeNull();
+      expect(await redis.get(LOCKS[1])).toBe("other");
+      expect(redis.pendingIds(STREAM, GROUP)).toEqual(ids);
+    });
+
+    it("leaves another owner's first lock untouched", async () => {
+      const { redis, claim } = await setup();
+      await redis.set(LOCKS[0], "other", "PX", 5000, "NX");
+
+      await expect(claim()).resolves.toEqual({ claimed: false, acked: 0 });
+
+      expect(await redis.get(LOCKS[0])).toBe("other");
+      expect(await redis.get(LOCKS[1])).toBeNull();
+    });
+
+    it("holds no claim when a ticket is no longer pending", async () => {
+      const { redis, ids, claim } = await setup();
+      await redis.xack(STREAM, GROUP, ids[1]);
+
+      await expect(claim()).resolves.toEqual({ claimed: false, acked: 0 });
+
+      expect(await redis.get(LOCKS[0])).toBeNull();
+      expect(await redis.get(LOCKS[1])).toBeNull();
+      expect(redis.pendingIds(STREAM, GROUP)).toEqual([ids[0]]);
+    });
+  });
+});

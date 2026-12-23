@@ -24,6 +24,12 @@ const AUDIT_FORMATS = new Set(["json", "csv"]);
 // live clock is always computed fresh by timerService and is never cached.
 const GAME_STATE_SNAPSHOT_TTL_MS = 500;
 
+// Draw-by-agreement lifecycle guards (Issue #955).
+const MIN_PLY_FOR_DRAW_OFFER = 4;
+const DRAW_OFFER_COOLDOWN_PLIES = 6;
+const DRAW_OFFER_TTL_MS = gameModel.DRAW_OFFER_TTL_MS || 30 * 1000;
+const VALID_PLAYER_COLORS = new Set(["white", "black"]);
+
 class GameController {
 	constructor() {
 		for (const key of Object.getOwnPropertyNames(Object.getPrototypeOf(this))) {
@@ -33,6 +39,130 @@ class GameController {
 		}
 		// gameCode -> { snapshot: { game, moves }, expiresAt }
 		this._gameStateSnapshotCache = new Map();
+		// gameCode -> Timeout handle for 30s auto-expiration of pending draw offers
+		this._drawOfferTimers = new Map();
+	}
+
+	/** Cancel any pending auto-expiration timer for a game's draw offer. */
+	clearDrawOfferTimer(gameCode) {
+		const existingTimer = this._drawOfferTimers.get(gameCode);
+		if (existingTimer) {
+			clearTimeout(existingTimer);
+			this._drawOfferTimers.delete(gameCode);
+		}
+	}
+
+	/** Cancel all pending draw-offer expiration timers (used for clean shutdown / tests). */
+	clearAllDrawOfferTimers() {
+		for (const timer of this._drawOfferTimers.values()) {
+			clearTimeout(timer);
+		}
+		this._drawOfferTimers.clear();
+	}
+
+	/**
+	 * Validate whether `playerColor` may currently submit a draw offer in `game` (Issue #955).
+	 * Enforces: valid color, active game, minimum ply >= 4 (after move 2),
+	 * 6-ply per-player cooldown, and no duplicate/conflicting active offer.
+	 *
+	 * @param {object|null} game
+	 * @param {string} playerColor
+	 * @param {number|null} lastOfferPly
+	 * @param {{ offerExpired?: boolean }} [options]
+	 * @returns {{ ok: true, playerColor: "white"|"black", currentPly: number } | { ok: false, status: number, error: string, remainingPlies?: number }}
+	 */
+	validateDrawOffer(game, playerColor, lastOfferPly = null, { offerExpired = false } = {}) {
+		const normalizedColor = typeof playerColor === "string" ? playerColor.trim().toLowerCase() : "";
+		if (!VALID_PLAYER_COLORS.has(normalizedColor)) {
+			return { ok: false, status: 400, error: "Invalid player color" };
+		}
+		if (!game) {
+			return { ok: false, status: 404, error: "Game not found" };
+		}
+		if (game.status !== "active") {
+			return { ok: false, status: 400, error: "Game is not active" };
+		}
+
+		const parsedPly = Number(game.move_count ?? 0);
+		const currentPly = Number.isFinite(parsedPly) ? Math.max(0, Math.floor(parsedPly)) : 0;
+
+		if (currentPly < MIN_PLY_FOR_DRAW_OFFER) {
+			return {
+				ok: false,
+				status: 400,
+				error: "Draw offers are allowed after move 2",
+			};
+		}
+
+		if (
+			lastOfferPly !== null &&
+			lastOfferPly !== undefined &&
+			Number.isFinite(Number(lastOfferPly)) &&
+			currentPly - Number(lastOfferPly) < DRAW_OFFER_COOLDOWN_PLIES
+		) {
+			const elapsed = Math.max(0, currentPly - Number(lastOfferPly));
+			return {
+				ok: false,
+				status: 429,
+				error: "Please wait before offering another draw",
+				remainingPlies: DRAW_OFFER_COOLDOWN_PLIES - elapsed,
+			};
+		}
+
+		if (game.draw_offer && !offerExpired) {
+			if (game.draw_offer === normalizedColor) {
+				return {
+					ok: false,
+					status: 429,
+					error: "Please wait before offering another draw",
+				};
+			}
+			return {
+				ok: false,
+				status: 409,
+				error: "A draw offer from your opponent is already pending",
+			};
+		}
+
+		return { ok: true, playerColor: normalizedColor, currentPly };
+	}
+
+	/**
+	 * Schedule automatic expiration of an unanswered draw offer after 30 seconds.
+	 * Uses `.unref()` so timers never prevent clean process or test shutdown.
+	 */
+	_scheduleDrawOfferExpiration(gameCode, offeredBy, io) {
+		this.clearDrawOfferTimer(gameCode);
+		const timer = setTimeout(async () => {
+			this._drawOfferTimers.delete(gameCode);
+			try {
+				const currentGame = await gameModel.getGame(gameCode);
+				if (!currentGame || currentGame.status !== "active" || currentGame.draw_offer !== offeredBy) {
+					return;
+				}
+				const clearedGame = typeof gameModel.clearDrawOffer === "function"
+					? await gameModel.clearDrawOffer(gameCode)
+					: { ...currentGame, draw_offer: null };
+				this.invalidateGameStateSnapshot(gameCode);
+				if (io && typeof io.to === "function") {
+					io.to(gameCode).emit("game:draw_declined", {
+						gameCode,
+						offeredBy,
+						declinedBy: null,
+						reason: "expired",
+						ply: Number(currentGame.move_count ?? 0),
+					});
+					io.to(gameCode).emit("game-update", clearedGame);
+				}
+			} catch (error) {
+				console.warn(`[GameController] Failed to expire draw offer for ${gameCode}:`, error.message);
+			}
+		}, DRAW_OFFER_TTL_MS);
+
+		if (typeof timer.unref === "function") {
+			timer.unref();
+		}
+		this._drawOfferTimers.set(gameCode, timer);
 	}
 
 	/**
@@ -272,13 +402,40 @@ class GameController {
 			const { gameCode } = req.params;
 			const { from, to, promotion } = req.body;
 
-			const moverColor = (await gameModel.getGame(gameCode)).current_turn;
+			const previousGame = await gameModel.getGame(gameCode);
+			if (!previousGame) {
+				return res.status(404).json({ success: false, error: "Game not found" });
+			}
+			const moverColor = previousGame.current_turn;
+			const pendingDrawOffer = previousGame.draw_offer || null;
 			const game = await gameModel.makeMove(gameCode, from, to, promotion);
+			this.invalidateGameStateSnapshot(gameCode);
+
+			const io = req.app?.get?.("io");
+			if (pendingDrawOffer && pendingDrawOffer !== moverColor) {
+				this.clearDrawOfferTimer(gameCode);
+				if (typeof gameModel.clearActiveDrawOffer === "function") {
+					await gameModel.clearActiveDrawOffer(gameCode);
+				}
+				if (io && typeof io.to === "function") {
+					io.to(gameCode).emit("game:draw_declined", {
+						gameCode,
+						offeredBy: pendingDrawOffer,
+						declinedBy: moverColor,
+						reason: "implicit_move",
+						ply: Number(game?.move_count ?? (Number(previousGame.move_count ?? 0) + 1)),
+					});
+				}
+			}
 
 			let clock = null;
 			if (game.status === "active") {
 				clock = timerService.applyMove(gameCode, moverColor);
 			} else {
+				this.clearDrawOfferTimer(gameCode);
+				if (typeof gameModel.clearDrawOfferState === "function") {
+					await gameModel.clearDrawOfferState(gameCode);
+				}
 				timerService.clearTimer(gameCode);
 				timerService.clearClock(gameCode);
 				this.publishGameEnded(game);
@@ -298,8 +455,9 @@ class GameController {
 				}
 			}
 
-			const io = req.app.get("io");
-			io.to(gameCode).emit("game-update", { ...game, clock });
+			if (io && typeof io.to === "function") {
+				io.to(gameCode).emit("game-update", { ...game, clock });
+			}
 
 			res.json({ success: true, data: { ...game, clock } });
 		} catch (error) {
@@ -413,6 +571,8 @@ class GameController {
 			const { gameCode } = req.params;
 			const { playerColor } = req.body;
 			const game = await gameModel.resignGame(gameCode, playerColor);
+			this.clearDrawOfferTimer(gameCode);
+			this.invalidateGameStateSnapshot(gameCode);
 			this.publishGameEnded(game, "resignation");
 
 			timerService.clearTimer(gameCode);
@@ -459,6 +619,8 @@ class GameController {
 
 			// Use resignGame logic to end the match
 			const updatedGame = await gameModel.resignGame(gameCode, forfeitedPlayerColor);
+			this.clearDrawOfferTimer(gameCode);
+			this.invalidateGameStateSnapshot(gameCode);
 			this.publishGameEnded(updatedGame, "abandonment");
 
 			timerService.clearTimer(gameCode);
@@ -492,34 +654,72 @@ class GameController {
 	async offerDraw(req, res) {
 		try {
 			const { gameCode } = req.params;
-			const { playerColor } = req.body;
-			const game = await gameModel.offerDraw(gameCode, playerColor);
+			const { playerColor } = req.body || {};
+			const normalizedColor = typeof playerColor === "string" ? playerColor.trim().toLowerCase() : "";
+			if (!VALID_PLAYER_COLORS.has(normalizedColor)) {
+				return res.status(400).json({ success: false, error: "Invalid player color" });
+			}
 
-			const io = req.app.get("io");
-			io.to(gameCode).emit("game-update", game);
+			const existingGame = await gameModel.getGame(gameCode);
+			const lastOfferPly = typeof gameModel.getLastDrawOfferPly === "function"
+				? await gameModel.getLastDrawOfferPly(gameCode, normalizedColor)
+				: null;
+			const offerExpired =
+				existingGame?.draw_offer && typeof gameModel.isDrawOfferExpired === "function"
+					? await gameModel.isDrawOfferExpired(gameCode)
+					: false;
 
-			res.json({ success: true, data: game });
+			const validation = this.validateDrawOffer(existingGame, normalizedColor, lastOfferPly, {
+				offerExpired,
+			});
+			if (!validation.ok) {
+				const body = { success: false, error: validation.error };
+				if (validation.remainingPlies !== undefined) {
+					body.remainingPlies = validation.remainingPlies;
+				}
+				return res.status(validation.status).json(body);
+			}
+
+			const game = await gameModel.offerDraw(gameCode, validation.playerColor, {
+				currentPly: validation.currentPly,
+			});
+			this.invalidateGameStateSnapshot(gameCode);
+
+			const io = req.app?.get?.("io");
+			this._scheduleDrawOfferExpiration(gameCode, validation.playerColor, io);
+			if (io && typeof io.to === "function") {
+				io.to(gameCode).emit("game-update", game);
+			}
+
+			return res.json({ success: true, data: game });
 		} catch (error) {
-			res.status(400).json({ success: false, error: error.message });
+			return res.status(error.statusCode || 400).json({ success: false, error: error.message });
 		}
 	}
 
 	async acceptDraw(req, res) {
 		try {
 			const { gameCode } = req.params;
-			const game = await gameModel.acceptDraw(gameCode);
+			const playerColor = req.body?.playerColor;
+			const game = playerColor !== undefined
+				? await gameModel.acceptDraw(gameCode, playerColor)
+				: await gameModel.acceptDraw(gameCode);
+			this.clearDrawOfferTimer(gameCode);
+			this.invalidateGameStateSnapshot(gameCode);
 			this.publishGameEnded(game, "draw_agreed");
 
 			timerService.clearTimer(gameCode);
 			timerService.clearClock(gameCode);
 			await userModel.invalidateProfilesForGame(game);
 
-			const io = req.app.get("io");
-			io.to(gameCode).emit("game-update", game);
+			const io = req.app?.get?.("io");
+			if (io && typeof io.to === "function") {
+				io.to(gameCode).emit("game-update", game);
+			}
 
-			res.json({ success: true, data: game });
+			return res.json({ success: true, data: game });
 		} catch (error) {
-			res.status(400).json({ success: false, error: error.message });
+			return res.status(error.statusCode || 400).json({ success: false, error: error.message });
 		}
 	}
 
@@ -527,17 +727,21 @@ class GameController {
 		try {
 			const { gameCode } = req.params;
 			const game = await gameModel.claimDraw(gameCode);
+			this.clearDrawOfferTimer(gameCode);
+			this.invalidateGameStateSnapshot(gameCode);
 
 			timerService.clearTimer(gameCode);
 			timerService.clearClock(gameCode);
 			await userModel.invalidateProfilesForGame(game);
 
-			const io = req.app.get("io");
-			io.to(gameCode).emit("game-update", game);
+			const io = req.app?.get?.("io");
+			if (io && typeof io.to === "function") {
+				io.to(gameCode).emit("game-update", game);
+			}
 
-			res.json({ success: true, data: game });
+			return res.json({ success: true, data: game });
 		} catch (error) {
-			res.status(400).json({ success: false, error: error.message });
+			return res.status(error.statusCode || 400).json({ success: false, error: error.message });
 		}
 	}
 
@@ -569,7 +773,7 @@ class GameController {
 		}
 
 		// Resume after the last move the client saw (reconnect or ?from=N).
-		const resumeFrom = parseInt(req.headers["last-event-id"] ?? req.query.from ?? "0", 10);
+		const resumeFrom = parseInt(req.headers["last-event-id"] ?? req.query.startPly ?? req.query.from ?? "0", 10);
 		let next = Number.isInteger(resumeFrom) ? Math.min(Math.max(resumeFrom, 0), frames.length) : 0;
 
 		res.writeHead(200, {
@@ -823,6 +1027,11 @@ class GameController {
 				);
 			}
 
+			this.clearDrawOfferTimer(gameCode);
+			this.invalidateGameStateSnapshot(gameCode);
+			if (typeof gameModel.clearDrawOfferState === "function") {
+				await gameModel.clearDrawOfferState(gameCode);
+			}
 			timerService.clearTimer(gameCode);
 			timerService.clearClock(gameCode);
 			await userModel.invalidateProfileCache(game.player_white_address, game.player_black_address);
@@ -1060,4 +1269,8 @@ class GameController {
 	}
 }
 
-module.exports = new GameController();
+const gameController = new GameController();
+gameController.MIN_PLY_FOR_DRAW_OFFER = MIN_PLY_FOR_DRAW_OFFER;
+gameController.DRAW_OFFER_COOLDOWN_PLIES = DRAW_OFFER_COOLDOWN_PLIES;
+gameController.DRAW_OFFER_TTL_MS = DRAW_OFFER_TTL_MS;
+module.exports = gameController;

@@ -118,6 +118,7 @@ model Move {
   // Monthly partitions are managed by SQL migration 031 and archivalService.
   @@id([id, created_at])
   @@index([game_id, move_number(sort: Asc)], map: "idx_moves_game_id_move_number")
+  @@index([game_id, created_at], map: "idx_moves_game_id_created_at")
   @@map("moves")
 }
 
@@ -162,10 +163,30 @@ model User {
   updated_at            DateTime  @default(now()) @db.Timestamptz(6)
 
   puzzle_solves PuzzleSolve[]
+  sessions      UserSession[]
 
   @@index([wallet_address], map: "idx_users_wallet_address")
   @@index([referred_by_wallet], map: "idx_users_referred_by_wallet")
   @@map("users")
+}
+
+/// Durable refresh-token sessions, grouped into rotation families (Issue #903).
+/// Only the SHA-256 hash of a token is stored.
+model UserSession {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id        String    @db.Uuid
+  family_id      String    @db.Uuid
+  token_hash     String    @unique
+  expires_at     DateTime  @db.Timestamptz(6)
+  revoked_at     DateTime? @db.Timestamptz(6)
+  revoked_reason String?   @db.VarChar(64)
+  created_at     DateTime  @default(now()) @db.Timestamptz(6)
+
+  user User @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  @@index([family_id], map: "idx_user_sessions_family_id")
+  @@index([user_id, revoked_at], map: "idx_user_sessions_user_revoked")
+  @@map("user_sessions")
 }
 
 model Player {
@@ -305,6 +326,7 @@ model PlayerFlag {
 
   @@unique([game_id, player_address])
   @@index([status, anomaly_score(sort: Desc), created_at], map: "idx_player_flags_review_queue")
+  @@index([status, created_at(sort: Desc)], map: "idx_player_flags_status_created_at")
   @@map("player_flags")
 }
 
@@ -349,6 +371,8 @@ model Tournament {
   coordinator_address  String?
   payout_tx_hash       String?
   starts_at            DateTime? @db.Timestamptz(6)
+  check_in_deadline_at DateTime? @db.Timestamptz(6)
+  check_ins_finalized_at DateTime? @db.Timestamptz(6)
   reminder_15m_sent_at DateTime? @db.Timestamptz(6)
   reminder_5m_sent_at  DateTime? @db.Timestamptz(6)
   winner_announced_at  DateTime? @db.Timestamptz(6)
@@ -391,6 +415,7 @@ model TournamentParticipant {
   registered_at  DateTime @default(now()) @db.Timestamptz(6)
   joined_at      DateTime @default(now()) @db.Timestamptz(6)
   status         String   @default("active")
+  checked_in_at  DateTime? @db.Timestamptz(6)
 
   tournament Tournament @relation(fields: [tournament_id], references: [id], onDelete: Cascade)
 

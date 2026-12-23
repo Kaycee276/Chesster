@@ -1,7 +1,12 @@
 const express = require("express");
 const { webhookAuth } = require("../middleware/webhookAuth");
+const { requireJsonContentType } = require("../middleware/securityHeaders");
 
 const router = express.Router();
+
+// Non-JSON requests are refused before the body is read (Issue #911). The size
+// limit is enforced by the raw body capture in webhookAuth.
+router.use(requireJsonContentType);
 
 /**
  * Authenticated ingress for external event notifications (Issue #581).

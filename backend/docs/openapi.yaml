@@ -1,4 +1,4 @@
-openapi: 3.0.3
+openapi: 3.1.0
 info:
   title: Chesster Platform REST API
   description: >-
@@ -218,7 +218,7 @@ paths:
       summary: Get currently authenticated user profile
       operationId: getMyProfile
       security:
-        - bearerAuth: []
+        - BearerAuth: []
       responses:
         '200':
           description: Current user profile
@@ -240,7 +240,7 @@ paths:
       summary: Update profile preferences (username, avatar, theme)
       operationId: updateProfile
       security:
-        - bearerAuth: []
+        - BearerAuth: []
       requestBody:
         required: true
         content:
@@ -518,7 +518,7 @@ paths:
           schema:
             type: string
       security:
-        - bearerAuth: []
+        - BearerAuth: []
       responses:
         '200':
           description: Game resigned; winner awarded
@@ -545,7 +545,7 @@ paths:
           schema:
             type: string
       security:
-        - bearerAuth: []
+        - BearerAuth: []
       responses:
         '200':
           description: Draw offered
@@ -570,7 +570,7 @@ paths:
           schema:
             type: string
       security:
-        - bearerAuth: []
+        - BearerAuth: []
       responses:
         '200':
           description: Game concluded as mutual draw
@@ -615,14 +615,21 @@ paths:
     get:
       tags:
         - Tournaments
-      summary: List tournaments with optional status filters
+      summary: List tournaments with optional status filter
       operationId: listTournaments
       parameters:
         - name: status
           in: query
           schema:
-            type: string
-            enum: [open, active, completed, cancelled]
+            $ref: '#/components/schemas/TournamentStatus'
+        - name: limit
+          in: query
+          description: Maximum number of tournaments to return
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
       responses:
         '200':
           description: Tournament list
@@ -630,38 +637,94 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [success, count, tournaments]
                 properties:
                   success:
                     type: boolean
-                  data:
+                  count:
+                    type: integer
+                  tournaments:
                     type: array
                     items:
                       $ref: '#/components/schemas/Tournament'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags:
+        - Tournaments
+      summary: Create a tournament
+      description: >-
+        The start time must be at least 10 minutes in the future. Rate limited
+        per client (default 10 requests per minute).
+      operationId: createTournament
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTournamentRequest'
+      responses:
+        '201':
+          description: Tournament created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, tournament]
+                properties:
+                  success:
+                    type: boolean
+                  tournament:
+                    $ref: '#/components/schemas/Tournament'
+                  data:
+                    $ref: '#/components/schemas/Tournament'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /tournaments/{id}:
     get:
       tags:
         - Tournaments
-      summary: Get tournament overview and registration status
+      summary: Get tournament overview, participants and bracket matches
       operationId: getTournamentById
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
+        - $ref: '#/components/parameters/TournamentId'
       responses:
         '200':
-          description: Tournament object
+          description: Tournament with participants
           content:
             application/json:
               schema:
                 type: object
+                required: [success, tournament]
                 properties:
                   success:
                     type: boolean
-                  data:
-                    $ref: '#/components/schemas/Tournament'
+                  tournament:
+                    allOf:
+                      - $ref: '#/components/schemas/Tournament'
+                      - type: object
+                        properties:
+                          participantCount:
+                            type: integer
+                          participants:
+                            type: array
+                            items:
+                              type: object
+                              additionalProperties: true
+                          bracket_matches:
+                            type: array
+                            items:
+                              type: object
+                              additionalProperties: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -672,11 +735,7 @@ paths:
       summary: Get tournament bracket hierarchy and round matches
       operationId: getTournamentBracket
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
+        - $ref: '#/components/parameters/TournamentId'
       responses:
         '200':
           description: Tournament bracket structure
@@ -684,54 +743,311 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [success, bracket]
                 properties:
                   success:
                     type: boolean
-                  data:
+                  bracket:
                     type: object
-                    properties:
-                      rounds:
-                        type: array
-                        items:
-                          $ref: '#/components/schemas/BracketRound'
+                    additionalProperties: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
+
+  /tournaments/{id}/standings:
+    get:
+      tags:
+        - Tournaments
+      summary: Get current tournament standings
+      operationId: getTournamentStandings
+      parameters:
+        - $ref: '#/components/parameters/TournamentId'
+      responses:
+        '200':
+          description: Standings table
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, standings]
+                properties:
+                  success:
+                    type: boolean
+                  standings:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tournaments/{id}/pgn:
+    get:
+      tags:
+        - Tournaments
+      summary: Download all tournament games as a PGN file
+      operationId: downloadTournamentPgn
+      parameters:
+        - $ref: '#/components/parameters/TournamentId'
+      responses:
+        '200':
+          description: PGN attachment
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+                example: attachment; filename="tournament-<id>.pgn"
+          content:
+            application/x-chess-pgn:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tournaments/{id}/export/csv:
+    get:
+      tags:
+        - Tournaments
+      summary: Export the tournament report as CSV
+      operationId: exportTournamentCsv
+      parameters:
+        - $ref: '#/components/parameters/TournamentId'
+      responses:
+        '200':
+          description: CSV attachment
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+                example: attachment; filename="tournament-<id>-report.csv"
+          content:
+            text/csv:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tournaments/{tournamentId}/matches/{matchId}/audit-trail:
+    get:
+      tags:
+        - Tournaments
+      summary: Get the signed move audit manifest for a tournament match
+      operationId: getMatchAuditTrail
+      parameters:
+        - name: tournamentId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: matchId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Signed audit manifest (also nested under `manifest`)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, manifest]
+                properties:
+                  success:
+                    type: boolean
+                  manifest:
+                    type: object
+                    additionalProperties: true
+                additionalProperties: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /tournaments/{id}/register:
     post:
       tags:
         - Tournaments
-      summary: Register player for an upcoming tournament
+      summary: Register a wallet for a tournament
+      description: >-
+        Ownership of the wallet is proven by the `signature` field in the body,
+        so no bearer token is required.
       operationId: registerTournament
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
+        - $ref: '#/components/parameters/TournamentId'
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required:
-                - walletAddress
+              required: [walletAddress, signature]
               properties:
                 walletAddress:
+                  $ref: '#/components/schemas/StellarAddress'
+                signature:
                   type: string
-                playerName:
-                  type: string
+                  minLength: 1
+                  description: Wallet signature over the registration message
       responses:
-        '200':
+        '201':
           description: Registered successfully
           content:
             application/json:
               schema:
                 type: object
+                required: [success, participant, participantCount]
                 properties:
                   success:
                     type: boolean
+                  participant:
+                    type: object
+                    additionalProperties: true
+                  participantCount:
+                    type: integer
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+    delete:
+      tags:
+        - Tournaments
+      summary: Withdraw the authenticated player from a tournament
+      operationId: withdrawTournamentPlayer
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TournamentId'
+      responses:
+        '200':
+          description: Withdrawn successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success]
+                properties:
+                  success:
+                    type: boolean
+                additionalProperties: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /puzzles/adaptive:
+    get:
+      tags:
+        - Puzzles
+      summary: Get a puzzle near a target rating
+      description: >-
+        Provide `targetRating`, or `minRating` and/or `maxRating` from which a
+        target is derived. The response includes the solution for local
+        practice only; rewards require `POST /puzzles/{id}/verify`.
+      operationId: getAdaptivePuzzle
+      parameters:
+        - name: targetRating
+          in: query
+          schema:
+            type: integer
+        - name: range
+          in: query
+          description: Rating window around the target
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+        - name: minRating
+          in: query
+          schema:
+            type: integer
+            minimum: 400
+            maximum: 3200
+        - name: maxRating
+          in: query
+          schema:
+            type: integer
+            minimum: 400
+            maximum: 3200
+        - name: theme
+          in: query
+          description: Comma-separated puzzle themes (at most 5)
+          schema:
+            type: string
+            example: fork,pin
+        - name: excludeId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: excludeIds
+          in: query
+          description: Comma-separated puzzle UUIDs to skip (at most 50)
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Adaptive puzzle
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/AdaptivePuzzle'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /puzzles/themes:
+    get:
+      tags:
+        - Puzzles
+      summary: List available puzzle themes
+      operationId: getPuzzleThemes
+      responses:
+        '200':
+          description: Theme list (cacheable)
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      type: string
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /puzzles/daily:
     get:
@@ -739,46 +1055,67 @@ paths:
         - Puzzles
       summary: Retrieve the daily featured chess tactic puzzle
       operationId: getDailyPuzzle
+      parameters:
+        - name: If-None-Match
+          in: header
+          description: ETag from a previous response; a match yields 304
+          schema:
+            type: string
       responses:
         '200':
           description: Daily puzzle data
+          headers:
+            ETag:
+              schema:
+                type: string
+            Cache-Control:
+              schema:
+                type: string
           content:
             application/json:
               schema:
                 type: object
+                required: [success, data]
                 properties:
                   success:
                     type: boolean
                   data:
                     $ref: '#/components/schemas/Puzzle'
+        '304':
+          description: Not modified
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /puzzles/{id}/verify:
     post:
       tags:
         - Puzzles
-      summary: Verify candidate move sequence for a puzzle
+      summary: Verify a candidate move sequence and award the solve reward
       operationId: verifyPuzzleSolution
       security:
-        - bearerAuth: []
+        - BearerAuth: []
       parameters:
         - name: id
           in: path
           required: true
           schema:
             type: string
+            format: uuid
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required:
-                - moves
+              required: [moves]
               properties:
                 moves:
                   type: array
                   items:
                     type: string
+                    pattern: '^[a-h][1-8][a-h][1-8][qrbn]?$'
                   example: ["e2e4", "e7e5", "g1f3"]
       responses:
         '200':
@@ -787,53 +1124,342 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [success, correct]
                 properties:
                   success:
                     type: boolean
-                  data:
-                    type: object
-                    properties:
-                      solved:
-                        type: boolean
-                      ratingDelta:
-                        type: integer
-                      newRating:
-                        type: integer
+                  correct:
+                    type: boolean
+                  reward:
+                    description: Reward record when correct, otherwise null
+                    type: [object, 'null']
+                    additionalProperties: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
-  /escrow/{gameId}:
+  /escrow/info:
     get:
       tags:
         - Escrow
-      summary: Get Soroban on-chain escrow status and deposit confirmation
-      operationId: getEscrowStatus
-      parameters:
-        - name: gameId
-          in: path
-          required: true
-          schema:
-            type: string
+      summary: Get the configured escrow contract address
+      operationId: getEscrowInfo
       responses:
         '200':
-          description: Escrow status
+          description: Escrow configuration
           content:
             application/json:
               schema:
                 type: object
+                required: [ok, contract]
+                properties:
+                  ok:
+                    type: boolean
+                  contract:
+                    type: [string, 'null']
+                    description: Soroban contract address, or null when not configured
+
+  /escrow/{gameCode}:
+    get:
+      tags:
+        - Escrow
+      summary: Get on-chain escrow match details
+      operationId: getEscrowMatch
+      parameters:
+        - $ref: '#/components/parameters/GameCode'
+      responses:
+        '200':
+          description: Escrow match read from the Soroban contract
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/EscrowMatch'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /escrow/{gameCode}/dispute:
+    get:
+      tags:
+        - Escrow
+      summary: Get on-chain dispute status for a match
+      operationId: getEscrowDispute
+      parameters:
+        - $ref: '#/components/parameters/GameCode'
+      responses:
+        '200':
+          description: Dispute record
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
                 properties:
                   success:
                     type: boolean
                   data:
                     type: object
-                    properties:
-                      gameId:
-                        type: string
-                      contractId:
-                        type: string
-                      status:
-                        type: string
-                        enum: [pending, locked, settled, refunded]
-                      totalWager:
-                        type: number
+                    additionalProperties: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /escrow/create:
+    post:
+      tags:
+        - Escrow
+      summary: Create an escrow match and lock the creator's wager
+      operationId: createEscrow
+      security:
+        - StellarSignatureAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SignatureTimestamp'
+        - $ref: '#/components/parameters/SignaturePublicKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gameCode, tokenAddress, wagerAmount]
+              properties:
+                gameCode:
+                  $ref: '#/components/schemas/GameCode'
+                tokenAddress:
+                  $ref: '#/components/schemas/StellarAddress'
+                wagerAmount:
+                  oneOf:
+                    - type: number
+                      exclusiveMinimum: 0
+                      maximum: 1000000000000
+                    - type: string
+                      pattern: '^\d+(\.\d{1,7})?$'
+                  description: Positive amount with up to 7 decimals
+      responses:
+        '200':
+          $ref: '#/components/responses/EscrowReceipt'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /escrow/join:
+    post:
+      tags:
+        - Escrow
+      summary: Join an escrow match and lock the matching wager
+      operationId: joinEscrow
+      security:
+        - StellarSignatureAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SignatureTimestamp'
+        - $ref: '#/components/parameters/SignaturePublicKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gameCode]
+              properties:
+                gameCode:
+                  $ref: '#/components/schemas/GameCode'
+      responses:
+        '200':
+          $ref: '#/components/responses/EscrowReceipt'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /escrow/relay:
+    post:
+      tags:
+        - Escrow
+      summary: Relay a player-authorized meta-transaction with gas sponsorship
+      operationId: relayEscrowTransaction
+      security:
+        - StellarSignatureAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SignatureTimestamp'
+        - $ref: '#/components/parameters/SignaturePublicKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                gameCode:
+                  $ref: '#/components/schemas/GameCode'
+                action:
+                  type: string
+                payload:
+                  type: object
+                  additionalProperties: true
+      responses:
+        '200':
+          description: Meta-transaction relayed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success]
+                properties:
+                  success:
+                    type: boolean
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /escrow/resolve:
+    post:
+      tags:
+        - Escrow
+      summary: Settle an escrow match (coordinator only)
+      description: >-
+        Called by the coordinator when a game ends. Requests must be signed
+        within 60 seconds and each `X-Chesster-Nonce` is single use.
+      operationId: resolveEscrow
+      security:
+        - CoordinatorSignatureAuth: []
+      parameters:
+        - name: X-Chesster-Timestamp
+          in: header
+          required: true
+          description: Unix epoch milliseconds
+          schema:
+            type: integer
+        - name: X-Chesster-Nonce
+          in: header
+          required: true
+          description: Single-use nonce
+          schema:
+            type: string
+        - name: X-Chesster-Public-Key
+          in: header
+          description: Coordinator public key; defaults to the server's configured key
+          schema:
+            $ref: '#/components/schemas/StellarAddress'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gameCode]
+              properties:
+                gameCode:
+                  $ref: '#/components/schemas/GameCode'
+                winner:
+                  description: Winner public key, or "draw" / empty / null for a draw
+                  oneOf:
+                    - $ref: '#/components/schemas/StellarAddress'
+                    - type: string
+                      enum: [draw, '']
+                    - type: 'null'
+      responses:
+        '200':
+          description: Match resolved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success]
+                properties:
+                  success:
+                    type: boolean
+                  txHash:
+                    type: [string, 'null']
+                  blockNumber:
+                    type: [integer, 'null']
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /escrow/refund:
+    post:
+      tags:
+        - Escrow
+      summary: Claim an on-chain refund for an eligible match
+      operationId: refundEscrow
+      security:
+        - StellarSignatureAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SignatureTimestamp'
+        - $ref: '#/components/parameters/SignaturePublicKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [gameCode]
+              properties:
+                gameCode:
+                  $ref: '#/components/schemas/GameCode'
+      responses:
+        '200':
+          description: Refund claimed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, gameCode, escrow_refund_status]
+                properties:
+                  success:
+                    type: boolean
+                  gameCode:
+                    type: string
+                  callerAddress:
+                    $ref: '#/components/schemas/StellarAddress'
+                  escrow_refund_status:
+                    type: string
+                    example: refunded
+                  escrow_refund_tx:
+                    type: [string, 'null']
+                  txHash:
+                    type: [string, 'null']
+                  blockNumber:
+                    type: [integer, 'null']
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Caller is not authorized to claim this refund
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
 
   /health:
     get:
@@ -859,11 +1485,58 @@ paths:
 
 components:
   securitySchemes:
-    bearerAuth:
+    BearerAuth:
       type: http
       scheme: bearer
       bearerFormat: JWT
       description: Enter the Bearer token returned from /api/auth/login
+    StellarSignatureAuth:
+      type: apiKey
+      in: header
+      name: X-Signature
+      description: >-
+        Ed25519 signature by the caller's Stellar key (base64 or 128-char hex)
+        over `METHOD:PATH:TIMESTAMP:BODY`, where PATH is the full request URL
+        path, TIMESTAMP is the `X-Timestamp` value and BODY is the JSON body.
+        Must be sent together with `X-Timestamp` (within 5 minutes of server
+        time) and `X-Public-Key` (the signer's Stellar public key).
+    CoordinatorSignatureAuth:
+      type: apiKey
+      in: header
+      name: X-Chesster-Signature
+      description: >-
+        Coordinator Ed25519 signature for settlement callbacks. Must be sent
+        together with `X-Chesster-Timestamp` (within 60 seconds), a single-use
+        `X-Chesster-Nonce` and optionally `X-Chesster-Public-Key`.
+
+  parameters:
+    TournamentId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    GameCode:
+      name: gameCode
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/GameCode'
+    SignatureTimestamp:
+      name: X-Timestamp
+      in: header
+      required: true
+      description: Unix epoch milliseconds, must be within 5 minutes of server time
+      schema:
+        type: integer
+    SignaturePublicKey:
+      name: X-Public-Key
+      in: header
+      required: true
+      description: Stellar public key of the signer
+      schema:
+        $ref: '#/components/schemas/StellarAddress'
 
   responses:
     BadRequest:
@@ -890,6 +1563,28 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+    Conflict:
+      description: The request conflicts with the current resource state
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    EscrowReceipt:
+      description: On-chain transaction receipt
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [success]
+            properties:
+              success:
+                type: boolean
+              txHash:
+                type: [string, 'null']
+              ledger:
+                type: [integer, 'null']
+              status:
+                type: [string, integer]
     InternalServerError:
       description: Unexpected internal server error
       content:
@@ -1007,26 +1702,141 @@ components:
           type: string
           format: date-time
 
+    StellarAddress:
+      type: string
+      pattern: '^G[A-Z2-7]{55}$'
+      description: Stellar ed25519 public key
+      example: GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H
+
+    GameCode:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{3,32}$'
+      example: ABC123
+
+    TournamentStatus:
+      type: string
+      enum: [draft, open, active, in_progress, completed, cancelled]
+
     Tournament:
       type: object
       properties:
         id:
           type: string
-        title:
+          format: uuid
+        name:
           type: string
           example: Stellar Blitz Championship
-        status:
+        title:
           type: string
-          enum: [open, active, completed, cancelled]
-        prizePool:
-          type: number
-          example: 500
-        entryFee:
+        status:
+          $ref: '#/components/schemas/TournamentStatus'
+        max_players:
+          type: integer
+        entry_fee:
           type: number
           example: 10
-        totalRounds:
+        prize_pool:
+          type: number
+          example: 500
+        current_round:
           type: integer
-          example: 4
+        coordinator_address:
+          type: [string, 'null']
+        starts_at:
+          type: [string, 'null']
+          format: date-time
+      additionalProperties: true
+
+    CreateTournamentRequest:
+      type: object
+      required: [name, format, maxPlayers, timeControlPreset, startsAt]
+      properties:
+        name:
+          type: string
+          minLength: 3
+          maxLength: 120
+        format:
+          type: string
+          enum: [knockout, swiss]
+        maxPlayers:
+          type: integer
+          minimum: 4
+          maximum: 64
+        entryFee:
+          type: number
+          minimum: 0
+          maximum: 1000000
+          default: 0
+        timeControlPreset:
+          type: string
+          enum: ['3+0', '5+0', '10+0', '15+10']
+        startsAt:
+          type: string
+          format: date-time
+          description: ISO-8601 start time, at least 10 minutes in the future
+        coordinatorAddress:
+          $ref: '#/components/schemas/StellarAddress'
+        walletAddress:
+          $ref: '#/components/schemas/StellarAddress'
+
+    EscrowMatch:
+      type: object
+      properties:
+        gameCode:
+          type: string
+        player1:
+          type: string
+        player2:
+          type: string
+        wagerAmount:
+          type: string
+          description: Stringified integer amount in stroops
+        totalStaked:
+          type: string
+        createdAt:
+          type: integer
+        status:
+          type: integer
+          description: On-chain status code
+        winner:
+          type: [string, 'null']
+
+    AdaptivePuzzle:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        fen:
+          type: string
+        sideToMove:
+          type: string
+          enum: [white, black]
+        rating:
+          type: integer
+        themes:
+          type: array
+          items:
+            type: string
+        solution:
+          type: array
+          items:
+            type: object
+            properties:
+              from:
+                type: array
+                items:
+                  type: integer
+                minItems: 2
+                maxItems: 2
+              to:
+                type: array
+                items:
+                  type: integer
+                minItems: 2
+                maxItems: 2
+              promotion:
+                type: string
 
     BracketRound:
       type: object
@@ -1064,12 +1874,15 @@ components:
       properties:
         id:
           type: string
+          format: uuid
         fen:
           type: string
           example: r1bqkb1r/pppp1ppp/2n5/4p3/2B1n3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 4
+        sideToMove:
+          type: string
+          enum: [white, black]
         rating:
           type: integer
           example: 1650
-        initialMove:
+        date:
           type: string
-          example: c4f7

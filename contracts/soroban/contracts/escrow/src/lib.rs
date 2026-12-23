@@ -1,7 +1,7 @@
 #![no_std]
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, token,
-    xdr::ToXdr, Address, BytesN, Env, IntoVal, Map, String, Symbol, Val, Vec,
+    xdr::ToXdr, Address, Bytes, BytesN, Env, IntoVal, Map, String, Symbol, Val, Vec,
 };
 
 /// Remaining TTL (in ledgers) below which escrow storage entries are auto-extended (~6 days).
@@ -75,6 +75,8 @@ pub const DAILY_WAGER_CAP_WINDOW_SECS: u64 = 86_400;
 pub const DAILY_WAGER_CAP_COOLDOWN_SECS: u64 = 86_400;
 /// Default number of distinct admin signer approvals required for a treasury withdrawal.
 pub const DEFAULT_TREASURY_WITHDRAWAL_THRESHOLD: u32 = 2;
+/// Maximum accepted allowlist proof depth (>1 million leaves).
+pub const MAX_MERKLE_DEPTH: u32 = 20;
 
 /// Errors returned by the Chesster Escrow smart contract.
 #[contracterror]
@@ -279,6 +281,20 @@ pub enum EscrowErrorExt {
     InvalidTreasuryThreshold = 92,
     /// Treasury epoch limit configuration is invalid.
     InvalidTreasuryEpochLimit = 93,
+    InvalidSponsorCampaign = 94,
+    SponsorCampaignInactive = 95,
+    SponsorCapExceeded = 96,
+    SponsorBudgetExceeded = 97,
+    /// A gated tournament allowlist proof is absent, malformed, or invalid.
+    InvalidMerkleProof = 98,
+    /// A round bounty has already been paid for this match.
+    BountyAlreadyPaid = 99,
+    /// The tournament bounty pool cannot cover another win.
+    BountyPoolExhausted = 100,
+    /// The bounty pool does not exist or has invalid configuration.
+    InvalidBountyPool = 101,
+    /// Unspent bounty cannot be reclaimed before tournament completion/cancellation.
+    BountyReclaimUnavailable = 102,
 }
 
 /// Payload for player deposit authorization with nonce-based replay protection (Issue #284).
@@ -558,6 +574,17 @@ pub struct TournamentPrizePool {
     pub disqualified: Map<Address, bool>,
 }
 
+/// Isolated per-round tournament bounty budget.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BountyPool {
+    pub sponsor: Address,
+    pub token: Address,
+    pub total_budget: i128,
+    pub remaining_budget: i128,
+    pub bounty_per_win: i128,
+}
+
 pub type Tournament = TournamentPrizePool;
 
 /// Status of a match dispute.
@@ -817,6 +844,57 @@ pub struct SponsoredDepositEvent {
     pub sponsor: Address,
     /// Amount of deposit funded by sponsor.
     pub amount: i128,
+}
+
+/// A funded onboarding rebate campaign with a global budget and per-player cap.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SponsorCampaign {
+    pub sponsor: Address,
+    pub token: Address,
+    pub budget_remaining: i128,
+    pub max_per_player: i128,
+    pub active: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SponsorCampaignFundedEvent {
+    pub campaign_id: String,
+    pub sponsor: Address,
+    pub token: Address,
+    pub total_budget: i128,
+    pub max_per_player: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OnboardingRebateAppliedEvent {
+    pub campaign_id: String,
+    pub player: Address,
+    pub amount: i128,
+    pub player_total: i128,
+    pub budget_remaining: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SponsorCampaignClosedEvent {
+    pub campaign_id: String,
+    pub sponsor: Address,
+    pub refunded: i128,
+}
+
+/// Published when a draw returns each player's full principal with no fee.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MatchDrawSettledEvent {
+    pub game_code: String,
+    pub player1: Address,
+    pub player2: Address,
+    pub token: Address,
+    pub amount_each: i128,
+    pub settled_at: u64,
 }
 
 /// Configured minimum and maximum allowable wager limits (Issue #23).
@@ -1528,6 +1606,14 @@ pub enum DataKey {
     TreasuryEpochUsage(Address),
     /// Pending timelocked contract upgrade proposal (Issue #879).
     PendingUpgrade,
+    SponsorCampaign(String),
+    PlayerCampaignClaimed(String, Address),
+    /// Merkle allowlist root for a gated tournament.
+    TournamentMerkleRoot(String),
+    /// Isolated bounty budget for a tournament.
+    BountyPool(String),
+    /// Replay guard for one tournament round-match bounty.
+    BountyPaid(String, String),
 }
 
 /// Default TTL in seconds for an on-chain rematch proposal (10 minutes, Issue #826).
@@ -1622,6 +1708,27 @@ pub struct AdminConfigSnapshot {
     pub side_bet_fee_bps: u32,
     pub is_paused: bool,
     pub match_timeout_secs: u64,
+fn hash_sorted_pair(env: &Env, left: &BytesN<32>, right: &BytesN<32>) -> BytesN<32> {
+    let (first, second) = if left.to_array() <= right.to_array() { (left, right) } else { (right, left) };
+    let mut combined = Bytes::new(env);
+    combined.append(&Bytes::from_slice(env, &first.to_array()));
+    combined.append(&Bytes::from_slice(env, &second.to_array()));
+    env.crypto().sha256(&combined).into()
+}
+
+/// Verifies a bounded sorted-pair SHA-256 Merkle proof.
+pub fn verify_merkle_proof(env: &Env, root: &BytesN<32>, leaf: BytesN<32>, proof: &Vec<BytesN<32>>) -> bool {
+    if proof.len() > MAX_MERKLE_DEPTH { return false; }
+    let mut computed = leaf;
+    for sibling in proof.iter() { computed = hash_sorted_pair(env, &computed, &sibling); }
+    computed == *root
+}
+
+fn tournament_allowlist_leaf(env: &Env, tournament_id: &String, player: &Address) -> BytesN<32> {
+    let mut bytes = Bytes::from_slice(env, b"CHESSTER_ALLOWLIST:");
+    bytes.append(&tournament_id.clone().to_xdr(env));
+    bytes.append(&player.clone().to_xdr(env));
+    env.crypto().sha256(&bytes).into()
 }
 
 /// Chesster Escrow Smart Contract instance.
@@ -3660,9 +3767,23 @@ impl ChessterEscrow {
     pub fn remove_token_wager_limits(env: Env, token: Address) {
         Self::require_coordinator(&env);
 
-        let key = (Symbol::new(&env, "tok_wlim"), token);
+        let key = (Symbol::new(&env, "tok_wlim"), token.clone());
         env.storage().instance().remove(&key);
         Self::bump_instance_ttl(&env);
+
+        let fallback = Self::get_wager_limits(env.clone());
+        env.events().publish(
+            (
+                Symbol::new(&env, "v1"),
+                symbol_short!("tok_wlim"),
+                token.clone(),
+            ),
+            TokenWagerLimitsUpdatedEvent {
+                token,
+                min_wager: fallback.min_wager,
+                max_wager: fallback.max_wager,
+            },
+        );
     }
 
     /// Retrieves token-specific wager limits if configured, or falls back to global limits (Issue #23).
@@ -4027,7 +4148,11 @@ impl ChessterEscrow {
     }
 
     fn validate_wager_amount(env: &Env, token: &Address, amount: i128) {
-        if amount <= 0 {
+        if amount <= 0
+            || amount.checked_mul(2).is_none()
+            || amount.checked_mul(BPS_DENOMINATOR).is_none()
+            || amount.checked_mul(MAX_PROTOCOL_FEE_BPS as i128).is_none()
+        {
             panic_with_error!(env, EscrowError::InvalidWager);
         }
 
@@ -5307,6 +5432,17 @@ impl ChessterEscrow {
                 m.nonce,
                 (payload.winner.clone(), payout, admin_fee).into_val(&env),
             );
+            env.events().publish(
+                (symbol_short!("draw"), payload.match_id.clone()),
+                MatchDrawSettledEvent {
+                    game_code: payload.match_id.clone(),
+                    player1: m.player1.clone(),
+                    player2: m.player2.clone().unwrap(),
+                    token: m.token.clone(),
+                    amount_each: m.wager_amount,
+                    settled_at: env.ledger().timestamp(),
+                },
+            );
         }
 
         env.events().publish(
@@ -5348,6 +5484,17 @@ impl ChessterEscrow {
                 symbol_short!("settled"),
                 m.nonce,
                 (winner.clone(), payout, admin_fee).into_val(&env),
+            );
+            env.events().publish(
+                (symbol_short!("draw"), game_code.clone()),
+                MatchDrawSettledEvent {
+                    game_code: game_code.clone(),
+                    player1: m.player1.clone(),
+                    player2: m.player2.clone().unwrap(),
+                    token: m.token.clone(),
+                    amount_each: m.wager_amount,
+                    settled_at: env.ledger().timestamp(),
+                },
             );
         }
 
@@ -5979,6 +6126,166 @@ impl ChessterEscrow {
     /// * `Result<PlatformMetrics, EscrowError>` - Aggregated platform counters.
     pub fn get_platform_metrics(env: Env) -> Result<PlatformMetrics, EscrowError> {
         Ok(Self::load_metrics(&env))
+    }
+
+    /// Locks sponsor funds into a capped onboarding rebate campaign.
+    pub fn fund_sponsor_campaign(
+        env: Env,
+        sponsor: Address,
+        campaign_id: String,
+        token: Address,
+        total_budget: i128,
+        max_per_player: i128,
+    ) {
+        sponsor.require_auth();
+        let _guard = ReentrancyGuard::new(&env);
+        Self::require_not_paused(&env);
+        if Self::validate_identifier(&campaign_id).is_err()
+            || total_budget <= 0
+            || max_per_player <= 0
+            || max_per_player > total_budget
+        {
+            panic_with_error!(&env, EscrowErrorExt::InvalidSponsorCampaign);
+        }
+
+        let key = DataKey::SponsorCampaign(campaign_id.clone());
+        if env.storage().persistent().has(&key) {
+            panic_with_error!(&env, EscrowErrorExt::InvalidSponsorCampaign);
+        }
+        Self::validate_player_funds(&env, &token, &sponsor, total_budget);
+        token::Client::new(&env, &token).transfer(
+            &sponsor,
+            &env.current_contract_address(),
+            &total_budget,
+        );
+        Self::add_locked(&env, &token, total_budget);
+
+        let campaign = SponsorCampaign {
+            sponsor: sponsor.clone(),
+            token: token.clone(),
+            budget_remaining: total_budget,
+            max_per_player,
+            active: true,
+        };
+        env.storage().persistent().set(&key, &campaign);
+        Self::bump_entry_ttl(&env, &key);
+        env.events().publish(
+            (symbol_short!("sponsor"), symbol_short!("funded")),
+            SponsorCampaignFundedEvent {
+                campaign_id,
+                sponsor,
+                token,
+                total_budget,
+                max_per_player,
+            },
+        );
+    }
+
+    /// Pays a coordinator-approved rebate while enforcing the funded campaign caps.
+    pub fn apply_onboarding_rebate(
+        env: Env,
+        campaign_id: String,
+        player: Address,
+        amount: i128,
+    ) -> i128 {
+        let _guard = ReentrancyGuard::new(&env);
+        Self::require_coordinator(&env);
+        if amount <= 0 {
+            panic_with_error!(&env, EscrowError::InvalidWager);
+        }
+
+        let campaign_key = DataKey::SponsorCampaign(campaign_id.clone());
+        let mut campaign: SponsorCampaign = env
+            .storage()
+            .persistent()
+            .get(&campaign_key)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::SponsorCampaignInactive));
+        if !campaign.active {
+            panic_with_error!(&env, EscrowErrorExt::SponsorCampaignInactive);
+        }
+
+        let claim_key = DataKey::PlayerCampaignClaimed(campaign_id.clone(), player.clone());
+        let already_claimed: i128 = env.storage().persistent().get(&claim_key).unwrap_or(0);
+        let player_total = checked_add(&env, already_claimed, amount);
+        if player_total > campaign.max_per_player {
+            panic_with_error!(&env, EscrowErrorExt::SponsorCapExceeded);
+        }
+        if amount > campaign.budget_remaining {
+            panic_with_error!(&env, EscrowErrorExt::SponsorBudgetExceeded);
+        }
+
+        campaign.budget_remaining = checked_sub(&env, campaign.budget_remaining, amount);
+        if campaign.budget_remaining == 0 {
+            campaign.active = false;
+        }
+        env.storage().persistent().set(&campaign_key, &campaign);
+        env.storage().persistent().set(&claim_key, &player_total);
+        Self::bump_entry_ttl(&env, &campaign_key);
+        Self::bump_entry_ttl(&env, &claim_key);
+        Self::sub_locked(&env, &campaign.token, amount);
+        Self::transfer_from_contract(&env, &campaign.token, &player, amount);
+        env.events().publish(
+            (symbol_short!("sponsor"), symbol_short!("rebate")),
+            OnboardingRebateAppliedEvent {
+                campaign_id,
+                player,
+                amount,
+                player_total,
+                budget_remaining: campaign.budget_remaining,
+            },
+        );
+        player_total
+    }
+
+    /// Closes a campaign and returns the entire unspent budget to its sponsor.
+    pub fn close_sponsor_campaign(env: Env, sponsor: Address, campaign_id: String) -> i128 {
+        sponsor.require_auth();
+        let _guard = ReentrancyGuard::new(&env);
+        let key = DataKey::SponsorCampaign(campaign_id.clone());
+        let mut campaign: SponsorCampaign = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::SponsorCampaignInactive));
+        if campaign.sponsor != sponsor || !campaign.active {
+            panic_with_error!(&env, EscrowErrorExt::SponsorCampaignInactive);
+        }
+
+        let refund = campaign.budget_remaining;
+        campaign.budget_remaining = 0;
+        campaign.active = false;
+        env.storage().persistent().set(&key, &campaign);
+        Self::bump_entry_ttl(&env, &key);
+        if refund > 0 {
+            Self::sub_locked(&env, &campaign.token, refund);
+            Self::transfer_from_contract(&env, &campaign.token, &sponsor, refund);
+        }
+        env.events().publish(
+            (symbol_short!("sponsor"), symbol_short!("closed")),
+            SponsorCampaignClosedEvent {
+                campaign_id,
+                sponsor,
+                refunded: refund,
+            },
+        );
+        refund
+    }
+
+    pub fn get_sponsor_campaign(env: Env, campaign_id: String) -> Option<SponsorCampaign> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SponsorCampaign(campaign_id))
+    }
+
+    pub fn get_player_campaign_claimed(
+        env: Env,
+        campaign_id: String,
+        player: Address,
+    ) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::PlayerCampaignClaimed(campaign_id, player))
+            .unwrap_or(0)
     }
 
     /// Records a sponsored player deposit invocation funded by a sponsor keypair (Issue #289).
@@ -7056,6 +7363,109 @@ impl ChessterEscrow {
             ),
             (buy_in_amount, effective_max, effective_min),
         );
+    }
+
+    /// Sets the single on-chain Merkle root used by a gated tournament.
+    pub fn set_tournament_merkle_root(
+        env: Env,
+        tournament_id: String,
+        merkle_root: BytesN<32>,
+    ) {
+        Self::require_coordinator(&env);
+        if !env.storage().persistent().has(&tournament_id) {
+            panic_with_error!(&env, EscrowError::InvalidTournament);
+        }
+        let key = DataKey::TournamentMerkleRoot(tournament_id.clone());
+        env.storage().persistent().set(&key, &merkle_root);
+        Self::bump_entry_ttl(&env, &key);
+        env.events().publish((Symbol::new(&env, "v1"), symbol_short!("gate_root"), tournament_id), merkle_root);
+    }
+
+    /// Verifies a domain-separated allowlist proof and joins the normal escrow flow.
+    pub fn join_gated_tournament(
+        env: Env,
+        tournament_id: String,
+        player: Address,
+        proof: Vec<BytesN<32>>,
+    ) {
+        player.require_auth();
+        let root: BytesN<32> = env.storage().persistent()
+            .get(&DataKey::TournamentMerkleRoot(tournament_id.clone()))
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::InvalidMerkleProof));
+        let leaf = tournament_allowlist_leaf(&env, &tournament_id, &player);
+        if !verify_merkle_proof(&env, &root, leaf, &proof) {
+            panic_with_error!(&env, EscrowErrorExt::InvalidMerkleProof);
+        }
+        Self::join_tournament(env, tournament_id, player);
+    }
+
+    /// Locks a sponsor-funded, budget-isolated per-round bounty pool.
+    pub fn create_bounty_pool(
+        env: Env,
+        sponsor: Address,
+        tournament_id: String,
+        token: Address,
+        total_budget: i128,
+        bounty_per_win: i128,
+    ) {
+        sponsor.require_auth();
+        if bounty_per_win <= 0 || total_budget < bounty_per_win || env.storage().persistent().has(&DataKey::BountyPool(tournament_id.clone())) {
+            panic_with_error!(&env, EscrowErrorExt::InvalidBountyPool);
+        }
+        token::Client::new(&env, &token).transfer(&sponsor, &env.current_contract_address(), &total_budget);
+        let pool = BountyPool { sponsor: sponsor.clone(), token: token.clone(), total_budget, remaining_budget: total_budget, bounty_per_win };
+        let key = DataKey::BountyPool(tournament_id.clone());
+        env.storage().persistent().set(&key, &pool);
+        Self::add_locked(&env, &token, total_budget);
+        Self::bump_entry_ttl(&env, &key);
+        env.events().publish((Symbol::new(&env, "v1"), symbol_short!("bounty"), tournament_id), (sponsor, total_budget, bounty_per_win));
+    }
+
+    /// Pays exactly one bounty for a registered tournament winner and round-match ID.
+    pub fn award_round_bounty(
+        env: Env,
+        tournament_id: String,
+        round_match_id: String,
+        winner: Address,
+    ) {
+        Self::require_coordinator(&env);
+        let tournament: TournamentPrizePool = env.storage().persistent().get(&tournament_id)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowError::InvalidTournament));
+        if !tournament.players.contains(&winner) { panic_with_error!(&env, EscrowError::InvalidTournament); }
+        let paid_key = DataKey::BountyPaid(tournament_id.clone(), round_match_id.clone());
+        if env.storage().persistent().has(&paid_key) { panic_with_error!(&env, EscrowErrorExt::BountyAlreadyPaid); }
+        let pool_key = DataKey::BountyPool(tournament_id.clone());
+        let mut pool: BountyPool = env.storage().persistent().get(&pool_key)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::InvalidBountyPool));
+        if pool.remaining_budget < pool.bounty_per_win { panic_with_error!(&env, EscrowErrorExt::BountyPoolExhausted); }
+        pool.remaining_budget -= pool.bounty_per_win;
+        env.storage().persistent().set(&pool_key, &pool);
+        env.storage().persistent().set(&paid_key, &true);
+        token::Client::new(&env, &pool.token).transfer(&env.current_contract_address(), &winner, &pool.bounty_per_win);
+        Self::sub_locked(&env, &pool.token, pool.bounty_per_win);
+        env.events().publish((Symbol::new(&env, "v1"), symbol_short!("bnty_win"), tournament_id, round_match_id), (winner, pool.bounty_per_win));
+    }
+
+    /// Returns all unspent bounty to its sponsor after completion or cancellation.
+    pub fn reclaim_unspent_bounty(env: Env, tournament_id: String) -> i128 {
+        let tournament: TournamentPrizePool = env.storage().persistent().get(&tournament_id)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowError::InvalidTournament));
+        if tournament.status != TournamentStatus::Completed && tournament.status != TournamentStatus::Cancelled {
+            panic_with_error!(&env, EscrowErrorExt::BountyReclaimUnavailable);
+        }
+        let key = DataKey::BountyPool(tournament_id.clone());
+        let mut pool: BountyPool = env.storage().persistent().get(&key)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::InvalidBountyPool));
+        pool.sponsor.require_auth();
+        let amount = pool.remaining_budget;
+        pool.remaining_budget = 0;
+        env.storage().persistent().set(&key, &pool);
+        if amount > 0 {
+            token::Client::new(&env, &pool.token).transfer(&env.current_contract_address(), &pool.sponsor, &amount);
+            Self::sub_locked(&env, &pool.token, amount);
+        }
+        env.events().publish((Symbol::new(&env, "v1"), symbol_short!("bnty_back"), tournament_id), (pool.sponsor, amount));
+        amount
     }
 
     /// Joins an open tournament.
