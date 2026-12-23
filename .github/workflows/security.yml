@@ -126,7 +126,7 @@ jobs:
           key: cargo-audit-0.22.0-${{ runner.os }}-${{ hashFiles('contracts/soroban/Cargo.lock') }}
 
       - name: Install pinned cargo-audit
-        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2.87.21
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-audit@0.22.0
 
