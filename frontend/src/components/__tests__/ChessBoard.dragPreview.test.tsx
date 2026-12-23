@@ -52,7 +52,7 @@ describe("ChessBoard drag preview (#584)", () => {
 			currentTurn: "white",
 			status: "active",
 			selectedSquare: null,
-			queuedPremove: null,
+			premoveQueue: [],
 			viewingIndex: null,
 			moveHistory: [],
 			fetchGameState: vi.fn().mockResolvedValue(undefined),

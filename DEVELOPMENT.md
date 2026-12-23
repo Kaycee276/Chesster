@@ -2,6 +2,10 @@
 
 This document outlines the local development setup, CI verification checks, and pre-commit Git hook configurations for **Chesster**.
 
+## Full-stack Playwright smoke suite
+
+Start PostgreSQL 16 and Redis 7, apply `backend/database/schema.sql` and migrations, then run the backend on port 3001 and `pnpm --dir frontend preview --host 127.0.0.1 --port 4173`. Execute `PLAYWRIGHT_BASE_URL=http://127.0.0.1:4173 pnpm --dir frontend exec playwright test e2e/smoke.spec.ts`. The `Full-stack E2E` workflow performs these steps with disposable service containers and uploads traces and screenshots on failure.
+
 ---
 
 ## 🛠️ Local Setup & CI Checks
@@ -66,7 +70,7 @@ Before opening a Pull Request targeting `dev`, run the checks relevant to your c
   cd frontend
   pnpm install --frozen-lockfile
   pnpm run lint
-  pnpm exec tsc --noEmit
+  pnpm run typecheck   # tsc --noEmit (Vite/esbuild does not type-check)
   pnpm run test:coverage
 
   # Run either half of the backend Jest suite (as used by CI)

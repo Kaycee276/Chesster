@@ -39,6 +39,23 @@ function puzzleCacheControlMiddleware(maxAge = 300, staleWhileRevalidate = 60) {
 
 const UCI_MOVE = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PIECE_NAMES = Object.freeze({ p: "Pawn", n: "Knight", b: "Bishop", r: "Rook", q: "Queen", k: "King" });
+
+function getPieceAtSquare(fen, square) {
+	const rows = String(fen || "").split(" ")[0].split("/");
+	if (rows.length !== 8 || !/^[a-h][1-8]$/.test(square)) return null;
+	const targetFile = square.charCodeAt(0) - 97;
+	const targetRank = 8 - Number(square[1]);
+	let file = 0;
+	for (const token of rows[targetRank]) {
+		if (/\d/.test(token)) file += Number(token);
+		else {
+			if (file === targetFile) return PIECE_NAMES[token.toLowerCase()] || null;
+			file += 1;
+		}
+	}
+	return null;
+}
 const ALLOWED_PUZZLE_THEMES = Object.freeze({
 	fork: "fork",
 	pin: "pin",
@@ -74,6 +91,30 @@ function normalizeMoves(moves) {
 }
 
 class PuzzleController {
+	async getPuzzleHint(req, res) {
+		if (!UUID_RE.test(req.params.id)) {
+			return res.status(400).json({ success: false, error: "Puzzle id must be a valid UUID" });
+		}
+		const step = req.query.step === undefined ? 0 : Number(req.query.step);
+		if (!Number.isInteger(step) || step < 0) {
+			return res.status(400).json({ success: false, error: "step must be a non-negative integer" });
+		}
+		try {
+			const puzzle = await puzzleModel.getById(req.params.id);
+			if (!puzzle) return res.status(404).json({ success: false, error: "Puzzle not found" });
+			const moves = normalizeMoves(puzzle.solution_moves);
+			if (step >= moves.length) {
+				return res.status(400).json({ success: false, error: "step is outside the solution" });
+			}
+			const fromSquare = moves[step].slice(0, 2);
+			const piece = getPieceAtSquare(puzzle.fen, fromSquare);
+			if (!piece) return res.status(400).json({ success: false, error: "Unable to resolve hint piece" });
+			return res.json({ success: true, data: { step, fromSquare, piece } });
+		} catch (error) {
+			return res.status(500).json({ success: false, error: error.message });
+		}
+	}
+
   async getAdaptivePuzzle(req, res) {
     const targetRating = req.query.targetRating !== undefined ? Number(req.query.targetRating) : undefined;
     const range = req.query.range === undefined ? 100 : Number(req.query.range);
@@ -242,3 +283,4 @@ module.exports.normalizeMoves = normalizeMoves;
 module.exports.buildPuzzleEtag = buildPuzzleEtag;
 module.exports.etagMatches = etagMatches;
 module.exports.puzzleCacheControlMiddleware = puzzleCacheControlMiddleware;
+module.exports.getPieceAtSquare = getPieceAtSquare;

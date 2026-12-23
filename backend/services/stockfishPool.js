@@ -32,6 +32,14 @@ const WORKER_SCRIPT = path.join(__dirname, "..", "workers", "stockfishWorker.js"
 /** Lower value runs first. Live match moves always beat background analysis. */
 const PRIORITY = Object.freeze({ MOVE: 0, ANALYSIS: 1 });
 
+function recordPoolMetrics(pool, durationMs, timedOut = false) {
+	try {
+		const metrics = require("../routes/metricsRoutes");
+		metrics.setStockfishPoolState?.({ busy: pool.stats().busy, queueDepth: pool.queue.length });
+		if (durationMs !== undefined) metrics.observeStockfishEval?.(durationMs, timedOut);
+	} catch (_) { /* Metrics must never affect engine availability. */ }
+}
+
 function cpuCount() {
 	return typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
 }
@@ -155,7 +163,7 @@ class StockfishPool {
 				return reject(botError("Bot engine is busy, please retry shortly", "BOT_QUEUE_FULL"));
 			}
 
-			const task = { id: this.nextTaskId++, payload, priority, timeoutMs, resolve, reject, timer: null, queueTimer: null };
+			const task = { id: this.nextTaskId++, payload, priority, timeoutMs, resolve, reject, timer: null, queueTimer: null, startedAt: null };
 			if (queueTimeoutMs > 0) {
 				task.queueTimer = setTimeout(() => {
 					this._removeQueued(task);
@@ -163,6 +171,7 @@ class StockfishPool {
 				}, queueTimeoutMs);
 			}
 			this._enqueue(task);
+			recordPoolMetrics(this);
 			this._ensureWorkers();
 			this._drain();
 		});
@@ -244,6 +253,8 @@ class StockfishPool {
 	_dispatch(slot, task) {
 		clearTimeout(task.queueTimer);
 		slot.task = task;
+		task.startedAt = Date.now();
+		recordPoolMetrics(this);
 		slot.worker.ref();
 		task.timer = setTimeout(() => {
 			this._replace(slot, botError(`Bot move exceeded ${task.timeoutMs}ms`, "BOT_TIMEOUT"));
@@ -265,7 +276,9 @@ class StockfishPool {
 		if (message.type !== "result" || !slot.task || slot.task.id !== message.id) return;
 
 		const task = slot.task;
+		const durationMs = task.startedAt ? Date.now() - task.startedAt : 0;
 		this._release(slot);
+		recordPoolMetrics(this, durationMs, false);
 		this.consecutiveCrashes = 0;
 		if (message.error) {
 			task.reject(botError(message.error.message, message.error.code || "BOT_WORKER_ERROR"));
@@ -284,7 +297,9 @@ class StockfishPool {
 	/** Tear a worker down, failing its in-flight task, and start a fresh one. */
 	_replace(slot, err) {
 		if (slot.retired) return;
+		const startedAt = slot.task?.startedAt;
 		this._retire(slot, err);
+		recordPoolMetrics(this, startedAt ? Date.now() - startedAt : undefined, err.code === "BOT_TIMEOUT");
 
 		if (err.code !== "BOT_TIMEOUT") this.consecutiveCrashes += 1;
 		if (this.consecutiveCrashes >= MAX_CONSECUTIVE_CRASHES) {

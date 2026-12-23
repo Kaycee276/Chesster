@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
 import "@testing-library/jest-dom";
 import { useGameStore } from "../../src/store/gameStore";
 import { useThemeStore } from "../../src/store/themeStore";
@@ -268,6 +267,9 @@ describe("SpectatorBoard - SVG piece themes and coordinates (Issue #891)", () =>
     render(<SpectatorBoard board={START_BOARD} orientation="white" />);
     expect(screen.queryAllByTestId("file-label")).toHaveLength(0);
     expect(screen.queryAllByTestId("rank-label")).toHaveLength(0);
+  });
+});
+
 const WHITE = "GAWHITEPLAYERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const BLACK = "GABLACKPLAYERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
