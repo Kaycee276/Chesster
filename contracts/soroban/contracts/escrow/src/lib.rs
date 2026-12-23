@@ -281,16 +281,20 @@ pub enum EscrowErrorExt {
     InvalidTreasuryThreshold = 92,
     /// Treasury epoch limit configuration is invalid.
     InvalidTreasuryEpochLimit = 93,
+    InvalidSponsorCampaign = 94,
+    SponsorCampaignInactive = 95,
+    SponsorCapExceeded = 96,
+    SponsorBudgetExceeded = 97,
     /// A gated tournament allowlist proof is absent, malformed, or invalid.
-    InvalidMerkleProof = 94,
+    InvalidMerkleProof = 98,
     /// A round bounty has already been paid for this match.
-    BountyAlreadyPaid = 95,
+    BountyAlreadyPaid = 99,
     /// The tournament bounty pool cannot cover another win.
-    BountyPoolExhausted = 96,
+    BountyPoolExhausted = 100,
     /// The bounty pool does not exist or has invalid configuration.
-    InvalidBountyPool = 97,
+    InvalidBountyPool = 101,
     /// Unspent bounty cannot be reclaimed before tournament completion/cancellation.
-    BountyReclaimUnavailable = 98,
+    BountyReclaimUnavailable = 102,
 }
 
 /// Payload for player deposit authorization with nonce-based replay protection (Issue #284).
@@ -840,6 +844,57 @@ pub struct SponsoredDepositEvent {
     pub sponsor: Address,
     /// Amount of deposit funded by sponsor.
     pub amount: i128,
+}
+
+/// A funded onboarding rebate campaign with a global budget and per-player cap.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SponsorCampaign {
+    pub sponsor: Address,
+    pub token: Address,
+    pub budget_remaining: i128,
+    pub max_per_player: i128,
+    pub active: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SponsorCampaignFundedEvent {
+    pub campaign_id: String,
+    pub sponsor: Address,
+    pub token: Address,
+    pub total_budget: i128,
+    pub max_per_player: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OnboardingRebateAppliedEvent {
+    pub campaign_id: String,
+    pub player: Address,
+    pub amount: i128,
+    pub player_total: i128,
+    pub budget_remaining: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SponsorCampaignClosedEvent {
+    pub campaign_id: String,
+    pub sponsor: Address,
+    pub refunded: i128,
+}
+
+/// Published when a draw returns each player's full principal with no fee.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MatchDrawSettledEvent {
+    pub game_code: String,
+    pub player1: Address,
+    pub player2: Address,
+    pub token: Address,
+    pub amount_each: i128,
+    pub settled_at: u64,
 }
 
 /// Configured minimum and maximum allowable wager limits (Issue #23).
@@ -1551,6 +1606,8 @@ pub enum DataKey {
     TreasuryEpochUsage(Address),
     /// Pending timelocked contract upgrade proposal (Issue #879).
     PendingUpgrade,
+    SponsorCampaign(String),
+    PlayerCampaignClaimed(String, Address),
     /// Merkle allowlist root for a gated tournament.
     TournamentMerkleRoot(String),
     /// Isolated bounty budget for a tournament.
@@ -3679,9 +3736,23 @@ impl ChessterEscrow {
     pub fn remove_token_wager_limits(env: Env, token: Address) {
         Self::require_coordinator(&env);
 
-        let key = (Symbol::new(&env, "tok_wlim"), token);
+        let key = (Symbol::new(&env, "tok_wlim"), token.clone());
         env.storage().instance().remove(&key);
         Self::bump_instance_ttl(&env);
+
+        let fallback = Self::get_wager_limits(env.clone());
+        env.events().publish(
+            (
+                Symbol::new(&env, "v1"),
+                symbol_short!("tok_wlim"),
+                token.clone(),
+            ),
+            TokenWagerLimitsUpdatedEvent {
+                token,
+                min_wager: fallback.min_wager,
+                max_wager: fallback.max_wager,
+            },
+        );
     }
 
     /// Retrieves token-specific wager limits if configured, or falls back to global limits (Issue #23).
@@ -4046,7 +4117,11 @@ impl ChessterEscrow {
     }
 
     fn validate_wager_amount(env: &Env, token: &Address, amount: i128) {
-        if amount <= 0 {
+        if amount <= 0
+            || amount.checked_mul(2).is_none()
+            || amount.checked_mul(BPS_DENOMINATOR).is_none()
+            || amount.checked_mul(MAX_PROTOCOL_FEE_BPS as i128).is_none()
+        {
             panic_with_error!(env, EscrowError::InvalidWager);
         }
 
@@ -5326,6 +5401,17 @@ impl ChessterEscrow {
                 m.nonce,
                 (payload.winner.clone(), payout, admin_fee).into_val(&env),
             );
+            env.events().publish(
+                (symbol_short!("draw"), payload.match_id.clone()),
+                MatchDrawSettledEvent {
+                    game_code: payload.match_id.clone(),
+                    player1: m.player1.clone(),
+                    player2: m.player2.clone().unwrap(),
+                    token: m.token.clone(),
+                    amount_each: m.wager_amount,
+                    settled_at: env.ledger().timestamp(),
+                },
+            );
         }
 
         env.events().publish(
@@ -5367,6 +5453,17 @@ impl ChessterEscrow {
                 symbol_short!("settled"),
                 m.nonce,
                 (winner.clone(), payout, admin_fee).into_val(&env),
+            );
+            env.events().publish(
+                (symbol_short!("draw"), game_code.clone()),
+                MatchDrawSettledEvent {
+                    game_code: game_code.clone(),
+                    player1: m.player1.clone(),
+                    player2: m.player2.clone().unwrap(),
+                    token: m.token.clone(),
+                    amount_each: m.wager_amount,
+                    settled_at: env.ledger().timestamp(),
+                },
             );
         }
 
@@ -5998,6 +6095,166 @@ impl ChessterEscrow {
     /// * `Result<PlatformMetrics, EscrowError>` - Aggregated platform counters.
     pub fn get_platform_metrics(env: Env) -> Result<PlatformMetrics, EscrowError> {
         Ok(Self::load_metrics(&env))
+    }
+
+    /// Locks sponsor funds into a capped onboarding rebate campaign.
+    pub fn fund_sponsor_campaign(
+        env: Env,
+        sponsor: Address,
+        campaign_id: String,
+        token: Address,
+        total_budget: i128,
+        max_per_player: i128,
+    ) {
+        sponsor.require_auth();
+        let _guard = ReentrancyGuard::new(&env);
+        Self::require_not_paused(&env);
+        if Self::validate_identifier(&campaign_id).is_err()
+            || total_budget <= 0
+            || max_per_player <= 0
+            || max_per_player > total_budget
+        {
+            panic_with_error!(&env, EscrowErrorExt::InvalidSponsorCampaign);
+        }
+
+        let key = DataKey::SponsorCampaign(campaign_id.clone());
+        if env.storage().persistent().has(&key) {
+            panic_with_error!(&env, EscrowErrorExt::InvalidSponsorCampaign);
+        }
+        Self::validate_player_funds(&env, &token, &sponsor, total_budget);
+        token::Client::new(&env, &token).transfer(
+            &sponsor,
+            &env.current_contract_address(),
+            &total_budget,
+        );
+        Self::add_locked(&env, &token, total_budget);
+
+        let campaign = SponsorCampaign {
+            sponsor: sponsor.clone(),
+            token: token.clone(),
+            budget_remaining: total_budget,
+            max_per_player,
+            active: true,
+        };
+        env.storage().persistent().set(&key, &campaign);
+        Self::bump_entry_ttl(&env, &key);
+        env.events().publish(
+            (symbol_short!("sponsor"), symbol_short!("funded")),
+            SponsorCampaignFundedEvent {
+                campaign_id,
+                sponsor,
+                token,
+                total_budget,
+                max_per_player,
+            },
+        );
+    }
+
+    /// Pays a coordinator-approved rebate while enforcing the funded campaign caps.
+    pub fn apply_onboarding_rebate(
+        env: Env,
+        campaign_id: String,
+        player: Address,
+        amount: i128,
+    ) -> i128 {
+        let _guard = ReentrancyGuard::new(&env);
+        Self::require_coordinator(&env);
+        if amount <= 0 {
+            panic_with_error!(&env, EscrowError::InvalidWager);
+        }
+
+        let campaign_key = DataKey::SponsorCampaign(campaign_id.clone());
+        let mut campaign: SponsorCampaign = env
+            .storage()
+            .persistent()
+            .get(&campaign_key)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::SponsorCampaignInactive));
+        if !campaign.active {
+            panic_with_error!(&env, EscrowErrorExt::SponsorCampaignInactive);
+        }
+
+        let claim_key = DataKey::PlayerCampaignClaimed(campaign_id.clone(), player.clone());
+        let already_claimed: i128 = env.storage().persistent().get(&claim_key).unwrap_or(0);
+        let player_total = checked_add(&env, already_claimed, amount);
+        if player_total > campaign.max_per_player {
+            panic_with_error!(&env, EscrowErrorExt::SponsorCapExceeded);
+        }
+        if amount > campaign.budget_remaining {
+            panic_with_error!(&env, EscrowErrorExt::SponsorBudgetExceeded);
+        }
+
+        campaign.budget_remaining = checked_sub(&env, campaign.budget_remaining, amount);
+        if campaign.budget_remaining == 0 {
+            campaign.active = false;
+        }
+        env.storage().persistent().set(&campaign_key, &campaign);
+        env.storage().persistent().set(&claim_key, &player_total);
+        Self::bump_entry_ttl(&env, &campaign_key);
+        Self::bump_entry_ttl(&env, &claim_key);
+        Self::sub_locked(&env, &campaign.token, amount);
+        Self::transfer_from_contract(&env, &campaign.token, &player, amount);
+        env.events().publish(
+            (symbol_short!("sponsor"), symbol_short!("rebate")),
+            OnboardingRebateAppliedEvent {
+                campaign_id,
+                player,
+                amount,
+                player_total,
+                budget_remaining: campaign.budget_remaining,
+            },
+        );
+        player_total
+    }
+
+    /// Closes a campaign and returns the entire unspent budget to its sponsor.
+    pub fn close_sponsor_campaign(env: Env, sponsor: Address, campaign_id: String) -> i128 {
+        sponsor.require_auth();
+        let _guard = ReentrancyGuard::new(&env);
+        let key = DataKey::SponsorCampaign(campaign_id.clone());
+        let mut campaign: SponsorCampaign = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::SponsorCampaignInactive));
+        if campaign.sponsor != sponsor || !campaign.active {
+            panic_with_error!(&env, EscrowErrorExt::SponsorCampaignInactive);
+        }
+
+        let refund = campaign.budget_remaining;
+        campaign.budget_remaining = 0;
+        campaign.active = false;
+        env.storage().persistent().set(&key, &campaign);
+        Self::bump_entry_ttl(&env, &key);
+        if refund > 0 {
+            Self::sub_locked(&env, &campaign.token, refund);
+            Self::transfer_from_contract(&env, &campaign.token, &sponsor, refund);
+        }
+        env.events().publish(
+            (symbol_short!("sponsor"), symbol_short!("closed")),
+            SponsorCampaignClosedEvent {
+                campaign_id,
+                sponsor,
+                refunded: refund,
+            },
+        );
+        refund
+    }
+
+    pub fn get_sponsor_campaign(env: Env, campaign_id: String) -> Option<SponsorCampaign> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::SponsorCampaign(campaign_id))
+    }
+
+    pub fn get_player_campaign_claimed(
+        env: Env,
+        campaign_id: String,
+        player: Address,
+    ) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::PlayerCampaignClaimed(campaign_id, player))
+            .unwrap_or(0)
     }
 
     /// Records a sponsored player deposit invocation funded by a sponsor keypair (Issue #289).
