@@ -281,20 +281,26 @@ pub enum EscrowErrorExt {
     InvalidTreasuryThreshold = 92,
     /// Treasury epoch limit configuration is invalid.
     InvalidTreasuryEpochLimit = 93,
-    InvalidSponsorCampaign = 94,
-    SponsorCampaignInactive = 95,
-    SponsorCapExceeded = 96,
-    SponsorBudgetExceeded = 97,
+    /// Tournament check-in has not been configured.
+    CheckinNotConfigured = 94,
+    /// Tournament check-in deadline has elapsed.
+    CheckinWindowClosed = 95,
+    /// Player is ineligible for the requested no-show operation.
+    InvalidNoshowParticipant = 96,
+    InvalidSponsorCampaign = 97,
+    SponsorCampaignInactive = 98,
+    SponsorCapExceeded = 99,
+    SponsorBudgetExceeded = 100,
     /// A gated tournament allowlist proof is absent, malformed, or invalid.
-    InvalidMerkleProof = 98,
+    InvalidMerkleProof = 101,
     /// A round bounty has already been paid for this match.
-    BountyAlreadyPaid = 99,
+    BountyAlreadyPaid = 102,
     /// The tournament bounty pool cannot cover another win.
-    BountyPoolExhausted = 100,
+    BountyPoolExhausted = 103,
     /// The bounty pool does not exist or has invalid configuration.
-    InvalidBountyPool = 101,
+    InvalidBountyPool = 104,
     /// Unspent bounty cannot be reclaimed before tournament completion/cancellation.
-    BountyReclaimUnavailable = 102,
+    BountyReclaimUnavailable = 105,
 }
 
 /// Payload for player deposit authorization with nonce-based replay protection (Issue #284).
@@ -1001,6 +1007,31 @@ pub struct TournamentRefundClaimedEvent {
     pub claimed_at: u64,
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TournamentCheckedInEvent {
+    pub tournament_id: String,
+    pub player: Address,
+    pub checked_in_at: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TournamentNoshowRefundedEvent {
+    pub tournament_id: String,
+    pub player: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TournamentTieSplitPayoutEvent {
+    pub recipient_count: u32,
+    pub fee: i128,
+    pub remainder: i128,
+}
+
 /// Published when a tournament advances to a new stage checkpoint.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1606,6 +1637,10 @@ pub enum DataKey {
     TreasuryEpochUsage(Address),
     /// Pending timelocked contract upgrade proposal (Issue #879).
     PendingUpgrade,
+    /// Optional deadline for registered participants to confirm attendance.
+    TournamentCheckinDeadline(String),
+    /// Attendance marker for one registered tournament participant.
+    TournamentCheckedIn(String, Address),
     SponsorCampaign(String),
     PlayerCampaignClaimed(String, Address),
     /// Merkle allowlist root for a gated tournament.
@@ -7548,6 +7583,154 @@ impl ChessterEscrow {
         );
     }
 
+    /// Configures the final timestamp at which registered players may check in.
+    pub fn set_tournament_checkin_deadline(env: Env, tournament_id: String, deadline: u64) {
+        Self::require_coordinator(&env);
+        if deadline <= env.ledger().timestamp()
+            || !env.storage().persistent().has(&tournament_id)
+        {
+            panic_with_error!(&env, EscrowError::InvalidTournament);
+        }
+        let key = DataKey::TournamentCheckinDeadline(tournament_id);
+        env.storage().persistent().set(&key, &deadline);
+        Self::bump_entry_ttl(&env, &key);
+    }
+
+    /// Marks a registered player present before the tournament check-in deadline.
+    pub fn check_in_tournament(env: Env, tournament_id: String, player: Address) {
+        player.require_auth();
+        let tournament: TournamentPrizePool = env
+            .storage()
+            .persistent()
+            .get(&tournament_id)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowError::InvalidTournament));
+        if !tournament.players.contains(&player) {
+            panic_with_error!(&env, EscrowErrorExt::InvalidNoshowParticipant);
+        }
+        let deadline: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TournamentCheckinDeadline(tournament_id.clone()))
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::CheckinNotConfigured));
+        if env.ledger().timestamp() > deadline {
+            panic_with_error!(&env, EscrowErrorExt::CheckinWindowClosed);
+        }
+        let key = DataKey::TournamentCheckedIn(tournament_id.clone(), player.clone());
+        if env.storage().persistent().get::<_, bool>(&key).unwrap_or(false) {
+            return;
+        }
+        env.storage().persistent().set(&key, &true);
+        Self::bump_entry_ttl(&env, &key);
+        env.events().publish(
+            (symbol_short!("tourn_chk"), tournament_id.clone()),
+            TournamentCheckedInEvent {
+                tournament_id,
+                player,
+                checked_in_at: env.ledger().timestamp(),
+            },
+        );
+    }
+
+    pub fn is_checked_in(env: Env, tournament_id: String, player: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TournamentCheckedIn(tournament_id, player))
+            .unwrap_or(false)
+    }
+
+    /// Refunds and removes a registered no-show after the check-in window closes.
+    pub fn refund_unchecked_participant(env: Env, tournament_id: String, player: Address) {
+        let _guard = ReentrancyGuard::new(&env);
+        let deadline: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::TournamentCheckinDeadline(tournament_id.clone()))
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::CheckinNotConfigured));
+        if env.ledger().timestamp() <= deadline {
+            panic_with_error!(&env, EscrowErrorExt::CheckinWindowClosed);
+        }
+        if Self::is_checked_in(env.clone(), tournament_id.clone(), player.clone()) {
+            panic_with_error!(&env, EscrowErrorExt::InvalidNoshowParticipant);
+        }
+
+        let mut tournament: TournamentPrizePool = env
+            .storage()
+            .persistent()
+            .get(&tournament_id)
+            .unwrap_or_else(|| panic_with_error!(&env, EscrowError::InvalidTournament));
+        if !tournament.players.contains(&player)
+            || tournament.status == TournamentStatus::Completed
+            || tournament.status == TournamentStatus::Cancelled
+        {
+            panic_with_error!(&env, EscrowErrorExt::InvalidNoshowParticipant);
+        }
+
+        let mut remaining = Vec::new(&env);
+        for entrant in tournament.players.iter() {
+            if entrant != player {
+                remaining.push_back(entrant);
+            }
+        }
+        tournament.players = remaining;
+        tournament.total_pool = checked_sub(&env, tournament.total_pool, tournament.buy_in_amount);
+        env.storage().persistent().set(&tournament_id, &tournament);
+        Self::bump_entry_ttl(&env, &tournament_id);
+        Self::sub_locked(&env, &tournament.token, tournament.buy_in_amount);
+        Self::transfer_from_contract(&env, &tournament.token, &player, tournament.buy_in_amount);
+        env.events().publish(
+            (symbol_short!("no_show"), tournament_id.clone()),
+            TournamentNoshowRefundedEvent {
+                tournament_id,
+                player,
+                token: tournament.token,
+                amount: tournament.buy_in_amount,
+            },
+        );
+    }
+
+    /// Calculates exact tournament payouts, assigning all division dust to seed zero.
+    fn distribute_tournament_prizes_exact(
+        env: &Env,
+        total_pool: i128,
+        fee_bps: u32,
+        recipients: &Vec<PayoutRecipient>,
+    ) -> (Vec<i128>, i128, i128) {
+        if total_pool <= 0 || recipients.is_empty() || recipients.len() > MAX_PAYOUT_RECIPIENTS {
+            panic_with_error!(env, EscrowErrorExt::InvalidPayoutDistribution);
+        }
+        let mut total_bps = 0u32;
+        for i in 0..recipients.len() {
+            let recipient = recipients.get(i).unwrap();
+            if recipient.bps == 0 {
+                panic_with_error!(env, EscrowErrorExt::InvalidPayoutDistribution);
+            }
+            for j in (i + 1)..recipients.len() {
+                if recipient.recipient == recipients.get(j).unwrap().recipient {
+                    panic_with_error!(env, EscrowErrorExt::InvalidPayoutDistribution);
+                }
+            }
+            total_bps = total_bps
+                .checked_add(recipient.bps)
+                .unwrap_or_else(|| panic_with_error!(env, EscrowErrorExt::ArithmeticOverflow));
+        }
+        if total_bps != BPS_DENOMINATOR as u32 {
+            panic_with_error!(env, EscrowErrorExt::InvalidPayoutDistribution);
+        }
+
+        let (fee, _) = mul_div_bps(env, total_pool, fee_bps);
+        let distributable = checked_sub(env, total_pool, fee);
+        let mut amounts = Vec::new(env);
+        let mut allocated = 0i128;
+        for recipient in recipients.iter() {
+            let (amount, _) = mul_div_bps(env, distributable, recipient.bps);
+            allocated = checked_add(env, allocated, amount);
+            amounts.push_back(amount);
+        }
+        let remainder = checked_sub(env, distributable, allocated);
+        amounts.set(0, checked_add(env, amounts.get(0).unwrap(), remainder));
+        (amounts, fee, remainder)
+    }
+
     /// Completes tournament with multi-winner payout distribution and protocol rake deduction.
     /// Deducts protocol rake (Issue #221) and slashes prizes of disqualified participants to treasury (Issue #222).
     ///
@@ -7635,8 +7818,19 @@ impl ChessterEscrow {
             }
         }
 
-        let (net_pool, rake) =
-            Self::calculate_tournament_rake(&env, tournament.total_pool, fee_bps);
+        let mut recipients = Vec::new(&env);
+        for i in 0..winners.len() {
+            recipients.push_back(PayoutRecipient {
+                recipient: winners.get(i).unwrap(),
+                bps: payout_bps.get(i).unwrap(),
+            });
+        }
+        let (amounts, rake, remainder) = Self::distribute_tournament_prizes_exact(
+            &env,
+            tournament.total_pool,
+            fee_bps,
+            &recipients,
+        );
 
         tournament.status = TournamentStatus::Completed;
         tournament.final_rankings = winners.clone();
@@ -7647,40 +7841,9 @@ impl ChessterEscrow {
             Self::transfer_from_contract(&env, &tournament.token, &fee_recipient, rake);
         }
 
-        let mut total_distributed: i128 = 0;
-        let num_winners = winners.len();
-        let mut accumulated_residuals: i128 = 0;
-
-        for i in 0..num_winners {
+        for i in 0..winners.len() {
             let winner = winners.get(i).unwrap();
-            let bps = payout_bps.get(i).unwrap();
-            let (payout_base, residual) = if i == num_winners - 1 {
-                // Last winner gets the remainder to ensure total payout equals net_pool exactly
-                let final_payout = net_pool
-                    .checked_sub(total_distributed)
-                    .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
-                (final_payout, 0)
-            } else {
-                mul_div_bps(&env, net_pool, bps)
-            };
-
-            // Apply accumulated residuals to first place winner (Issue #484)
-            let payout = if i == 0 {
-                payout_base
-                    .checked_add(accumulated_residuals)
-                    .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow))
-            } else {
-                payout_base
-            };
-
-            total_distributed = total_distributed
-                .checked_add(payout)
-                .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
-
-            // Accumulate residuals from this prize tier
-            accumulated_residuals = accumulated_residuals
-                .checked_add(residual)
-                .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
+            let payout = amounts.get(i).unwrap();
 
             if payout > 0 {
                 let is_disqualified = tournament.disqualified.get(winner.clone()).unwrap_or(false);
@@ -7693,13 +7856,6 @@ impl ChessterEscrow {
             }
         }
 
-        let total_out = total_distributed
-            .checked_add(rake)
-            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
-        if total_out != tournament.total_pool {
-            panic_with_error!(&env, EscrowError::InvariantViolated);
-        }
-
         Self::sub_locked(&env, &tournament.token, tournament.total_pool);
         Self::assert_balance_invariant(&env, &tournament.token);
 
@@ -7710,6 +7866,14 @@ impl ChessterEscrow {
                 tournament_id,
             ),
             (winners, tournament.total_pool, rake),
+        );
+        env.events().publish(
+            (symbol_short!("tie_split"),),
+            TournamentTieSplitPayoutEvent {
+                recipient_count: recipients.len(),
+                fee: rake,
+                remainder,
+            },
         );
     }
 
@@ -7756,60 +7920,19 @@ impl ChessterEscrow {
             panic_with_error!(&env, EscrowErrorExt::TournamentPayoutAlreadyResolved);
         }
 
-        let mut total_bps: u32 = 0;
-        for i in 0..recipients.len() {
-            let r = recipients.get(i).unwrap();
-            if r.bps == 0 {
-                panic_with_error!(&env, EscrowErrorExt::InvalidPayoutDistribution);
-            }
-            for j in (i + 1)..recipients.len() {
-                if r.recipient == recipients.get(j).unwrap().recipient {
-                    panic_with_error!(&env, EscrowErrorExt::InvalidPayoutDistribution);
-                }
-            }
-            total_bps = total_bps
-                .checked_add(r.bps)
-                .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
-        }
-
         let fee_bps = Self::get_tournament_fee_bps(env.clone());
-        let combined = total_bps
-            .checked_add(fee_bps)
-            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
-        if combined != 10_000 {
-            panic_with_error!(&env, EscrowErrorExt::InvalidPayoutDistribution);
-        }
 
         // Payout must be backed by escrowed funds so unrelated balances are untouched.
         if Self::get_locked(&env, &token) < total_pool {
             panic_with_error!(&env, EscrowError::InsufficientFunds);
         }
 
-        let (fee, _) = mul_div_bps(&env, total_pool, fee_bps);
-        let mut amounts: Vec<i128> = Vec::new(&env);
-        let mut distributed: i128 = 0;
-        for r in recipients.iter() {
-            let (share, _) = mul_div_bps(&env, total_pool, r.bps);
-            distributed = distributed
-                .checked_add(share)
-                .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
-            amounts.push_back(share);
-        }
-
-        // Rounding remainder goes to 1st place so the pool is conserved exactly.
-        let remainder = total_pool
-            .checked_sub(distributed)
-            .and_then(|v| v.checked_sub(fee))
-            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
-        if remainder < 0 {
-            panic_with_error!(&env, EscrowError::InvariantViolated);
-        }
-        let first = amounts
-            .get(0)
-            .unwrap()
-            .checked_add(remainder)
-            .unwrap_or_else(|| panic_with_error!(&env, EscrowErrorExt::ArithmeticOverflow));
-        amounts.set(0, first);
+        let (amounts, fee, remainder) = Self::distribute_tournament_prizes_exact(
+            &env,
+            total_pool,
+            fee_bps,
+            &recipients,
+        );
 
         env.storage().persistent().set(&done_key, &true);
         Self::bump_entry_ttl(&env, &done_key);
@@ -7841,6 +7964,14 @@ impl ChessterEscrow {
                 tournament_id,
             ),
             (token, total_pool, fee),
+        );
+        env.events().publish(
+            (symbol_short!("tie_split"), tournament_id),
+            TournamentTieSplitPayoutEvent {
+                recipient_count: recipients.len(),
+                fee,
+                remainder,
+            },
         );
     }
 

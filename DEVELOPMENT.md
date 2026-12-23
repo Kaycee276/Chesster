@@ -72,6 +72,10 @@ Before opening a Pull Request targeting `dev`, run the checks relevant to your c
   pnpm run lint
   pnpm run typecheck   # tsc --noEmit (Vite/esbuild does not type-check)
   pnpm run test:coverage
+
+  # Run either half of the backend Jest suite (as used by CI)
+  pnpm test -- --ci --shard=1/2 --coverage
+  pnpm test -- --ci --shard=2/2 --coverage
   pnpm run build
   ```
 - **Backend tests and coverage**:
